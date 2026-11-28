@@ -55,6 +55,22 @@ operation uses the same signed pre-submission retry and its existing limit
 of three attempts. Access denials and unknown source errors stop the stage.
 A signed submission attempt always takes precedence over a retry marker.
 
+If the sandbox's temporary DNS lookup fails before it connects to the
+configured gateway or proxy, the hook can reopen the same submission once,
+within its original time budget. The receiver rechecks access on arrival.
+If the hook terminates with the complete Linux `EAI_AGAIN` error on this
+connection attempt, the receiver can run an ordinary checkpointed stage
+once more. It verifies the signed attempt, previous native receipt and
+current audience. Under the publication journal lock it requires the
+unique original opening and no recorded result, then fences the old writer
+before admitting the new one. A response timeout, HTTP error, changed
+receipt or uncertain write leaves the stage stopped.
+If the receiver restarts after fencing the old writer and Core has no
+recorded successor, reconciliation stops. The journal names the intended
+successor but cannot prove whether Core or its credential provider accepted
+the admission. Check both services before any further action. If Core
+recorded the successor, the receiver discovers it normally.
+
 
 ## Approving a replacement program
 

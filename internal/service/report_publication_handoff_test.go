@@ -14,6 +14,30 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 )
 
+func TestReportDNSFencedGenerationWithUnknownAdmission(t *testing.T) {
+	f, _ := ordinaryDNSStage(t)
+	s, r, token := f.stage(t)
+	if code, _ := f.call(t, s.ID, r.ID, token, "checkpoint", "", nil); code != http.StatusOK {
+		t.Fatal("previous checkpoint", code)
+	}
+	i := len(f.api.snapshot.Sessions) - 1
+	failBeforeDNSConnect(&f.api.snapshot.Sessions[i].Runs[0], token)
+	previous := len(f.api.attempts)
+	f.api.failure = errors.New("unknown admission")
+	_ = f.e.Thread(t.Context(), f.w, f.key, f.mm.channel, true)
+	if len(f.api.attempts) != previous+1 {
+		t.Fatal("missing fenced admission")
+	}
+	f.e.pending = nil
+	f.api.failure = nil
+	for range 2 {
+		_ = f.e.Thread(t.Context(), f.w, f.key, f.mm.channel, true)
+	}
+	if len(f.api.attempts) != previous+1 || len(f.api.snapshot.Sessions) != i+1 {
+		t.Fatal("recreated a writer after losing the previous admission")
+	}
+}
+
 func terminalHandoffHook(r *conversation.Run, token string) {
 	end := time.Now().Add(-6 * time.Minute)
 	failCalculationFixture(r)

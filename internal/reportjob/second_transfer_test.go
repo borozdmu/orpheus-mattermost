@@ -9,6 +9,15 @@ import (
 )
 
 func TestPublicationSecondMethodFencesAllEarlierWriters(t *testing.T) {
+	testReportWriterTransfer(t, "method-change")
+}
+
+func TestPublicationDNSHandoffFencesAllEarlierWriters(t *testing.T) {
+	testReportWriterTransfer(t, "dns-handoff")
+}
+
+func testReportWriterTransfer(t *testing.T, action string) {
+	t.Helper()
 	for _, order := range []string{"replacement-first", "result-first", "concurrent"} {
 		t.Run(order, func(t *testing.T) {
 			path, approval := journalFixture(t)
@@ -36,7 +45,7 @@ func TestPublicationSecondMethodFencesAllEarlierWriters(t *testing.T) {
 				require(one)
 			}
 			two := PublicationEvent{Stage: 11, Run: uuid.NewString(), Invocation: uuid.NewString(), Action: "open", Digest: strings.Repeat("2", 64)}
-			transfer := PublicationEvent{Stage: 11, Run: two.Run, Invocation: uuid.NewString(), Action: "method-change", Digest: two.Digest,
+			transfer := PublicationEvent{Stage: 11, Run: two.Run, Invocation: uuid.NewString(), Action: action, Digest: two.Digest,
 				Former: two.Invocation, PriorRun: one.Run, PriorSHA: one.Digest}
 			denied(transfer)
 			require(two)
