@@ -358,6 +358,17 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		env = map[string]string{}
 		envFrom = []string{}
 	}
+	connectorInput := w.Access != nil && w.Access.ConnectorInput
+	if e.ConnectorInput != connectorInput {
+		return conversation.Accepted{}, errors.New("connector input mode changed")
+	}
+	if connectorInput {
+		if runID != "" || access == nil || access.Assignment == nil || len(e.Request.Files) != 0 || e.Report != nil || len(w.EnvFrom) != 0 {
+			return conversation.Accepted{}, errors.New("signed connector input required")
+		}
+		env = map[string]string{}
+		envFrom = []string{}
+	}
 	if stage := e.Report; stage != nil {
 		card, err := reportjob.Load()
 		if err != nil || !stage.Valid(card) || sessionID != "" || runID != "" || localPolicy || access == nil || access.Assignment == nil ||
@@ -417,9 +428,9 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	default:
 		operation = "session"
 		conf := api.ConfigurationInput{Agent: api.AgentInput{Profile: w.Profile, Instructions: new(w.Instructions)}, Sandbox: api.SandboxInput{Template: w.SandboxTemplate}, Limits: &api.LimitsInput{RunTimeoutSeconds: &w.RunTimeoutSeconds, MaxSessionTokens: &w.MaxSessionTokens}, Hooks: &api.HooksInput{BeforeRun: new(sandbox.BeforeRun()), AfterRun: new(sandbox.AfterRun()), TimeoutSeconds: &w.HookTimeoutSeconds}}
-		if localPolicy {
+		if localPolicy || connectorInput {
 			conf.Hooks = nil
-			if w.Access.LocalServices {
+			if w.Access.LocalServices || connectorInput {
 				conf.Hooks = &api.HooksInput{BeforeRun: new(sandbox.LocalBeforeRun(w.LocalBeforeRunPython)), TimeoutSeconds: &w.HookTimeoutSeconds}
 				if w.Access.LocalFiles {
 					conf.Hooks.AfterRun = new(sandbox.LocalAfterRun())
