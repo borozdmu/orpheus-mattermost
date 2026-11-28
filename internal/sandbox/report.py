@@ -6,7 +6,9 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -113,10 +115,10 @@ def report_exchange(protocol, http, endpoint, cap, run, session, action, limit, 
         headers['Content-Type'] = 'application/octet-stream'
         headers['X-Artifact-SHA256'] = hashlib.sha256(data).hexdigest()
         headers['X-Artifact-Name'] = name
-    def read():
+    def open_response(timeout):
         req = urllib.request.Request(endpoint + '/' + action, data=data, headers=headers)
         try:
-            response = http.open(req, timeout=225)
+            return http.open(req, timeout=timeout)
         except urllib.error.HTTPError as error:
             reason = error.headers.get('X-Orpheus-Report-Reason') if error.headers else None
             if reason not in ('request', 'stage', 'window', 'origin', 'binding', 'admission',
@@ -125,16 +127,35 @@ def report_exchange(protocol, http, endpoint, cap, run, session, action, limit, 
             # Never read a remote error body or print its headers verbatim.
             print('report-http-v1 ' + action + ' ' + reason + ' ' + str(int(error.code)), flush=True)
             raise
+    def body(response):
         with response:
             body = response.read(limit + 1)
             protocol['require'](len(body) <= limit, 'report response too large')
             return body
-    # Once a result POST is attempted, only later native receipts may
-    # reconcile it. A lost response does not prove that no post was created.
+    def read():
+        return body(open_response(225))
+    # A local DNS lookup precedes connecting to either the endpoint or its
+    # configured proxy. Only that exact failure makes a second open safe.
     if data is not None:
         report_marker(cap, run, 'attempted-submission', 'report-submission-v1')
         with protocol['step']('report_submission'):
-            return read()
+            deadline = time.monotonic() + 225
+            try:
+                response = open_response(225)
+            except urllib.error.URLError as error:
+                if type(error.reason) is not socket.gaierror or error.reason.errno != socket.EAI_AGAIN:
+                    raise
+                if time.monotonic() + 1 >= deadline:
+                    raise
+                time.sleep(1)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                response = open_response(remaining)
+            # Reading a response never starts another request. Keep a read
+            # failure distinct from the persisted proof of a pre-connect error.
+            with protocol['step']('report_response'):
+                return body(response)
     try:
         return protocol['read_input']('report_' + action, read)
     except protocol['HookFailure'] as error:

@@ -1,11 +1,15 @@
 import contextlib
 import hashlib
+import http.server
 import io
 from pathlib import Path
 import runpy
+import socket
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 import zipfile
 from unittest.mock import Mock, patch
 
@@ -88,6 +92,97 @@ class ReportDeliveryTest(unittest.TestCase):
         self.assertEqual(http.open.call_count, 1)
         self.assertIn('report-submission-v1', output.getvalue())
         self.assertNotIn('report-retry-v1', output.getvalue())
+
+    def test_only_preconnect_temporary_dns_reopens_the_same_submission(self):
+        dns = urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, 'temporary'))
+        http = Mock()
+        http.open.side_effect = [dns, io.BytesIO(b'ok')]
+        with contextlib.redirect_stdout(io.StringIO()) as output, patch('time.sleep'):
+            self.assertEqual(self.exchange(http, 'result', b'synthetic'), b'ok')
+        first, second = http.open.call_args_list
+        a, b = first.args[0], second.args[0]
+        self.assertEqual((a.full_url, a.data, a.header_items()),
+                         (b.full_url, b.data, b.header_items()))
+        self.assertEqual(a.get_method(), 'POST')
+        self.assertGreater(second.kwargs['timeout'], 0)
+        self.assertLessEqual(second.kwargs['timeout'], first.kwargs['timeout'])
+        self.assertEqual(output.getvalue().count('report-submission-v1'), 1)
+        for error in (urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, 'missing')),
+                      urllib.error.URLError(ConnectionResetError()), TimeoutError()):
+            with self.subTest(kind=type(error).__name__), self.assertRaises(FILES['HookFailure']):
+                http = Mock()
+                http.open.side_effect = error
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.exchange(http, 'result', b'synthetic')
+            self.assertEqual(http.open.call_count, 1)
+        http = Mock()
+        http.open.side_effect = dns
+        with contextlib.redirect_stdout(io.StringIO()), patch('time.sleep'), self.assertRaises(FILES['HookFailure']):
+            self.exchange(http, 'result', b'synthetic')
+        self.assertEqual(http.open.call_count, 2)
+
+    def test_error_after_headers_never_reopens_the_submission(self):
+        class BrokenBody(io.BytesIO):
+            def read(self, *args):
+                raise urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, 'unexpected'))
+        http = Mock()
+        http.open.return_value = BrokenBody()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(FILES['HookFailure']) as ctx:
+            self.exchange(http, 'result', b'synthetic')
+        self.assertEqual(ctx.exception.stage, 'report_response')
+        self.assertEqual(http.open.call_count, 1)
+
+    def test_temporary_dns_precedes_proxy_connect_and_server_write(self):
+        receipts = []
+
+        class Listener(http.server.BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                receipts.append(('CONNECT', self.path))
+                self.send_error(502)
+
+            def do_POST(self):
+                receipts.append(('POST', self.rfile.read(int(self.headers['Content-Length']))))
+                # Drop the response after the server processed the body.
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Listener) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                port = server.server_port
+                for proxy in (False, True):
+                    with self.subTest(proxy=proxy):
+                        receipts.clear()
+                        settings = {'https': 'http://synthetic.test:' + str(port)} if proxy else {}
+                        endpoint = ('https://origin.invalid' if proxy
+                                    else 'http://synthetic.test:' + str(port))
+                        opener = urllib.request.build_opener(urllib.request.ProxyHandler(settings),
+                                                             FILES['NoRedirect']())
+                        lookups = []
+                        real = socket.getaddrinfo
+
+                        def resolve(host, *args, **kwargs):
+                            self.assertEqual(host, 'synthetic.test')
+                            lookups.append(host)
+                            if len(lookups) == 1:
+                                raise socket.gaierror(socket.EAI_AGAIN, 'temporary lookup failure')
+                            return real('127.0.0.1', *args, **kwargs)
+
+                        with (patch('socket.getaddrinfo', resolve), patch('time.sleep'),
+                              patch.dict('os.environ', {'no_proxy': '', 'NO_PROXY': ''}),
+                              contextlib.redirect_stdout(io.StringIO()),
+                              self.assertRaises(FILES['HookFailure'])):
+                            REPORT['report_exchange'](FILES, opener, endpoint, 'test', 'run', 'session',
+                                                      'result', 100, b'synthetic', 'test.zip')
+                        self.assertEqual(len(lookups), 2)
+                        self.assertEqual(receipts, [('CONNECT', 'origin.invalid:443')] if proxy
+                                         else [('POST', b'synthetic')])
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_interrupted_read_retries_before_any_write(self):
         http = Mock()
