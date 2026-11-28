@@ -408,6 +408,10 @@ func (c *Config) validate() error {
 			if slices.ContainsFunc(w.TriggerBotIDs, a.ReceiveOnly) {
 				return errors.New("protected receive-only recipient cannot trigger runs")
 			}
+			if a.ConnectorInput && (w.AgentID == "" || a.ScopeContext["agent_id"] != w.AgentID || !a.VerifyAccountCards ||
+				a.LocalPolicy() || a.LocalProviderContext || a.Peer != nil || len(w.EnvFrom) != 0 || w.TranscribeVoice) {
+				return errors.New("connector input requires signed corporate access without transport environment references")
+			}
 			if len(a.BotRecipients) > 0 && (w.AgentID == "" || a.ScopeContext["agent_id"] != w.AgentID) {
 				return errors.New("registered bot recipients require the matching corporate agent")
 			}

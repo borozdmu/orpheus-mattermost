@@ -293,7 +293,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	// Export belongs to the accepted run, not today's workflow. Old local-policy
 	// runs without an export hook must not acquire a new failure notice on replay.
 	localFiles := env.LocalFiles || s.LocalFiles
-	if r.Terminal() && !stopped && (!w.Access.LocalPolicy() || localFiles) {
+	if r.Terminal() && !stopped && (!w.Access.LocalPolicy() && !env.ConnectorInput || localFiles) {
 		if localFiles {
 			output, err = e.localOutput(ctx, p, s, r, env)
 		} else {
@@ -635,7 +635,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if !initial {
 			builder.ContextStart = previous.ContextStart
 		}
-		builder.TriggerOnly = initial || w.Access.LocalPolicy()
+		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput
 	}
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
@@ -828,6 +828,15 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if run == nil {
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
+		}
+		if w.Access != nil && w.Access.ConnectorInput {
+			if frozen.Envelope.Report != nil {
+				return errors.New("report stages require their dedicated input contract")
+			}
+			// Freeze the observed, projected input before signing the assignment.
+			if err := projectLocalInput(ctx, &frozen, e.MM); err != nil {
+				return err
+			}
 		}
 		if err := corporateAssignment(&frozen); err != nil {
 			return err

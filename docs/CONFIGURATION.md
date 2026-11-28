@@ -363,6 +363,8 @@ signed reader principal. Missing registration, inactive bot, changed owner or
 unconfirmed human blocks admission. Receive-only bots are excluded from actor,
 trigger and input authority. `peer_recipient` keeps its fixed-audience behavior
 and cannot be mixed with this registry. Local-policy modes cannot use this list.
+A signed corporate workflow may select `access_context.connector_input: true` when its receiver has the local input processor. The receiver verifies and projects the triggering posts and their attachments before signing the resulting assignment. The sandbox receives the selected services and their per-run credentials. The receiver retains its Mattermost credential. Configure `local_files` only with an installed local output exporter.
+
 See [corporate bot verification](CORPORATE.md#registered-bot-recipients).
 The trusted Provider must also support the separate read-only
 `external.confirm_bot_audience` method, allowed on the receiver's service

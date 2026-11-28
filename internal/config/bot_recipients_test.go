@@ -56,7 +56,7 @@ func TestRegisteredBotRecipientValidation(t *testing.T) {
 }
 
 func TestRegisteredBotRecipientsRequireCorporateWorkflowAndNoTriggers(t *testing.T) {
-	for _, scenario := range []string{"valid", "no corporate agent", "different agent", "bot trigger"} {
+	for _, scenario := range []string{"valid", "connector input", "connector transport environment", "no corporate agent", "different agent", "bot trigger"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, err := example(t, nil)
 			if err != nil {
@@ -71,6 +71,11 @@ func TestRegisteredBotRecipientsRequireCorporateWorkflowAndNoTriggers(t *testing
 			w.PrivateChannels, w.DirectMessages, w.GroupMessages = true, false, false
 			w.StartOnMention, w.Links.Enabled = new(true), new(false)
 			switch scenario {
+			case "connector input":
+				w.Access.ConnectorInput = true
+			case "connector transport environment":
+				w.Access.ConnectorInput = true
+				w.EnvFrom = []string{w.Mattermost.TokenEnv}
 			case "no corporate agent":
 				w.AgentID = ""
 			case "different agent":
@@ -78,7 +83,7 @@ func TestRegisteredBotRecipientsRequireCorporateWorkflowAndNoTriggers(t *testing
 			case "bot trigger":
 				w.TriggerBotIDs = []string{w.Access.BotRecipients[0].ID}
 			}
-			if err := c.validate(); (err == nil) != (scenario == "valid") {
+			if err := c.validate(); (err == nil) != (scenario == "valid" || scenario == "connector input") {
 				t.Fatalf("validation=%v", err)
 			}
 		})
