@@ -23,6 +23,7 @@ type Access struct {
 	ContinueThreadSessions bool               `yaml:"continue_thread_sessions,omitempty" json:"continue_thread_sessions,omitempty"`
 	LocalFiles             bool               `yaml:"local_files,omitempty" json:"local_files,omitempty"`
 	ChannelOnly            bool               `yaml:"channel_only,omitempty" json:"channel_only,omitempty"`
+	ConnectorInput         bool               `yaml:"connector_input,omitempty" json:"connector_input,omitempty"`
 	LocalServices          bool               `yaml:"local_services,omitempty" json:"local_services,omitempty"`
 	Peer                   *PeerRecipient     `yaml:"peer_recipient,omitempty" json:"peer_recipient,omitempty"`
 	BotRecipients          []BotRecipient     `yaml:"bot_recipients,omitempty" json:"bot_recipients,omitempty"`
@@ -149,7 +150,7 @@ func (a Access) Validate() error {
 		// a continued sandbox would publish earlier runs' files again.
 		return errors.New("thread session continuation requires local provider context without local files")
 	}
-	if a.LocalFiles && !a.LocalServices {
+	if a.LocalFiles && !a.LocalServices && !a.ConnectorInput {
 		return errors.New("local files require local services")
 	}
 	if !accessNamePattern.MatchString(a.Namespace) || !ValidID(a.BotID) || a.ScopeContext == nil {

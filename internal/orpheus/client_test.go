@@ -619,3 +619,40 @@ func TestOrdinarySubmitOnlyCreatesFreshSessionWithExplicitEmptyServices(t *testi
 		t.Fatal("file or reused workspace was submitted")
 	}
 }
+
+func TestSignedConnectorInputUsesOnlyRunServices(t *testing.T) {
+	bodySeen := 0
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		bodySeen++
+		var body api.CreateSession
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.EnvFrom == nil || len(*body.EnvFrom) != 0 || body.Env == nil || len(*body.Env) != 0 ||
+			body.Configuration.Sandbox.EnvFrom != nil || body.AccessContext == nil || body.AccessContext.Assignment == nil ||
+			body.Configuration.Sandbox.Services == nil || !slices.Equal(*body.Configuration.Sandbox.Services, []string{"kord", "google-tools"}) ||
+			body.Configuration.Hooks == nil || *body.Configuration.Hooks.BeforeRun != sandbox.LocalBeforeRun("") || body.Configuration.Hooks.AfterRun != nil {
+			t.Error("expected only credential-free prepare and selected services with the signed context")
+		}
+		out.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(out).Encode(map[string]string{"session_id": uuid.NewString(), "run_id": uuid.NewString(), "message_id": uuid.NewString()})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := config.Workflow{AgentID: "example", Access: &config.Access{ConnectorInput: true}, Services: []string{"kord", "google-tools"}, Mattermost: config.Endpoint{TokenEnv: "PRIVATE_BOT_TOKEN"}}
+	e := conversation.Envelope{ConnectorInput: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(`{"fixture":true}`))}}
+	input := []conversation.InputMessage{{Text: "test"}}
+	if _, err = client.Submit(t.Context(), w, e, input, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	e.AccessContext.Assignment = nil
+	if _, err = client.Submit(t.Context(), w, e, input, "", "", ""); err == nil {
+		t.Error("accepted unsigned request")
+	}
+	if bodySeen != 1 {
+		t.Errorf("submitted %d requests", bodySeen)
+	}
+}
