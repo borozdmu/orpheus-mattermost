@@ -141,12 +141,13 @@ type PublicationEvent struct {
 }
 
 type publicationState struct {
-	opens     map[string]string
-	result    PublicationEvent
-	last      string
-	claim     string
-	handedOff bool
-	replaced  bool
+	opens        map[string]string
+	result       PublicationEvent
+	last         string
+	claim        string
+	handedOff    bool
+	replaced     bool
+	methodLinked bool
 }
 
 func (s *publicationState) apply(v PublicationEvent) (bool, error) {
@@ -167,13 +168,27 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		}
 		s.claim = v.Invocation
 		s.handedOff = true
-	case "method-change", "dns-handoff":
+	case "method-change", "dns-handoff", "method-link":
 		if v.Stage < 2 || !GUID(v.Former) || !GUID(v.PriorRun) || !sha.MatchString(v.PriorSHA) ||
-			v.Invocation == v.Former || v.PriorRun == v.Run || s.last != "" || s.claim != "" || s.replaced ||
-			len(s.opens) != 1 || s.opens[v.Run] != v.Former+" "+v.Digest {
+			v.Invocation == v.Former || v.PriorRun == v.Run || s.last != "" || s.opens[v.Run] != v.Former+" "+v.Digest {
+			return false, conflict
+		}
+		if v.Action == "method-link" && s.claim == v.Former {
+			if s.methodLinked {
+				return false, conflict
+			}
+			// All earlier generations are fenced. Require the current opening
+			// to be unique, and never give an earlier invocation its rights back.
+			for run, opening := range s.opens {
+				if strings.HasPrefix(opening, v.Invocation+" ") || run != v.Run && strings.HasPrefix(opening, v.Former+" ") {
+					return false, conflict
+				}
+			}
+		} else if s.claim != "" || s.replaced || len(s.opens) != 1 {
 			return false, conflict
 		}
 		s.claim, s.replaced = v.Invocation, true
+		s.methodLinked = v.Action == "method-link"
 	case "open":
 		if s.claim != "" && s.claim != v.Invocation {
 			return false, conflict
@@ -266,7 +281,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 		return s
 	}
 	apply := func(v PublicationEvent) (bool, error) {
-		if v.Action == "method-change" || v.Action == "dns-handoff" {
+		if v.Action == "method-change" || v.Action == "dns-handoff" || v.Action == "method-link" {
 			prior := states[v.Stage-1]
 			if prior == nil || prior.last != "receipt" || prior.result.Run != v.PriorRun || prior.result.Digest != v.PriorSHA {
 				return false, errors.New("prior checkpoint receipt changed")
@@ -282,7 +297,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 			return errors.New("corrupt publication journal")
 		}
 		fields := []string{"stage", "run", "invocation", "action", "digest"}
-		if old.Action == "method-change" || old.Action == "dns-handoff" {
+		if old.Action == "method-change" || old.Action == "dns-handoff" || old.Action == "method-link" {
 			fields = append(fields, "previous_invocation", "checkpoint_run", "checkpoint_sha256")
 		}
 		if !exactJSONFields(line, fields...) {

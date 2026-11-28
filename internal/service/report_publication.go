@@ -118,6 +118,20 @@ func secondMethodBoundary(env conversation.Envelope, run conversation.Run) bool 
 	return !run.Hooks[0].FinishedAt.After(*run.FinishedAt)
 }
 
+func chainedMethodBoundary(env conversation.Envelope, run conversation.Run, cause string) bool {
+	s := env.Report
+	if s == nil || s.Storage == "" || s.Recovery != "" || s.Diagnostic || s.Method == nil || s.Method.Previous == nil ||
+		s.Number <= s.Method.First || s.Prior == nil || run.Status != "failed" || run.CancelRequested ||
+		run.FinishedAt == nil || len(run.Hooks) != 1 || (cause != "marker_size_rejected" && cause != "unresolved_history_order_site") {
+		return false
+	}
+	h := run.Hooks[0]
+	return h.Name == "before_run" && h.Status == "failed" && h.Completeness == "complete" &&
+		h.StartedAt != nil && h.FinishedAt != nil && h.DeadlineAt != nil && h.FinishedAt.After(*h.StartedAt) &&
+		h.FinishedAt.Before(*h.DeadlineAt) && !h.FinishedAt.After(*run.FinishedAt) &&
+		h.Output == "report-calculation-v1 "+cause+"\nMattermost file hook failed: stage=report_calculation; validation failed: report calculation did not finish this stage\n"
+}
+
 // The Linux hook attempted its only connection but getaddrinfo returned
 // EAI_AGAIN before it could send the request. A signed attempt alone is
 // ambiguous. The ledger must independently fence the old writer before Submit.

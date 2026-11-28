@@ -12,6 +12,10 @@ func TestPublicationSecondMethodFencesAllEarlierWriters(t *testing.T) {
 	testReportWriterTransfer(t, "method-change")
 }
 
+func TestPublicationChainedMethodFencesAllEarlierWriters(t *testing.T) {
+	testReportWriterTransfer(t, "method-link")
+}
+
 func TestPublicationDNSHandoffFencesAllEarlierWriters(t *testing.T) {
 	testReportWriterTransfer(t, "dns-handoff")
 }
