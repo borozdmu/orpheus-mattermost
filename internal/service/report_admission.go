@@ -190,7 +190,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 	}
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
-	var handoff bool
+	var handoff, dnsHandoff bool
 	secondChange := replacement != nil && replacement.Previous != nil
 	if secondChange && !secondMethodBoundary(prev, run) {
 		return true, errors.New("second method requires a confirmed pre-publication stop")
@@ -217,6 +217,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return false, nil
 		}
 		diagnostic := legacyCalculationFailure(prev, run) || sourceCalculationFailure(prev, run)
+		dnsHandoff = submitted && preconnectSubmissionFailure(prev, run)
 		var recovery string
 		if !submitted && prev.Report.Diagnostic && run.Error == "service_credentials_expired" {
 			journal, openErr := openPublication(card)
@@ -241,7 +242,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			handoff = ordinaryRetry && recoveredCalculationRetry(prev, run)
 			ordinaryRetry = handoff
 		}
-		if submitted || recovery == "" && !ordinaryRetry {
+		if !dnsHandoff && (submitted || recovery == "" && !ordinaryRetry) {
 			// Only an explicit digest/position receipt can start a subsequent stage.
 			// A single technical notice remains visible if the stage stopped earlier.
 			if err := e.reportStop(ctx, w, prev, run, p); err != nil {
@@ -323,14 +324,16 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return true, err
 		}
 	}
-	if nextStage.Recovery != "" || handoff || secondChange {
+	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff {
 		if _, err = e.reportCommand(ctx, card, next.Envelope); err != nil {
 			return true, err
 		}
 		invocation := next.Envelope.AccessContext.InvocationID.String()
 		switch {
 		case secondChange:
-			err = retireForSecondMethod(ctx, card, prev, run, previousAssignment, invocation)
+			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-change")
+		case dnsHandoff:
+			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "dns-handoff")
 		case handoff:
 			err = handoffRecovery(ctx, card, prev, run, previousAssignment, invocation)
 		default:

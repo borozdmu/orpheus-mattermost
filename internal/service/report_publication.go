@@ -118,7 +118,23 @@ func secondMethodBoundary(env conversation.Envelope, run conversation.Run) bool 
 	return !run.Hooks[0].FinishedAt.After(*run.FinishedAt)
 }
 
-func retireForSecondMethod(ctx context.Context, card reportjob.Card, prev conversation.Envelope, run conversation.Run, assignment agentcontract.Assignment, invocation string) error {
+// The Linux hook attempted its only connection but getaddrinfo returned
+// EAI_AGAIN before it could send the request. A signed attempt alone is
+// ambiguous. The ledger must independently fence the old writer before Submit.
+func preconnectSubmissionFailure(env conversation.Envelope, run conversation.Run) bool {
+	s := env.Report
+	if s == nil || s.Storage == "" || s.Recovery != "" || s.Method != nil && s.Number == s.Method.First || len(run.Hooks) != 1 {
+		return false
+	}
+	witness, tail, ok := strings.Cut(run.Hooks[0].Output, "\n")
+	const failure = "Mattermost file hook failed: stage=report_submission; URLError: gaierror: errno=-3; DNS lookup failed\n"
+	return ok && tail == failure && len(witness) == len("report-submission-v1 ")+64 &&
+		completeCalculationFailure(env, run, witness+"\n"+failure) &&
+		!run.Hooks[0].FinishedAt.After(*run.FinishedAt) &&
+		reportHookWitness(env, run, "attempted-submission", "report-submission-v1")
+}
+
+func transferReportWriter(ctx context.Context, card reportjob.Card, prev conversation.Envelope, run conversation.Run, assignment agentcontract.Assignment, invocation, action string) error {
 	journal, err := openPublication(card)
 	if err != nil {
 		return err
@@ -129,7 +145,7 @@ func retireForSecondMethod(ctx context.Context, card reportjob.Card, prev conver
 		return errReportBinding
 	}
 	return journal.Record(ctx, reportjob.PublicationEvent{Stage: s.Number, Run: run.ID, Invocation: invocation,
-		Action: "method-change", Digest: assignment.Confirmation.Digest, Former: assignment.InvocationID.String(),
+		Action: action, Digest: assignment.Confirmation.Digest, Former: assignment.InvocationID.String(),
 		PriorRun: s.Prior.Run, PriorSHA: s.Prior.SHA})
 }
 

@@ -167,7 +167,7 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		}
 		s.claim = v.Invocation
 		s.handedOff = true
-	case "method-change":
+	case "method-change", "dns-handoff":
 		if v.Stage < 2 || !GUID(v.Former) || !GUID(v.PriorRun) || !sha.MatchString(v.PriorSHA) ||
 			v.Invocation == v.Former || v.PriorRun == v.Run || s.last != "" || s.claim != "" || s.replaced ||
 			len(s.opens) != 1 || s.opens[v.Run] != v.Former+" "+v.Digest {
@@ -266,7 +266,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 		return s
 	}
 	apply := func(v PublicationEvent) (bool, error) {
-		if v.Action == "method-change" {
+		if v.Action == "method-change" || v.Action == "dns-handoff" {
 			prior := states[v.Stage-1]
 			if prior == nil || prior.last != "receipt" || prior.result.Run != v.PriorRun || prior.result.Digest != v.PriorSHA {
 				return false, errors.New("prior checkpoint receipt changed")
@@ -282,7 +282,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 			return errors.New("corrupt publication journal")
 		}
 		fields := []string{"stage", "run", "invocation", "action", "digest"}
-		if old.Action == "method-change" {
+		if old.Action == "method-change" || old.Action == "dns-handoff" {
 			fields = append(fields, "previous_invocation", "checkpoint_run", "checkpoint_sha256")
 		}
 		if !exactJSONFields(line, fields...) {
