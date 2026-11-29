@@ -297,3 +297,15 @@ requires further reconciliation.
 Older binaries reject new file-transfer journal records and the new handoff.
 After the first such record, preserve the original inode and use a compatible
 receiver for any recovery or rollback.
+
+### Replace a method after two confirmed validation stops
+
+A protected report using a v4 checkpoint-selected method or a previously accepted v5 replacement can change its program at a later ordinary stage when both an ordinary stage and its single diagnostic replay stopped during source validation. The operator reviews a new `orpheus.mattermost.method-approval.v5` document in the existing approval directory. Keep the v3 fields and command, set `failure` to `source_validation`, and bind three distinct runs. `checkpoint_run` produced the delivered archive, `first_stopped_run` was attempt zero, and `stopped_run` was its diagnostic replay. The file name is the preceding approval digest followed by `.json`.
+
+After both attempts have finished and the card is installed, the original author posts the single reviewed program with the exact command in the original thread. Both hooks must have completed with exit code 1 before deadline and with the complete two-line calculation failure. Both sandboxes must be deleted. The receiver confirms both original assignments, the previous archive, the same native readers, the posted program and its SHA-256. The source grant remains bound to the same job.
+
+The ledger must show exactly two dispatches, each followed by the corresponding opening, for the two old writers. The first dispatch must follow the actual checkpoint producer. The second must follow the first stopped run. The receiver fences both old writers before the SDK can submit the new stage. A result, an additional dispatch, a cancellation or an uncertain external transfer holds the change. A lost Core submission response is reconciled against accepted native history. The replacement uses the original checkpoint and the usual single upload and publication path.
+
+The first stage of the approved v5 method permits one retry only after a signed, complete, temporary pre-upload failure. The registered new writer must have opened the same archive. The journal and original readers are checked again. An unsigned source validation failure or an ambiguous upload cannot authorize that retry.
+
+A later v5 change requires a higher stage and a strictly higher native checkpoint position from the previous method. Every new program and all three run identifiers must be distinct from every earlier method change.

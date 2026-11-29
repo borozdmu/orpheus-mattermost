@@ -207,6 +207,11 @@ func (e *Engine) confirmCheckpointRetry(ctx context.Context, card reportjob.Card
 			if err != nil || candidate.Report == nil || candidate.Report.Job != card.Job {
 				continue
 			}
+			if next.Method != nil && next.Method.FirstStoppedRun != "" && candidate.Report.Number == next.Number &&
+				(run.ID == next.Method.FirstStoppedRun || run.ID == next.Method.StoppedRun) {
+				// Both old generations are revalidated together against the v5 approval.
+				continue
+			}
 			if !run.Terminal() || candidate.Report.Number > next.Number ||
 				candidate.Report.Number == next.Number && candidate.Report.Attempt >= next.Attempt {
 				return errReportBinding

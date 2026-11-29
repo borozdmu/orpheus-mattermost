@@ -223,13 +223,22 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	var handoff, dnsHandoff, checkpointRetry, lateSourceHandoff bool
 	var upload reportjob.PublicationEvent
 	var firstOpening *reportjob.PublicationEvent
+	var pairLink reportjob.PublicationEvent
 	secondChange := replacement != nil && replacement.Previous != nil
 	chained := secondChange && replacement.Previous.Previous != nil
 	advance := chained && replacement.CompletedRun != ""
 	if chained && !advance {
 		a, readErr := loadChainedApproval(card, replacement.Previous)
 		if readErr != nil || !a.Valid(card, replacement.Previous) || a.Digest() != replacement.Approval ||
-			a.StoppedRun != run.ID || !chainedMethodBoundary(prev, run, a.Failure) {
+			a.StoppedRun != run.ID {
+			return true, errReportBinding
+		}
+		if a.ValidationPair() {
+			pairLink, err = e.validationPair(ctx, w, key, card, snap, p, a, replacement, "")
+			if err != nil {
+				return true, err
+			}
+		} else if !chainedMethodBoundary(prev, run, a.Failure) {
 			return true, errReportBinding
 		}
 	} else if secondChange && !advance && !secondMethodBoundary(prev, run) {
@@ -289,7 +298,8 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		if method := prev.Report.Method; method != nil && method.Previous != nil && method.First == prev.Report.Number {
 			// Only a v4 transfer from a completed checkpoint can rotate its
 			// registered writer after an authenticated pre-publication failure.
-			checkpointRetry = ordinaryRetry && method.CompletedRun != "" && prev.Report.Storage != "" && signedPreUploadStop(prev, run)
+			canRotate := method.CompletedRun != "" || method.FirstStoppedRun != "" && prev.Report.Attempt == 0
+			checkpointRetry = ordinaryRetry && canRotate && prev.Report.Storage != "" && signedPreUploadStop(prev, run)
 			ordinaryRetry = checkpointRetry
 		}
 		if prev.Report.Recovery != "" {
@@ -415,6 +425,14 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		switch {
 		case advance:
 			err = reserveCheckpointSuccessor(ctx, card, prev, run, previousAssignment, *receipt, invocation, true)
+		case pairLink.Action != "":
+			journal, openErr := reportAuthorityJournal(card, prev.Report)
+			if openErr != nil {
+				return true, openErr
+			}
+			defer func() { _ = journal.File.Close() }()
+			pairLink.Invocation = invocation
+			err = journal.PrepareMethodLink(ctx, pairLink)
 		case chained:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-link")
 		case secondChange:
@@ -604,7 +622,26 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 	if p.Envelope.Report.StoppedResultSHA != "" {
 		return e.confirmCheckpointRetry(ctx, card, p, snapshot, publisher)
 	}
-	if p.Envelope.Report.Method.CompletedRun != "" {
+	method := p.Envelope.Report.Method
+	if method.StoppedRun != "" && method.Previous != nil && method.Previous.Previous != nil {
+		a, err := loadChainedApproval(card, method.Previous)
+		if err != nil || !a.Valid(card, method.Previous) || a.Digest() != method.Approval {
+			return errReportBinding
+		}
+		if a.ValidationPair() {
+			if p.Envelope.Report.Attempt == 1 {
+				if err = e.confirmCheckpointRetry(ctx, card, p, snapshot, publisher); err != nil {
+					return err
+				}
+			}
+			if _, err = e.validationPair(ctx, p.Workflow, key, card, snapshot, publisher, a, method, p.Envelope.Report.RetryRun); err != nil {
+				return err
+			}
+			_, err = e.readReportMethod(ctx, p.Workflow, p.Envelope, card, a.To)
+			return err
+		}
+	}
+	if method.CompletedRun != "" {
 		if p.Envelope.Report.Attempt > 0 {
 			return e.confirmCheckpointRetry(ctx, card, p, snapshot, publisher)
 		}

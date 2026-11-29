@@ -97,7 +97,7 @@ func (e *Engine) reportCommand(ctx context.Context, card reportjob.Card, env con
 
 func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope, original mattermost.Post, posts []mattermost.Post) (*reportjob.MethodRevision, error) {
 	prior := prev.Report.Method
-	if prior != nil && (prev.Report.Attempt != 0 && prior.Previous == nil || prev.Report.Diagnostic || prev.Report.Storage == "" || prev.Report.Prior == nil) {
+	if prior != nil && (prev.Report.Attempt != 0 && prior.Previous == nil || prev.Report.Storage == "" || prev.Report.Prior == nil) {
 		return nil, nil
 	}
 	var selected *reportjob.MethodRevision
@@ -113,7 +113,8 @@ func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope
 			return nil, err
 		}
 		command, from, to, digest := a.Command(e.Bot.Username), a.From, a.To, a.Digest()
-		var stopped string
+		var stopped, firstStopped, stoppedCheckpoint string
+		var stoppedPosition int64
 		if prior != nil && prior.Previous != nil {
 			words := strings.Fields(post.Message)
 			if len(words) != 8 || words[1] != "/report-upgrade-from-checkpoint" || words[3] != prior.To {
@@ -123,12 +124,22 @@ func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
 			}
+			if err == nil && prev.Report.Diagnostic != next.ValidationPair() {
+				continue
+			}
 			if err != nil || !next.Valid(card, prior) || next.Stage != prev.Report.Number ||
 				next.Position != prev.Report.Prior.Position || next.Checkpoint != prev.Report.Prior.SHA {
 				return nil, errReportBinding
 			}
 			command, from, to, digest, stopped = next.Command(e.Bot.Username), next.From, next.To, next.Digest(), next.StoppedRun
+			firstStopped = next.FirstStoppedRun
+			if next.ValidationPair() {
+				stoppedCheckpoint, stoppedPosition = next.CheckpointRun, next.Position
+			}
 		} else if prior != nil {
+			if prev.Report.Diagnostic {
+				continue
+			}
 			if strings.Fields(post.Message)[1] != "/report-upgrade-from-checkpoint" {
 				continue
 			}
@@ -152,7 +163,7 @@ func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope
 		selected = &reportjob.MethodRevision{
 			Original: before.ID, OriginalHash: before.Hash, OriginalEdited: before.EditedAt,
 			Post: after.ID, PostHash: after.Hash, File: post.FileIDs[0],
-			From: from, To: to, Approval: digest, Previous: prior, StoppedRun: stopped,
+			From: from, To: to, Approval: digest, Previous: prior, StoppedRun: stopped, FirstStoppedRun: firstStopped, StoppedCheckpointRun: stoppedCheckpoint, StoppedPosition: stoppedPosition,
 		}
 	}
 	return selected, nil
