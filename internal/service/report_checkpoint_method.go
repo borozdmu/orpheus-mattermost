@@ -69,6 +69,20 @@ func (e *Engine) checkpointMethod(ctx context.Context, w config.Workflow, card r
 	if out.Position <= a.Position {
 		return nil, true, errReportBinding
 	}
+	for _, session := range snap.Sessions {
+		for _, r := range session.Runs {
+			if r.Terminal() {
+				continue
+			}
+			other, err := contract(session, r)
+			if err != nil {
+				return nil, true, err
+			}
+			if other.Report != nil && other.Report.Job == card.Job {
+				return nil, true, errors.New("previous report work still active")
+			}
+		}
+	}
 	req := reportRequest{e: e, w: w, card: card, env: prev, run: run}
 	if _, err := req.checkpointReceipt(ctx, snap, p); err != nil {
 		return nil, true, err

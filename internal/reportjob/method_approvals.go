@@ -27,7 +27,7 @@ func (a MethodApprovals) Method(s Stage, card Card, user string) (name, command 
 		}
 		position, checksum := a.Position, a.Checkpoint
 		if a.AfterCheckpoint() {
-			if !GUID(u.CompletedRun) || u.StoppedRun != "" || u.First <= a.Stage+1 || u.CompletedPosition <= a.Position {
+			if !GUID(u.CompletedRun) || u.StoppedRun != "" || u.First-1 <= a.Stage || u.CompletedPosition <= a.Position {
 				return "", "", errUnconfirmedMethod
 			}
 			position, checksum = u.CompletedPosition, u.CompletedSHA

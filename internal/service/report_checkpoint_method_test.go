@@ -73,7 +73,7 @@ func TestApprovedCheckpointChoosesExactNextArchive(t *testing.T) {
 }
 
 func TestApprovedCheckpointRespectsFinalAndNativeConsent(t *testing.T) {
-	for _, fault := range []string{"workbook", "foreign", "late", "equal-time", "edited", "duplicate", "changed-file", "member-change", "previous-receipt-missing", "unknown-upload"} {
+	for _, fault := range []string{"workbook", "foreign", "late", "equal-time", "edited", "duplicate", "changed-file", "member-change", "previous-receipt-missing", "older-active", "unknown-upload"} {
 		t.Run(fault, func(t *testing.T) {
 			f, _, post, _ := publishedApproval(t)
 			initial := len(f.api.attempts)
@@ -113,6 +113,9 @@ func TestApprovedCheckpointRespectsFinalAndNativeConsent(t *testing.T) {
 				case "edited":
 					p.EditAt = p.CreateAt + 1
 				}
+			}
+			if fault == "older-active" {
+				f.api.snapshot.Sessions[0].Runs[0].Status = "running"
 			}
 			if fault == "duplicate" {
 				post.ID = strings.Repeat("9", 26)
