@@ -24,7 +24,7 @@ type ownerWorkbookSource struct {
 
 func (s *ownerWorkbookSource) RecipientCanReadFile(_ context.Context, _, channel, root, post, file, recipient, sender string) error {
 	s.checks++
-	if root == "" || channel != s.channel.ID || post != s.post || file != s.file || recipient != s.recipient || sender != s.sender {
+	if recipient == sender || root == "" || channel != s.channel.ID || post != s.post || file != s.file || recipient != s.recipient || sender != s.sender {
 		return errReportBinding
 	}
 	return nil
@@ -52,16 +52,10 @@ func TestNativeOwnerCorrectionRetainsCompletedSourceAndBindsNewFile(t *testing.T
 	f.mm.data[file] = corrected
 	info := mattermost.FileInfo{ID: file, PostID: owner.ID, ChannelID: f.card.Channel, UserID: f.card.Actor, DeleteAt: new(int64), Name: "Corrected.xlsx", Size: int64(len(corrected)), MIME: reportjob.WorkbookMIME}
 	f.mm.infos[file] = info
-	a := testReportAssignment(t, observed)
-	var reader, subject string
-	for _, p := range a.Readers {
-		if p.BotID == "" && p.ID != f.e.Bot.ID {
-			reader, subject = p.ID, p.PrincipalID
-			break
-		}
-	}
-	if reader == "" {
-		t.Fatal("no fixture recipient")
+	// The fixture maps the report owner and a separate personal recipient.
+	reader, subject := strings.Repeat("n", 26), "77"
+	if reader == f.card.Actor {
+		t.Fatal("fixture must use a distinct human recipient")
 	}
 	source := &ownerWorkbookSource{reportMM: f.mm, recipient: reader, sender: f.card.Actor, file: file, post: owner.ID}
 	f.e.MM = source
@@ -79,6 +73,12 @@ func TestNativeOwnerCorrectionRetainsCompletedSourceAndBindsNewFile(t *testing.T
 	t.Setenv("MM_REPORT_IMPORT_STATE_DIR", dir)
 	load := func(_ reportjob.WorkbookGrant, _ string) (reportjob.OwnerWorkbookCorrection, error) { return c, nil }
 	check := func() ([]byte, error) { return f.e.readGrantedWorkbook(t.Context(), f.w, f.card, g, request, load) }
+	source.recipient = ""
+	if b, err := check(); err == nil || len(b) != 0 {
+		t.Fatal("released despite missing personal right")
+	}
+	source.recipient = reader
+	source.checks = 0
 	for _, name := range []string{"first click", "second fetch for same click"} {
 		b, e := check()
 		if e != nil || !bytes.Equal(b, corrected) || source.checks != 1 {
