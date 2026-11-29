@@ -144,8 +144,11 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			if x != nil || env.Report == nil || env.Report.Job != card.Job {
 				continue
 			}
+			if !env.Report.Valid(card) {
+				return true, errReportBinding
+			}
 			rank := reportRank(env.Report)
-			if !env.Report.Valid(card) || seen[rank] {
+			if seen[rank] {
 				return true, errors.New("conflicting report history")
 			}
 			seen[rank] = true
@@ -192,7 +195,14 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
 	var handoff, dnsHandoff bool
 	secondChange := replacement != nil && replacement.Previous != nil
-	if secondChange && !secondMethodBoundary(prev, run) {
+	chained := secondChange && replacement.Previous.Previous != nil
+	if chained {
+		a, readErr := loadChainedApproval(card, replacement.Previous)
+		if readErr != nil || !a.Valid(card, replacement.Previous) || a.Digest() != replacement.Approval ||
+			a.StoppedRun != run.ID || !chainedMethodBoundary(prev, run, a.Failure) {
+			return true, errReportBinding
+		}
+	} else if secondChange && !secondMethodBoundary(prev, run) {
 		return true, errors.New("second method requires a confirmed pre-publication stop")
 	}
 	switch {
@@ -330,6 +340,8 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 		invocation := next.Envelope.AccessContext.InvocationID.String()
 		switch {
+		case chained:
+			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-link")
 		case secondChange:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-change")
 		case dnsHandoff:

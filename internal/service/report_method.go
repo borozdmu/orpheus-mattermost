@@ -14,11 +14,8 @@ import (
 
 func reportRank(s *reportjob.Stage) [3]int {
 	method := 0
-	if s.Method != nil {
-		method = 1
-		if s.Method.Previous != nil {
-			method = 2
-		}
+	for u := s.Method; u != nil; u = u.Previous {
+		method++
 	}
 	return [3]int{s.Number, method, s.Attempt}
 }
@@ -31,8 +28,19 @@ func reservedMethodCommand(text, username string) bool {
 }
 
 var loadSecondApproval = reportjob.LoadSecondApproval
+var loadChainedApproval = reportjob.LoadChainedApproval
 
 func approvedMethod(s reportjob.Stage, card reportjob.Card, user string) (name, command string, err error) {
+	u := s.Method
+	if u.Previous != nil && u.Previous.Previous != nil {
+		a, err := loadChainedApproval(card, u.Previous)
+		if err != nil || !a.Valid(card, u.Previous) || u.Approval != a.Digest() || u.StoppedRun != a.StoppedRun ||
+			u.From != a.From || u.To != a.To || u.First != a.Stage || s.Number < u.First ||
+			(s.Number == u.First && (s.Prior == nil || s.Prior.Position != a.Position || s.Prior.SHA != a.Checkpoint)) {
+			return "", "", errReportBinding
+		}
+		return a.FileName, a.Command(user), nil
+	}
 	a, err := loadMethodApproval(card)
 	if err != nil {
 		return "", "", err
@@ -62,8 +70,8 @@ func reportMethodInputBound(env conversation.Envelope, card reportjob.Card) bool
 	return slices.Contains(env.Versions, conversation.Version{ID: u.Post, Hash: u.PostHash})
 }
 
-// reportCommand checks both actual native commands for a replacement. File
-// delivery, notice creation and every subsequent stage recall these bindings.
+// reportCommand verifies the original command and every accepted replacement
+// on the native thread before delivery, notices and subsequent stages.
 func (e *Engine) reportCommand(ctx context.Context, card reportjob.Card, env conversation.Envelope) (mattermost.Post, error) {
 	var empty mattermost.Post
 	post, err := e.MM.Post(ctx, env.Anchor)
@@ -117,7 +125,7 @@ func (e *Engine) reportCommand(ctx context.Context, card reportjob.Card, env con
 
 func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope, original mattermost.Post, posts []mattermost.Post) (*reportjob.MethodRevision, error) {
 	prior := prev.Report.Method
-	if prior != nil && (prior.Previous != nil || prev.Report.Attempt != 0 || prev.Report.Diagnostic || prev.Report.Storage == "" || prev.Report.Prior == nil) {
+	if prior != nil && (prev.Report.Attempt != 0 && prior.Previous == nil || prev.Report.Diagnostic || prev.Report.Storage == "" || prev.Report.Prior == nil) {
 		return nil, nil
 	}
 	var selected *reportjob.MethodRevision
@@ -133,7 +141,22 @@ func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope
 			return nil, err
 		}
 		command, from, to, digest := a.Command(e.Bot.Username), a.From, a.To, a.Digest()
-		if prior != nil {
+		var stopped string
+		if prior != nil && prior.Previous != nil {
+			words := strings.Fields(post.Message)
+			if len(words) != 8 || words[1] != "/report-upgrade-from-checkpoint" || words[3] != prior.To {
+				continue
+			}
+			next, err := loadChainedApproval(card, prior)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			if err != nil || !next.Valid(card, prior) || next.Stage != prev.Report.Number ||
+				next.Position != prev.Report.Prior.Position || next.Checkpoint != prev.Report.Prior.SHA {
+				return nil, errReportBinding
+			}
+			command, from, to, digest, stopped = next.Command(e.Bot.Username), next.From, next.To, next.Digest(), next.StoppedRun
+		} else if prior != nil {
 			if strings.Fields(post.Message)[1] != "/report-upgrade-from-checkpoint" {
 				continue
 			}
@@ -157,7 +180,7 @@ func (e *Engine) requestedMethod(card reportjob.Card, prev conversation.Envelope
 		selected = &reportjob.MethodRevision{
 			Original: before.ID, OriginalHash: before.Hash, OriginalEdited: before.EditedAt,
 			Post: after.ID, PostHash: after.Hash, File: post.FileIDs[0],
-			From: from, To: to, Approval: digest, Previous: prior,
+			From: from, To: to, Approval: digest, Previous: prior, StoppedRun: stopped,
 		}
 	}
 	return selected, nil

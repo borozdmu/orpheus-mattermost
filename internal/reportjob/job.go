@@ -110,9 +110,10 @@ type Output struct {
 }
 
 // MethodRevision binds each approved replacement to its two native commands.
-// A second revision retains the complete first revision.
+// Each revision retains the exact chain of earlier approvals and native posts.
 type MethodRevision struct {
 	Previous       *MethodRevision `json:"previous_method,omitempty"`
+	StoppedRun     string          `json:"stopped_run,omitempty"`
 	Approval       string          `json:"approval_sha256"`
 	Original       string          `json:"original_post_id"`
 	OriginalHash   string          `json:"original_post_sha256"`
@@ -126,19 +127,24 @@ type MethodRevision struct {
 }
 
 func (u MethodRevision) valid(card Card) bool {
-	if u.Previous != nil {
-		p := u.Previous
-		if p.Previous != nil || !p.valid(card) || u.From != p.To || u.To == card.Method ||
-			u.Original != p.Post || u.OriginalHash != p.PostHash || u.OriginalEdited != 0 || u.First <= p.First ||
-			u.Post == p.Original || u.File == p.File {
+	methods, posts, files := map[string]bool{card.Method: true}, map[string]bool{}, map[string]bool{}
+	for v := &u; v != nil; v = v.Previous {
+		if v.First < 2 || !id.MatchString(v.Original) || !id.MatchString(v.Post) || v.Original == v.Post ||
+			!id.MatchString(v.File) || !sha.MatchString(v.OriginalHash) || v.OriginalEdited < 0 || !sha.MatchString(v.PostHash) ||
+			!sha.MatchString(v.Approval) || !sha.MatchString(v.To) || methods[v.To] || posts[v.Post] || files[v.File] {
 			return false
 		}
-	} else if u.From != card.Method {
-		return false
+		methods[v.To], posts[v.Post], files[v.File] = true, true, true
+		p := v.Previous
+		if p == nil {
+			return v.StoppedRun == "" && v.From == card.Method && !posts[v.Original]
+		}
+		if v.From != p.To || v.Original != p.Post || v.OriginalHash != p.PostHash || v.OriginalEdited != 0 ||
+			v.First <= p.First || (p.Previous == nil && v.StoppedRun != "") || (p.Previous != nil && !GUID(v.StoppedRun)) {
+			return false
+		}
 	}
-	return u.First >= 2 && id.MatchString(u.Original) && id.MatchString(u.Post) && u.Post != u.Original &&
-		id.MatchString(u.File) && sha.MatchString(u.OriginalHash) && u.OriginalEdited >= 0 && sha.MatchString(u.PostHash) &&
-		sha.MatchString(u.Approval) && sha.MatchString(u.To) && u.To != u.From
+	return false
 }
 
 func (u MethodRevision) Approved(a MethodApproval, c Card) bool {
@@ -147,9 +153,20 @@ func (u MethodRevision) Approved(a MethodApproval, c Card) bool {
 
 // Match compares persisted revisions by value after independent JSON decoding.
 func (u MethodRevision) Match(v MethodRevision) bool {
-	p, q := u.Previous, v.Previous
-	u.Previous, v.Previous = nil, nil
-	return u == v && (p == nil && q == nil || p != nil && q != nil && p.Previous == nil && q.Previous == nil && *p == *q)
+	for {
+		p, q := u.Previous, v.Previous
+		u.Previous, v.Previous = nil, nil
+		if u != v {
+			return false
+		}
+		if p == nil || q == nil {
+			return p == q
+		}
+		if p.First >= u.First || q.First >= v.First {
+			return false
+		}
+		u, v = *p, *q
+	}
 }
 
 func (s Stage) ApprovedSecond(c Card, first MethodApproval, a SecondApproval) bool {

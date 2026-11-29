@@ -168,3 +168,31 @@ earlier writer. The new invocation may publish one result for that stage.
 If Core did not acknowledge the new invocation, check its actual state
 before any further action. A confirmed checkpoint starts the next ordinary
 stage. An uncertain upload or incomplete journal stops the transfer.
+
+### Approve another program after a confirmed checkpoint
+
+For further method changes, the operator mounts a root-owned, read-only
+directory at `MM_REPORT_METHOD_APPROVAL_DIR`. Each approved transition
+has a JSON file named `<previous approval SHA-256>.json`. Keep every
+earlier approved file in place so subsequent stages can recheck the full
+history. The new file uses schema `orpheus.mattermost.method-approval.v3`
+and the same fields as v2. It also includes `stopped_run`, the exact UUID
+of the terminal run, and `failure`, the exact diagnostic code attested by
+the calculation hook. The receiver recognizes `marker_size_rejected` and
+`unresolved_history_order_site` for this transition. The author attaches
+the reviewed program to a fresh reply in the original thread.
+
+```text
+@<bot> /report-upgrade-from-checkpoint <job UUID> <current program SHA-256> <new program SHA-256> <position> <checkpoint SHA-256> <stopped run UUID>
+```
+
+The preceding program must already have produced its own confirmed
+checkpoint in this job. The receiver rechecks every author command, file
+binding, audience and source. It requires complete hook output from the
+named, finished stage before its deadline. It verifies the preceding
+receipt and exclusive opening for the latest writer under the publication
+journal lock. That same write closes the former writer before submitting
+the new invocation. A stage admits at most one such method change.
+Returning to an earlier program digest requires a new job. An unsettled
+upload, publication, or Core admission stops the transfer. If a native
+receipt arrives late, the receiver continues from that delivered file.
