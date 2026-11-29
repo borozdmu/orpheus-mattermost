@@ -16,12 +16,12 @@ var loadServiceStop = reportjob.LoadServiceStop
 
 // Core's public error covers multiple services and reasons. Only a separately
 // confirmed interruption of the Google audience check may select this retry.
-func serviceStopEvidence(ctx context.Context, w config.Workflow, card reportjob.Card, env conversation.Envelope, r conversation.Run, sandbox string, a agentcontract.Assignment) (string, error) {
+func serviceStopEvidence(ctx context.Context, w config.Workflow, card reportjob.Card, env conversation.Envelope, r conversation.Run, session *conversation.Session, a agentcontract.Assignment) (string, error) {
 	s := env.Report
 	if s == nil || s.Number < 2 || s.Attempt != 0 || s.Diagnostic || s.Storage == "" || s.Recovery != "" ||
 		s.Prior == nil || env.Predecessor != s.Prior.Run || s.Method == nil || s.Number <= s.Method.First || a.ReportJob == nil ||
-		a.ReportJob.PreviousInvocationID == nil || !slices.Contains(w.Services, "marketing-google") || !slices.Contains(w.Services, "kord") ||
-		sandbox != "deleted" || r.Status != "failed" || r.Error != "service_credentials_expired" || r.CancelRequested ||
+		a.ReportJob.PreviousInvocationID == nil || !slices.Contains(w.Services, "kord") ||
+		session == nil || session.ID != r.SessionID || session.SandboxState != "deleted" || r.Status != "failed" || r.Error != "service_credentials_expired" || r.CancelRequested ||
 		r.Phase != "" || r.StopReason != "" || r.StopMethod != "" || r.FinalMessageID != "" || r.FinishedAt == nil || len(r.Hooks) != 1 {
 		return "", nil
 	}
@@ -37,6 +37,13 @@ func serviceStopEvidence(ctx context.Context, w config.Workflow, card reportjob.
 	}
 	if err != nil {
 		return "", err
+	}
+	if doc.Schema == reportjob.RetiredGoogleSchema {
+		if !slices.Contains(session.Services, "marketing-google") || !slices.Contains(session.Services, "kord") {
+			return "", errReportBinding
+		}
+	} else if !slices.Contains(w.Services, "marketing-google") {
+		return "", nil
 	}
 	if !doc.Matches(card, *s, r.SessionID, r.ID, a.InvocationID.String(), a.Confirmation.Digest, a.ReportJob.BindingSHA256, *h.StartedAt, *r.FinishedAt) {
 		return "", errReportBinding

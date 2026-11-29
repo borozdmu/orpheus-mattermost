@@ -162,7 +162,9 @@ func (r Run) Terminal() bool {
 }
 
 type Session struct {
-	Profile string
+	// Services are the immutable service codes accepted by Core for this session.
+	Services []string
+	Profile  string
 	// LocalFiles identifies the connector's pinned local export hook in the
 	// immutable session configuration, including inputs accepted before the flag.
 	LocalFiles        bool

@@ -268,7 +268,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 		lateSourceHandoff = previousSession.SandboxState == "deleted" && lateSourceFailure(prev, run)
 		if !submitted {
-			serviceStop, err = serviceStopEvidence(ctx, w, card, prev, run, previousSession.SandboxState, previousAssignment)
+			serviceStop, err = serviceStopEvidence(ctx, w, card, prev, run, previousSession, previousAssignment)
 			if err != nil {
 				return true, err
 			}

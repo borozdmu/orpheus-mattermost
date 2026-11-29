@@ -120,7 +120,11 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 			if ptr(s.Namespace) != namespace {
 				return nil, errors.New("orpheus namespace mismatch")
 			}
-			result = append(result, conversation.Session{LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(), Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(), AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt, SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState), Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens})
+			var services []string
+			for _, service := range s.Configuration.Sandbox.Services {
+				services = append(services, service.Code)
+			}
+			result = append(result, conversation.Session{Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(), Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(), AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt, SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState), Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens})
 		}
 		if p.NextCursor == nil {
 			break
@@ -481,6 +485,12 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 			conf.Sandbox.Services = &w.Services
 		}
 		if e.Report != nil {
+			if methodAssignment.ReportJob != nil && methodCard.Source == "my" {
+				// The operator card and signed job binding identify this single-source
+				// report. Core resolves the full Kord service under the original grant.
+				conf.Sandbox.Services = new([]string{"kord"})
+				conf.Sandbox.EnvFrom = new([]string{})
+			}
 			// The method has already delivered its single receipt in before_run.
 			instructions := "The registered report method runs before this response. Do not call tools or compute anything. Respond with a short completion acknowledgement."
 			conf.Agent.Instructions = &instructions

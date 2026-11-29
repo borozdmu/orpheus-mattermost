@@ -230,7 +230,7 @@ func (e *Engine) confirmCheckpointRetry(ctx context.Context, card reportjob.Card
 				if err != nil {
 					return err
 				}
-				proof, err := serviceStopEvidence(ctx, p.Workflow, card, prev, run, session.SandboxState, a)
+				proof, err := serviceStopEvidence(ctx, p.Workflow, card, prev, run, &session, a)
 				if err != nil || proof != next.ServiceStopSHA {
 					return errReportBinding
 				}

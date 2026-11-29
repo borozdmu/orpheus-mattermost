@@ -31,6 +31,27 @@ func TestRunPreservesNativeHookFailure(t *testing.T) {
 	}
 }
 
+func TestSessionReadsImmutableServiceCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.SessionPage{Items: []api.Session{{
+			ID: uuid.New(), Namespace: new("mattermost/assistant"),
+			Configuration: api.Configuration{Sandbox: api.SandboxConfiguration{Services: []api.Service{
+				{Code: "kord", Name: "Kord source"},
+				{Code: "marketing-google", Name: "Unrelated service"},
+			}}},
+		}}})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.Sessions(t.Context(), "mattermost/assistant", "")
+	if err != nil || len(got) != 1 || !slices.Equal(got[0].Services, []string{"kord", "marketing-google"}) {
+		t.Fatal("accepted service metadata lost", err)
+	}
+}
+
 func TestSessionRecoversOnlyExactPinnedLocalExport(t *testing.T) {
 	for _, hook := range []string{"", sandbox.BeforeRun(), sandbox.AfterRun(), sandbox.LocalBeforeRun(""), sandbox.LocalAfterRun(), sandbox.LocalAfterRun() + "# changed\n"} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
