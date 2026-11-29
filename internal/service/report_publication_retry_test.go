@@ -31,8 +31,9 @@ func historicalPublicationFixture(t *testing.T) (reportTest, []byte, *reportjob.
 
 func historicalPublicationAt(t *testing.T, methodStage int) (reportTest, []byte, *reportjob.RecoveryApproval) {
 	t.Helper()
-	f, checkpoint := reportSourceFailureAt(t, methodStage)
+	f, checkpoint := reportSourceFailureAt(t, methodStage, true)
 	methodThread(t, f)
+	f.api.legacyReport = false
 	f.stage(t)
 	last := &f.api.snapshot.Sessions[len(f.api.snapshot.Sessions)-1]
 	run := &last.Runs[0]
@@ -45,9 +46,7 @@ func historicalPublicationAt(t *testing.T, methodStage int) (reportTest, []byte,
 	old := f.api.attempts[len(f.api.attempts)-1]
 	old.Envelope.Report.Storage = ""
 	old.Envelope.AccessContext.InvocationID = old.Envelope.Report.Invocation(f.key.Invocation(old.Envelope.Anchor))
-	if err := corporateAssignment(&old); err != nil {
-		t.Fatal(err)
-	}
+	resealTestReport(t, old.Envelope)
 	last.Messages[0].Metadata = testMetadata(old.Envelope)
 	assignment, err := reportAssignment(old.Envelope, f.card, f.e.SourceID)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus/agentcontract"
 )
 
 var ErrSourceReadDenied = errors.New("source read was not authorized")
@@ -48,43 +50,9 @@ func (c *Client) CheckSourceRead(ctx context.Context, req SourceRead, secret str
 	if err != nil {
 		return err
 	}
-	addr, err := url.JoinPath(c.api.Server, "api/v1/agent-access/source-read")
+	raw, err := c.authorityRequest(ctx, "source-read", body)
 	if err != nil {
 		return err
-	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, addr, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	r.Header.Set("Content-Type", "application/json")
-	for _, edit := range c.api.RequestEditors {
-		if err = edit(ctx, r); err != nil {
-			return err
-		}
-	}
-	// Source authorization observes both audiences and may need the complete
-	// protected-operation budget. Keep the ordinary API client's transport and
-	// redirect policy, without changing its shorter timeout for unrelated calls.
-	client, ok := c.api.Client.(*http.Client)
-	if !ok {
-		return errors.New("unsupported source authorizer transport")
-	}
-	h := *client
-	h.Timeout = 150 * time.Second
-	res, err := h.Do(r)
-	if err != nil {
-		return ErrSourceReadUnavailable
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode == 429 || res.StatusCode >= 500 {
-		return ErrSourceReadUnavailable
-	}
-	if res.StatusCode != http.StatusOK {
-		return ErrSourceReadDenied
-	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 4097))
-	if err != nil {
-		return ErrSourceReadUnavailable
 	}
 	var response struct {
 		ID         string `json:"request_id"`
@@ -95,11 +63,79 @@ func (c *Client) CheckSourceRead(ctx context.Context, req SourceRead, secret str
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if len(raw) > 4096 || !jsontext.Value(raw).IsValid() || decoder.Decode(&response) != nil {
+	if decoder.Decode(&response) != nil {
 		return ErrSourceReadDenied
 	}
 	sum := sha256.Sum256(material)
-	if err != nil || !response.Allowed || response.ID != id || response.Invocation != req.Invocation || response.Assignment != req.Assignment || response.Digest != hex.EncodeToString(sum[:]) {
+	if !response.Allowed || response.ID != id || response.Invocation != req.Invocation || response.Assignment != req.Assignment || response.Digest != hex.EncodeToString(sum[:]) {
+		return ErrSourceReadDenied
+	}
+	return nil
+}
+
+func (c *Client) authorityRequest(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
+	addr, err := url.JoinPath(c.api.Server, "api/v1/agent-access", endpoint)
+	if err != nil {
+		return nil, err
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, addr, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	for _, edit := range c.api.RequestEditors {
+		if err = edit(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	// Source authorization observes both audiences and may need the complete
+	// protected-operation budget. Keep the ordinary API client's transport and
+	// redirect policy, without changing its shorter timeout for unrelated calls.
+	client, ok := c.api.Client.(*http.Client)
+	if !ok {
+		return nil, errors.New("unsupported source authorizer transport")
+	}
+	h := *client
+	h.Timeout = 150 * time.Second
+	res, err := h.Do(r)
+	if err != nil {
+		return nil, ErrSourceReadUnavailable
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == 429 || res.StatusCode >= 500 {
+		return nil, ErrSourceReadUnavailable
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, ErrSourceReadDenied
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+	if err != nil {
+		return nil, ErrSourceReadUnavailable
+	}
+
+	if len(raw) > 4096 || !jsontext.Value(raw).IsValid() {
+		return nil, ErrSourceReadDenied
+	}
+	return raw, nil
+}
+
+func (c *Client) CloseReportJob(ctx context.Context, req agentcontract.ReportJobClose) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	raw, err := c.authorityRequest(ctx, "report-job/close", body)
+	if err != nil {
+		return err
+	}
+	var answer struct {
+		RequestID     uuid.UUID `json:"request_id"`
+		InvocationID  uuid.UUID `json:"invocation_id"`
+		JobID         uuid.UUID `json:"job_id"`
+		BindingSHA256 string    `json:"binding_sha256"`
+		Closed        bool      `json:"closed"`
+	}
+	if jsonv2.Unmarshal(raw, &answer, jsonv2.RejectUnknownMembers(true)) != nil || !answer.Closed || answer.RequestID != req.RequestID || answer.InvocationID != req.InvocationID || answer.JobID != req.JobID || answer.BindingSHA256 != req.BindingSHA256 {
 		return ErrSourceReadDenied
 	}
 	return nil

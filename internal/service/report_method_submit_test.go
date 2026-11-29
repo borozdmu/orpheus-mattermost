@@ -31,9 +31,7 @@ func TestExpiredMethodRegistrationRefreshesOnlyBeforeHTTP(t *testing.T) {
 			}
 			before := len(f.api.attempts)
 			p.Envelope.AccessContext.ContextObservedAt = time.Now().UTC().Add(-21 * time.Minute)
-			if err := corporateAssignment(&p); err != nil {
-				t.Fatal(err)
-			}
+			resealTestReport(t, p.Envelope)
 			invocation := p.Envelope.AccessContext.InvocationID
 			f.e.set(f.key, p)
 			if sent {

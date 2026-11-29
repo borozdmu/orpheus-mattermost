@@ -23,12 +23,20 @@ const completeSourceValidation = "report-calculation-v1 source_validation\nMatte
 
 func reportSourceFailure(t *testing.T) (reportTest, []byte) {
 	t.Helper()
-	return reportSourceFailureAt(t, 2)
+	return reportSourceFailureAt(t, 2, false)
 }
 
-func reportSourceFailureAt(t *testing.T, methodStage int) (reportTest, []byte) {
+func reportSourceFailureAt(t *testing.T, methodStage int, legacy bool) (reportTest, []byte) {
 	t.Helper()
 	f, approval := prepareMethodTest(t)
+	if legacy {
+		f.api.legacyReport = true
+		first := f.api.attempts[0].Envelope
+		if err := legacyReportInput(first); err != nil {
+			t.Fatal(err)
+		}
+		f.api.snapshot.Sessions[0].Messages[0].Metadata = testMetadata(first)
+	}
 	for i := 1; i < methodStage; i++ {
 		publishMethodResult(t, f, reportjob.CheckpointName, methodCheckpoint(t, f, i, i+10))
 		if i < methodStage-1 {

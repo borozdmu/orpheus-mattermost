@@ -17,7 +17,7 @@ import (
 // response inside that limit, independently of the listener's 10-second default.
 const audienceReadBudget = 50 * time.Second
 
-func audienceConfirmationHandler(logger *slog.Logger, confirm func(context.Context, agentcontract.Assignment) error) http.Handler {
+func audienceConfirmationHandler(logger *slog.Logger, confirm, reportStage func(context.Context, agentcontract.Assignment) error) http.Handler {
 	return withDirectoryProbe(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(r.Context(), audienceReadBudget)
@@ -44,21 +44,27 @@ func audienceConfirmationHandler(logger *slog.Logger, confirm func(context.Conte
 		}
 		// The shared handler authenticates the request, checks the assignment
 		// signature and age, and only then invokes this live membership check.
-		handler := agentcontract.Handler(func() string { return os.Getenv("ORPHEUS_AUDIENCE_SECRET") }, func(ctx context.Context, a agentcontract.Assignment) error {
-			invocation = a.InvocationID.String()
-			err := confirm(ctx, a)
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			if err == nil {
-				if err := a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()); err != nil {
-					reason = "assignment_unconfirmed"
-					return err
+		guard := func(check func(context.Context, agentcontract.Assignment) error) func(context.Context, agentcontract.Assignment) error {
+			return func(ctx context.Context, a agentcontract.Assignment) error {
+				if check == nil {
+					return errReportBinding
 				}
+				invocation = a.InvocationID.String()
+				err := check(ctx, a)
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				}
+				if err == nil {
+					if err := a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()); err != nil {
+						reason = "assignment_unconfirmed"
+						return err
+					}
+				}
+				reason = audienceCheckResult(err)
+				return err
 			}
-			reason = audienceCheckResult(err)
-			return err
-		})
+		}
+		handler := agentcontract.ReportStageHandler(func() string { return os.Getenv("ORPHEUS_AUDIENCE_SECRET") }, guard(confirm), guard(reportStage))
 		handler.ServeHTTP(w, r.WithContext(ctx))
 	}))
 }

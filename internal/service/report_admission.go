@@ -96,7 +96,7 @@ func reportInputBound(w config.Workflow, env conversation.Envelope, card reportj
 func reportAssignment(env conversation.Envelope, card reportjob.Card, sourceID string) (agentcontract.Assignment, error) {
 	var empty agentcontract.Assignment
 	ctx := env.AccessContext
-	if ctx == nil || ctx.Assignment == nil || env.AccessProof == nil {
+	if env.Report == nil || ctx == nil || ctx.Assignment == nil || env.AccessProof == nil || ctx.InvocationID != env.Report.Invocation(env.Key().Invocation(env.Anchor)) {
 		return empty, errReportBinding
 	}
 	a, err := agentcontract.Decode(*ctx.Assignment)
@@ -104,6 +104,12 @@ func reportAssignment(env conversation.Envelope, card reportjob.Card, sourceID s
 		!a.Confirmation.ObservedAt.Equal(ctx.ContextObservedAt) || a.InvocationID != ctx.InvocationID || a.Delivery.Connector != "mattermost" || a.Delivery.Message != env.Anchor ||
 		a.Delivery.Chat != card.Channel || a.Delivery.Thread != card.Thread || a.Delivery.Source != sourceID || a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), a.Confirmation.ObservedAt) != nil {
 		return empty, errReportBinding
+	}
+	if a.ReportJob != nil {
+		binding, err := env.ReportBinding(card)
+		if err != nil || a.ReportJob.InputSHA256 != agentcontract.ReportInputSHA256(a.Text) || a.ReportJob.JobID.String() != card.Job || a.ReportJob.BindingSHA256 != binding || len(a.Attachments) != 1 || len(env.Request.Files) != 1 || a.Attachments[0].ID != env.Request.Files[0].FileID || a.Attachments[0].Name != env.Request.Files[0].Name {
+			return empty, errReportBinding
+		}
 	}
 	return a, nil
 }
@@ -138,6 +144,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	var prev conversation.Envelope
 	var run conversation.Run
 	seen := make(map[[3]int]bool)
+	hadBoundAuthority := false
 	for _, s := range snap.Sessions {
 		for _, r := range s.Runs {
 			env, x := contract(s, r)
@@ -146,6 +153,11 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			}
 			if !env.Report.Valid(card) {
 				return true, errReportBinding
+			}
+			if env.AccessContext != nil && env.AccessContext.Assignment != nil {
+				if a, err := agentcontract.Decode(*env.AccessContext.Assignment); err == nil && a.ReportJob != nil {
+					hadBoundAuthority = true
+				}
 			}
 			rank := reportRank(env.Report)
 			if seen[rank] {
@@ -157,7 +169,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			}
 		}
 	}
-	if prev.Report == nil || !run.Terminal() || run.CancelRequested || run.Status == "cancelled" {
+	if prev.Report == nil || !run.Terminal() {
 		return false, nil
 	}
 	old, err := protectedContract(previousSession, &run, w, key)
@@ -167,6 +179,9 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	previousAssignment, err := reportAssignment(old, card, e.SourceID)
 	if err != nil {
 		return true, err
+	}
+	if hadBoundAuthority && previousAssignment.ReportJob == nil {
+		return true, errReportBinding
 	}
 	receipt, artifact, err := e.reportReceipt(ctx, p, prev, run)
 	if err != nil {
@@ -179,6 +194,12 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 	}
 	if receipt != nil && artifact.Name != reportjob.CheckpointName {
+		return false, e.closeReport(ctx, card, prev.Report, previousAssignment, "delivered", run.ID)
+	}
+	if run.CancelRequested || run.Status == "cancelled" {
+		if run.CancelRequested {
+			return e.closeCancelledReport(ctx, w, key, previousSession, &run)
+		}
 		return false, nil
 	}
 	post, err := e.reportCommand(ctx, card, prev)
@@ -334,9 +355,27 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	if e.Reserve != nil && !e.Reserve(key, w) {
 		return true, nil
 	}
-	env.AccessContext, env.AccessProof, err = e.admission(ctx, w, key, env, []mattermost.Post{post})
-	if err != nil {
-		return true, err
+	if previousAssignment.ReportJob != nil && (replacement != nil || nextStage.Attempt != 0 || nextStage.Diagnostic) {
+		// A writer change or an exceptional replay must still address the same
+		// native audience. This check never asks a provider for source rights.
+		roster, err := e.MM.Audience(ctx, key.Channel)
+		if err != nil {
+			return true, err
+		}
+		if !slices.Equal(roster, prev.AccessProof.AudienceSubjects) {
+			return true, errReportBinding
+		}
+	}
+	if previousAssignment.ReportJob == nil {
+		env.AccessContext, env.AccessProof, err = e.admission(ctx, w, key, env, []mattermost.Post{post})
+		if err != nil {
+			return true, err
+		}
+	} else {
+		access := *prev.AccessContext
+		access.Assignment = nil
+		access.ContextObservedAt = time.Now().UTC()
+		env.AccessContext, env.AccessProof = &access, prev.AccessProof
 	}
 	if !reportInputBound(w, env, card) || !slices.Equal(env.AccessProof.AudienceSubjects, prev.AccessProof.AudienceSubjects) || env.AccessProof.ProjectionDigest != prev.AccessProof.ProjectionDigest {
 		return true, errors.New("report audience changed")
@@ -347,14 +386,14 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	}
 	env.Predecessor = run.ID
 	env.AccessContext.InvocationID = env.Report.Invocation(key.Invocation(env.Anchor))
-	next := pending{Workflow: w, Envelope: env, Messages: msgs, Predecessor: run.ID, Channel: channel, TriggerPosts: []mattermost.Post{post}}
-	if err := corporateAssignment(&next); err != nil {
+	next := pending{reportParent: &acceptedReport{prev, run.SessionID, run.ID}, Workflow: w, Envelope: env, Messages: msgs, Predecessor: run.ID, Channel: channel, TriggerPosts: []mattermost.Post{post}}
+	if err := signCorporateAssignment(&next, &previousAssignment); err != nil {
 		return true, err
 	}
 	if replacement != nil {
 		// Refuse a mismatched native upload before establishing a new method
 		// generation. Both consent posts are rechecked after this bounded read.
-		if _, err := e.readBoundFile(ctx, w, next.Envelope, env.Request.Files[0], replacement.To); err != nil {
+		if _, err := e.readReportMethod(ctx, w, next.Envelope, card, replacement.To); err != nil {
 			return true, err
 		}
 	}
@@ -508,7 +547,12 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 		}
 		return err
 	}
-	if err = e.confirmCorporate(ctx, assignment); err != nil {
+	if assignment.ReportJob != nil && assignment.ReportJob.PreviousInvocationID != nil {
+		err = e.reportRoute(ctx, p.Envelope, assignment)
+	} else {
+		err = e.confirmCorporate(ctx, assignment)
+	}
+	if err != nil {
 		return err
 	}
 	snapshot, err := e.API.Snapshot(ctx, key)

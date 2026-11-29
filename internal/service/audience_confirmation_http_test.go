@@ -46,7 +46,7 @@ func TestAudienceConfirmationBeyondServerWriteTimeout(t *testing.T) {
 		}
 	}
 	var log bytes.Buffer
-	protected := audienceConfirmationHandler(slog.New(slog.NewJSONHandler(&log, nil)), slowCheck)
+	protected := audienceConfirmationHandler(slog.New(slog.NewJSONHandler(&log, nil)), slowCheck, nil)
 	baseline := agentcontract.Handler(func() string { return witnessTestSecret }, slowCheck)
 	type result struct {
 		control bool
@@ -98,7 +98,7 @@ func TestAudienceConfirmationRechecksAssignmentAtEndOfLookup(t *testing.T) {
 		calls.Add(1)
 		t.Setenv("ORPHEUS_AUDIENCE_SECRET", strings.Repeat("r", 40))
 		return nil
-	}))
+	}, nil))
 	w, err := agentcontract.Confirm(t.Context(), server.Client(), server.URL, witnessTestSecret, a)
 	server.Close()
 	if err == nil || w != (agentcontract.Witness{}) || calls.Load() != 1 ||
@@ -114,7 +114,7 @@ func TestAudienceConfirmationDeniesInvalidOrRevokedAssignment(t *testing.T) {
 	server := httptest.NewServer(audienceConfirmationHandler(slog.New(slog.NewJSONHandler(&log, nil)), func(context.Context, agentcontract.Assignment) error {
 		calls.Add(1)
 		return errors.New("private-test-directory-detail")
-	}))
+	}, nil))
 	for _, tc := range []struct {
 		name      string
 		secret    string
@@ -157,7 +157,7 @@ func TestAudienceConfirmationClientCancellationStopsLookup(t *testing.T) {
 		<-ctx.Done()
 		close(finished)
 		return nil // A directory response can arrive as the caller cancels.
-	}))
+	}, nil))
 	t.Cleanup(server.Close)
 	timeout, finish := context.WithTimeout(t.Context(), 5*time.Second)
 	defer finish()

@@ -30,8 +30,46 @@ import (
 
 type reportAPI struct {
 	*accessAPI
-	decisions []string
-	decision  func(string) error
+	decisions    []string
+	decision     func(string) error
+	legacyReport bool
+	closures     []agentcontract.ReportJobClose
+	closeError   error
+}
+
+// Serialize historical inputs as an older receiver did, before any publication
+// proof for the assignment is recorded by the fixture.
+func legacyReportInput(env conversation.Envelope) error {
+	a, err := agentcontract.Decode(*env.AccessContext.Assignment)
+	if err != nil {
+		return err
+	}
+	a.ReportJob = nil
+	if err = a.Seal(os.Getenv("ORPHEUS_AUDIENCE_SECRET")); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(a)
+	if err == nil {
+		*env.AccessContext.Assignment = raw
+	}
+	return err
+}
+
+func (a *reportAPI) Submit(ctx context.Context, w config.Workflow, env conversation.Envelope, msgs []conversation.InputMessage, sid, rid, pred string) (conversation.Accepted, error) {
+	if a.legacyReport && env.Report != nil {
+		if err := legacyReportInput(env); err != nil {
+			return conversation.Accepted{}, err
+		}
+	}
+	return a.accessAPI.Submit(ctx, w, env, msgs, sid, rid, pred)
+}
+
+func (a *reportAPI) CloseReportJob(_ context.Context, req agentcontract.ReportJobClose) error {
+	if !req.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET")) {
+		return errors.New("closure signature invalid")
+	}
+	a.closures = append(a.closures, req)
+	return a.closeError
 }
 
 func (a *reportAPI) Run(_ context.Context, sid, rid string) (conversation.Run, error) {

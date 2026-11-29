@@ -137,8 +137,13 @@ func (x *reportRequest) originCurrent(ctx context.Context) error {
 	if !reportHookActive(r, now) || x.assignment.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), now) != nil {
 		return errReportWindow
 	}
-	_, err = x.e.reportCommand(ctx, x.card, x.env)
-	return err
+	if _, err = x.e.reportCommand(ctx, x.card, x.env); err != nil {
+		return err
+	}
+	if x.assignment.ReportJob != nil {
+		return checkReportWriter(ctx, x.card, x.env.Report, x.assignment)
+	}
+	return nil
 }
 
 // Core starts the hook before it starts the model's execution deadline.
@@ -164,6 +169,9 @@ func (x *reportRequest) current(ctx context.Context) error {
 	if err := x.originCurrent(ctx); err != nil {
 		return err
 	}
+	if x.assignment.ReportJob != nil {
+		return x.e.reportRoute(ctx, x.env, x.assignment)
+	}
 	return x.e.confirmCorporate(ctx, x.assignment)
 }
 
@@ -181,6 +189,11 @@ func (x *reportRequest) permit(ctx context.Context, sha, purpose string) error {
 	if err != nil {
 		return err
 	}
+	if x.assignment.ReportJob != nil && (purpose == "upload" || purpose == "publish") {
+		if err := x.e.confirmCorporate(ctx, x.assignment); err != nil {
+			return err
+		}
+	}
 	return x.originCurrent(ctx)
 }
 
@@ -197,7 +210,7 @@ func (x *reportRequest) serve(ctx context.Context, w http.ResponseWriter, r *htt
 		if x.env.Report.Method != nil {
 			method = x.env.Report.Method.To
 		}
-		data, err = x.e.readBoundFile(ctx, x.w, x.env, x.env.Request.Files[0], method)
+		data, err = x.e.readReportMethod(ctx, x.w, x.env, x.card, method)
 	case r.Method == "GET" && r.PathValue("action") == "checkpoint":
 		data, err = x.restore(ctx)
 	case r.Method == "POST" && r.PathValue("action") == "result":

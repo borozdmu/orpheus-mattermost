@@ -227,3 +227,30 @@ that key. After a restart or expiry, a recorded dispatch requires an accepted
 session in Core before processing continues. If acceptance is still unknown,
 the receiver waits for history. The journal contains no signed request or
 credential. Local validation errors before a dispatch remain recoverable.
+
+
+## Report-job access and cancellation
+
+With a compatible Core and source authority, the first accepted report stage
+establishes the signed assignment for the job. Subsequent stages reference the
+immediately preceding accepted invocation, including a failed attempt before
+a diagnostic retry. A job already running on the previous protocol obtains
+its first assignment at an ordinary verified admission. The original author,
+command, channel, thread and approved method chain stay bound to that job.
+A stage verifies its protected archive and native receipts. Upload and
+publication of protected CRM files also verify the current channel recipients.
+
+At the last HTTP boundary the journal records `job-submit` for each signed
+successor. This identifies the request that may have reached Core. Acceptance
+is confirmed by Core. An explicit Core cancellation or a native final workbook
+receipt fixes the close outcome and target invocation under the same lock.
+The receiver retries an unacknowledged close with its original identifier
+after a restart. It keeps any unsettled external publication recorded.
+
+The receiver reads existing publication journals. After the first new
+`job-submit`, `job-delivered` or `job-cancelled` record, earlier binaries
+reject the journal as an unknown format. Rollback of an active bound job
+requires a receiver that understands these records and the signed Core
+contract. Preserve the original journal inode and all events throughout a
+rollback. Deleting or restoring a previous copy would remove dispatch and
+publication evidence.
