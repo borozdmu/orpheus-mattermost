@@ -24,7 +24,7 @@ func laterReport(a, b [3]int) bool { return slices.Compare(a[:], b[:]) > 0 }
 
 func reservedMethodCommand(text, username string) bool {
 	words := strings.Fields(text)
-	return len(words) >= 2 && words[0] == "@"+username && (words[1] == "/report-upgrade" || words[1] == "/report-upgrade-from-checkpoint")
+	return len(words) >= 2 && words[0] == "@"+username && (words[1] == "/report-upgrade" || words[1] == "/report-upgrade-from-checkpoint" || words[1] == "/report-upgrade-after-checkpoint")
 }
 
 var loadSecondApproval = reportjob.LoadSecondApproval

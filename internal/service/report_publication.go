@@ -161,7 +161,7 @@ func transferReportWriter(ctx context.Context, card reportjob.Card, prev convers
 	event := reportjob.PublicationEvent{Stage: s.Number, Run: run.ID, Invocation: invocation,
 		Action: action, Digest: assignment.Confirmation.Digest, Former: assignment.InvocationID.String(),
 		PriorRun: s.Prior.Run, PriorSHA: s.Prior.SHA}
-	if action == "method-link" {
+	if action == "method-link" || action == "checkpoint-retry" {
 		return journal.PrepareMethodLink(ctx, event)
 	}
 	return journal.Record(ctx, event)
@@ -180,4 +180,23 @@ func handoffRecovery(ctx context.Context, card reportjob.Card, prev conversation
 	// hold under the very lock that removes the former writer's authority.
 	return journal.Record(ctx, reportjob.PublicationEvent{Stage: prev.Report.Number, Run: run.ID, Invocation: invocation,
 		Action: "handoff", Digest: assignment.Confirmation.Digest})
+}
+
+// The receipt for the completed writer and the unclaimed next stage are
+// checked under one lock for both possible admissions.
+func reserveCheckpointSuccessor(ctx context.Context, card reportjob.Card, prev conversation.Envelope, run conversation.Run, a agentcontract.Assignment, out reportjob.Output, inv string, replacement bool) error {
+	j, err := openPublication(card)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = j.File.Close() }()
+	if prev.Report.Storage != j.Approval.Registration() || out.Run != run.ID || out.Session != run.SessionID {
+		return errReportBinding
+	}
+	v := reportjob.PublicationEvent{Stage: prev.Report.Number + 1, Run: run.ID, Former: a.InvocationID.String(), Invocation: inv, Digest: a.Confirmation.Digest, PriorRun: out.Run, PriorSHA: out.SHA, Action: "checkpoint-continue"}
+	if replacement {
+		v.Action = "checkpoint-link"
+		return j.PrepareMethodLink(ctx, v)
+	}
+	return j.Record(ctx, v)
 }
