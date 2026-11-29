@@ -219,16 +219,29 @@ func (e *Engine) confirmCheckpointRetry(ctx context.Context, card reportjob.Card
 				!reportInputBound(p.Workflow, prev, card) {
 				return errReportBinding
 			}
-			if next.LateSourceRetry {
+			switch {
+			case next.StoppedResultSHA != "":
+				a, err := reportAssignment(prev, card, e.SourceID)
+				if err != nil || session.SandboxState != "deleted" {
+					return errReportBinding
+				}
+				boundary, err := stoppedUpload(ctx, card, prev, run, a)
+				if err != nil {
+					return err
+				}
+				if boundary.ResultSHA != next.StoppedResultSHA || boundary.AuditSHA != next.UploadAuditSHA || boundary.Name != next.StoredName || boundary.File != next.StoredFileID || boundary.Invocation != env.AccessContext.InvocationID.String() {
+					return errReportBinding
+				}
+			case next.LateSourceRetry:
 				if session.SandboxState != "deleted" || !lateSourceFailure(prev, run) {
 					return errReportBinding
 				}
-			} else if !signedPreUploadStop(prev, run) {
+			case !signedPreUploadStop(prev, run):
 				return errReportBinding
 			}
 			old := prev.Report
 			if old.Number != next.Number || old.Attempt+1 != next.Attempt || old.Storage != next.Storage ||
-				old.Method == nil || !old.Method.Match(*next.Method) || old.Prior == nil || *old.Prior != *next.Prior ||
+				(old.Method == nil) != (next.Method == nil) || old.Method != nil && !old.Method.Match(*next.Method) || old.Prior == nil || *old.Prior != *next.Prior ||
 				prev.Anchor != env.Anchor || prev.AccessContext.Subject != env.AccessContext.Subject ||
 				prev.AccessProof.ProjectionDigest != env.AccessProof.ProjectionDigest ||
 				!slices.Equal(prev.AccessProof.AudienceSubjects, env.AccessProof.AudienceSubjects) {

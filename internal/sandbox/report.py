@@ -28,6 +28,7 @@ REVIEWED_TRANSPORT_SHA256 = 'ae181f2f646d884af6524548fcfc39f68bfbd5c9464d576b0c6
 # The second dialect belongs only to this complete, reviewed report program.
 PROJECTED_METHOD_SHA256 = '55c23ed814803ef337f3d8d6ca620595a33803bb1b13ce2388d406e141c0ba5f'
 PROJECTED_TRANSPORT_SHA256 = '03af35c0b1866a924584d3e42e2610217561d5ce6d39580024566b69c5239eb3'
+REPORT_ARTIFACT_NAMES = ('report-checkpoint.zip', 'MQL_2026_RetailCRM.xlsx')
 PARTITION_DIAGNOSTICS = {
     'partition_scan': ('data_service_unavailable', 'data_access_denied', 'source_not_granted',
                        'invalid_partition_page', 'incomplete_partition_aliases', 'duplicate_partition_cursor',
@@ -144,22 +145,32 @@ def report_marker(cap, run, purpose, label):
     print(label + ' ' + marker.hexdigest(), flush=True)
 
 def report_exchange(protocol, http, endpoint, cap, run, session, action, limit, data=None, name=None):
+    url = endpoint + '/' + action
     headers = {'Authorization': 'Bearer ' + cap, 'X-Orpheus-Run': run, 'X-Orpheus-Session': session}
     if data is not None:
         headers['Content-Type'] = 'application/octet-stream'
         headers['X-Artifact-SHA256'] = hashlib.sha256(data).hexdigest()
         headers['X-Artifact-Name'] = name
+    def error_reason(error):
+        values = [v for k, v in (error.headers or {}).items() if k.lower() == 'x-orpheus-report-reason']
+        reason = values[0] if len(values) == 1 else None
+        if reason in ('upload-not-started', 'upload-confirmed'):
+            # The native card fixes this exact HTTPS receiver. Redirects are disabled.
+            base = 'https://beta-kord.skillum.ai/mattermost-report/v1/jobs/'
+            if (data is not None and action == 'result' and error.code == 503 and error.geturl() == url
+                    and endpoint.startswith(base) and protocol['valid_run'](endpoint[len(base):])):
+                return reason
+        if reason in ('request', 'stage', 'window', 'origin', 'binding', 'admission',
+                      'method', 'checkpoint', 'result'):
+            return reason
+        return 'unidentified'
     def open_response(timeout):
-        req = urllib.request.Request(endpoint + '/' + action, data=data, headers=headers)
+        req = urllib.request.Request(url, data=data, headers=headers)
         try:
             return http.open(req, timeout=timeout)
         except urllib.error.HTTPError as error:
-            reason = error.headers.get('X-Orpheus-Report-Reason') if error.headers else None
-            if reason not in ('request', 'stage', 'window', 'origin', 'binding', 'admission',
-                              'method', 'checkpoint', 'result'):
-                reason = 'unidentified'
             # Never read a remote error body or print its headers verbatim.
-            print('report-http-v1 ' + action + ' ' + reason + ' ' + str(int(error.code)), flush=True)
+            print('report-http-v1 ' + action + ' ' + error_reason(error) + ' ' + str(int(error.code)), flush=True)
             raise
     def body(response):
         with response:
@@ -168,8 +179,8 @@ def report_exchange(protocol, http, endpoint, cap, run, session, action, limit, 
             return body
     def read():
         return body(open_response(225))
-    # A local DNS lookup precedes connecting to either the endpoint or its
-    # configured proxy. Only that exact failure makes a second open safe.
+    # DNS can fail before connecting. The authenticated receiver can also
+    # confirm that it will resume the exact bytes without a second upload.
     if data is not None:
         report_marker(cap, run, 'attempted-submission', 'report-submission-v1')
         with protocol['step']('report_submission'):
@@ -177,7 +188,11 @@ def report_exchange(protocol, http, endpoint, cap, run, session, action, limit, 
             try:
                 response = open_response(225)
             except urllib.error.URLError as error:
-                if type(error.reason) is not socket.gaierror or error.reason.errno != socket.EAI_AGAIN:
+                if isinstance(error, urllib.error.HTTPError):
+                    if error_reason(error) not in ('upload-not-started', 'upload-confirmed'):
+                        raise
+                    error.close()
+                elif type(error.reason) is not socket.gaierror or error.reason.errno != socket.EAI_AGAIN:
                     raise
                 if time.monotonic() + 1 >= deadline:
                     raise
@@ -228,6 +243,10 @@ def report_step(protocol):
     http = urllib.request.build_opener(protocol['NoRedirect']())
     def exchange(action, limit, data=None, name=None):
         return report_exchange(protocol, http, endpoint, cap, run, session, action, limit, data, name)
+    def publish(name, data):
+        ack = json.loads(exchange('result', 2048, data, name))
+        check(ack == {'sha256': hashlib.sha256(data).hexdigest(), 'status': 'delivered'},
+              'report publication unconfirmed')
     with contextlib.closing(protocol['Store'](work)) as store:
         original = request['files'][0]
         limit = min(request['limits']['max_file_bytes'], request['limits']['max_batch_bytes'])
@@ -241,10 +260,20 @@ def report_step(protocol):
         store.import_input(io.BytesIO(protocol['encode'](request) + b'\n' + protocol['encode'](f) + b'\n' + program))
         store.begin_run(run, request)
         base = protocol['BASE']
+        output_limit = min(32 << 20, request['limits']['max_output_bytes'])
         if stage['stage'] > 1:
-            previous = exchange('checkpoint', min(32 << 20, request['limits']['max_output_bytes']))
+            previous = exchange('checkpoint', output_limit)
             check(hashlib.sha256(previous).hexdigest() == stage['checkpoint_sha256'], 'checkpoint digest mismatch')
             store.write(base + '/report-checkpoint.zip', previous)
+        if 'confirmed_upload' in stage:
+            stored = stage['confirmed_upload']
+            check(type(stored) is dict and set(stored) == {'name', 'sha256'}
+                  and stored['name'] in REPORT_ARTIFACT_NAMES and type(stored['sha256']) is str
+                  and re.fullmatch(r'[0-9a-f]{64}', stored['sha256']), 'invalid confirmed report artifact')
+            data = exchange('stored-result', output_limit)
+            check(hashlib.sha256(data).hexdigest() == stored['sha256'], 'stored report digest mismatch')
+            publish(stored['name'], data)
+            return
         store.json(base + '/report-job.json', stage)
         method = base + '/report-method.zip'
         store.write(method, program)
@@ -261,8 +290,5 @@ def report_step(protocol):
         check(len(candidates) == 1, 'report must produce one artifact')
         path = candidates[0][0]
         name = path[len(out):]
-        check(name in ('report-checkpoint.zip', 'MQL_2026_RetailCRM.xlsx'), 'unexpected report artifact')
-        data = store.read(path, min(request['limits']['max_output_bytes'], 32 << 20))
-        ack = json.loads(exchange('result', 2048, data, name))
-        check(ack == {'sha256': hashlib.sha256(data).hexdigest(), 'status': 'delivered'},
-              'report publication unconfirmed')
+        check(name in REPORT_ARTIFACT_NAMES, 'unexpected report artifact')
+        publish(name, store.read(path, output_limit))

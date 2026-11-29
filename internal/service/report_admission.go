@@ -221,6 +221,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	}
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
 	var handoff, dnsHandoff, checkpointRetry, lateSourceHandoff bool
+	var upload reportjob.PublicationEvent
 	var firstOpening *reportjob.PublicationEvent
 	secondChange := replacement != nil && replacement.Previous != nil
 	chained := secondChange && replacement.Previous.Previous != nil
@@ -263,6 +264,12 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 				return true, err
 			}
 		}
+		if submitted && previousSession.SandboxState == "deleted" {
+			upload, err = stoppedUpload(ctx, card, prev, run, previousAssignment)
+			if err != nil {
+				return true, err
+			}
+		}
 		dnsHandoff = submitted && preconnectSubmissionFailure(prev, run)
 		var recovery string
 		if !submitted && prev.Report.Diagnostic && run.Error == "service_credentials_expired" {
@@ -289,7 +296,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			handoff = ordinaryRetry && recoveredCalculationRetry(prev, run)
 			ordinaryRetry = handoff
 		}
-		if !dnsHandoff && (submitted || recovery == "" && !ordinaryRetry) {
+		if upload.ResultSHA == "" && !dnsHandoff && (submitted || recovery == "" && !ordinaryRetry) {
 			// Only an explicit digest/position receipt can start a subsequent stage.
 			// A single technical notice remains visible if the stage stopped earlier.
 			if err := e.reportStop(ctx, w, prev, run, p); err != nil {
@@ -299,7 +306,8 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 		nextStage = *prev.Report
 		nextStage.Attempt++
-		nextStage.Diagnostic = diagnostic
+		nextStage.Diagnostic = diagnostic || upload.ResultSHA != ""
+		nextStage.StoppedResultSHA, nextStage.UploadAuditSHA, nextStage.StoredName, nextStage.StoredFileID = upload.ResultSHA, upload.AuditSHA, upload.Name, upload.File
 		nextStage.LateSourceRetry = lateSourceHandoff
 		nextStage.Recovery = recovery
 		nextStage.RetryRun = run.ID
@@ -317,7 +325,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	// A chained handover checks the exact old opening, prior receipt and writer
 	// under one lock in PrepareMethodLink. The old writer is already fenced
 	// if the previous process saved this link but never entered HTTP.
-	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry && !lateSourceHandoff {
+	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry && !lateSourceHandoff && upload.ResultSHA == "" {
 		j, openErr := openPublication(card)
 		if openErr != nil {
 			return true, openErr
@@ -399,7 +407,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return true, err
 		}
 	}
-	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry || lateSourceHandoff {
+	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry || lateSourceHandoff || upload.ResultSHA != "" {
 		if _, err = e.reportCommand(ctx, card, next.Envelope); err != nil {
 			return true, err
 		}
@@ -415,6 +423,9 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "checkpoint-retry")
 		case dnsHandoff:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "dns-handoff")
+		case upload.ResultSHA != "":
+			upload.Invocation = invocation
+			err = prepareUploadHandoff(ctx, card, prev.Report, upload)
 		case lateSourceHandoff:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "source-handoff")
 		case handoff:
@@ -589,6 +600,9 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 	req := reportRequest{e: e, w: p.Workflow, env: p.Envelope, card: card}
 	if _, err = req.checkpointReceipt(ctx, snapshot, publisher); err != nil {
 		return err
+	}
+	if p.Envelope.Report.StoppedResultSHA != "" {
+		return e.confirmCheckpointRetry(ctx, card, p, snapshot, publisher)
 	}
 	if p.Envelope.Report.Method.CompletedRun != "" {
 		if p.Envelope.Report.Attempt > 0 {

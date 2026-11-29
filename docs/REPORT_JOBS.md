@@ -263,3 +263,37 @@ requires a receiver that understands these records and the signed Core
 contract. Preserve the original journal inode and all events throughout a
 rollback. Deleting or restoring a previous copy would remove dispatch and
 publication evidence.
+
+## Recovering report file delivery
+
+The receiver records the result digest, the start of its transfer checks,
+the external upload boundary, and the returned native file ID, name and size.
+A temporary failure before an external write records which check stopped.
+The hook may repeat the same POST once with identical bytes, capability and
+deadline after an explicit receiver response. Uncertain external writes
+require native reconciliation. A late genuine post takes precedence.
+
+On a later ordinary stage, the first failed attempt can transfer once to a
+diagnostic successor after its sandbox has closed. This requires the complete
+authenticated hook outcome and the exact journal boundary under the same lock
+that fences the former writer. The successor verifies the original commands,
+method, audience, job authority and prior native checkpoint. If the file was
+already uploaded, the successor reads only the recorded native file, verifies
+its owner, unattached state, length and SHA-256 and publishes those same bytes
+using that file ID. Its successor restores the native delivery and receives the
+run ID of the program that produced the checkpoint.
+
+For the older receiver which wrote its upload intent before checking source
+access, an operator can place a protected `<run UUID>.upload-audit.json` in
+`MM_REPORT_METHOD_APPROVAL_DIR` after reconciling both issuers against the
+same persistent provider audit. The card binds the exact installed receiver,
+job, native commands, stage, source assignment, previous native receipt and
+result. Its evidence must cover both issues through revocation, two distinct
+restore allows before any business reads, and zero later allows or denials.
+The approved run can transfer only from its original upload intent. A missing
+record, uncertain authority, observed native write or mismatched receipt
+requires further reconciliation.
+
+Older binaries reject new file-transfer journal records and the new handoff.
+After the first such record, preserve the original inode and use a compatible
+receiver for any recovery or rollback.
