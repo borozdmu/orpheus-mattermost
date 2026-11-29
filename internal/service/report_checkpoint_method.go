@@ -216,7 +216,14 @@ func (e *Engine) confirmCheckpointRetry(ctx context.Context, card reportjob.Card
 			}
 			prev, err := protectedContract(&session, &run, p.Workflow, env.Key())
 			if err != nil || found || session.ExternalKey != env.Key().External() || run.SessionID != session.ID ||
-				!reportInputBound(p.Workflow, prev, card) || !signedPreUploadStop(prev, run) {
+				!reportInputBound(p.Workflow, prev, card) {
+				return errReportBinding
+			}
+			if next.LateSourceRetry {
+				if session.SandboxState != "deleted" || !lateSourceFailure(prev, run) {
+					return errReportBinding
+				}
+			} else if !signedPreUploadStop(prev, run) {
 				return errReportBinding
 			}
 			old := prev.Report

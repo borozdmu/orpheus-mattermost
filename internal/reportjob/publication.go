@@ -138,6 +138,8 @@ type PublicationEvent struct {
 	Former     string `json:"previous_invocation,omitempty"`
 	PriorRun   string `json:"checkpoint_run,omitempty"`
 	PriorSHA   string `json:"checkpoint_sha256,omitempty"`
+	Connector  string `json:"connector,omitempty"`
+	Source     string `json:"source,omitempty"`
 }
 
 type publicationState struct {
@@ -173,7 +175,7 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		}
 		s.claim = v.Invocation
 		s.handedOff = true
-	case "method-change", "dns-handoff", "method-link":
+	case "method-change", "dns-handoff", "method-link", "source-handoff":
 		if v.Stage < 2 || !GUID(v.Former) || !GUID(v.PriorRun) || !sha.MatchString(v.PriorSHA) ||
 			v.Invocation == v.Former || v.PriorRun == v.Run || s.last != "" || s.opens[v.Run] != v.Former+" "+v.Digest {
 			return false, conflict
@@ -192,8 +194,12 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		} else if s.claim != "" || s.replaced || len(s.opens) != 1 {
 			return false, conflict
 		}
+		if v.Action == "source-handoff" && s.continuation.Action != "" &&
+			(s.continuation.Invocation != v.Former || s.continuation.PriorRun != v.PriorRun || s.continuation.PriorSHA != v.PriorSHA) {
+			return false, conflict
+		}
 		s.claim, s.replaced = v.Invocation, true
-		s.methodLinked = v.Action == "method-link"
+		s.methodLinked = v.Action == "method-link" || v.Action == "source-handoff"
 		if s.methodLinked {
 			s.link = v
 		}
@@ -288,25 +294,25 @@ func (s *publicationState) openedInvocation(invocation string) bool {
 // PrepareMethodLink may re-use an exact, recorded handover before Core HTTP.
 // A process restart cannot reconstruct a request after its dispatch boundary.
 func (p *Publication) PrepareMethodLink(ctx context.Context, v PublicationEvent) error {
-	if v.Action != "method-link" && v.Action != "checkpoint-link" && v.Action != "checkpoint-retry" {
+	if v.Action != "method-link" && v.Action != "checkpoint-link" && v.Action != "checkpoint-retry" && v.Action != "source-handoff" {
 		return errors.New("invalid method link preparation")
 	}
-	return p.visit(ctx, v, prepareMethodLink, nil)
+	return p.visit(ctx, v, prepareMethodLink, nil, nil)
 }
 
 func (p *Publication) Record(ctx context.Context, v PublicationEvent) error {
-	return p.visit(ctx, v, recordEvent, nil)
+	return p.visit(ctx, v, recordEvent, nil, nil)
 }
 
 // Before a new admission, reject a stage carrying any unsettled result
 // intent, even if an inconsistent hook claims it was safe to run again.
 func (p *Publication) CheckUnsubmitted(ctx context.Context, v PublicationEvent) error {
-	return p.visit(ctx, v, checkUnsubmitted, nil)
+	return p.visit(ctx, v, checkUnsubmitted, nil, nil)
 }
 
 func publicationBoundary(action string) bool {
 	switch action {
-	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue", "checkpoint-retry":
+	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue", "checkpoint-retry", "source-handoff":
 		return true
 	}
 	return false
@@ -318,6 +324,9 @@ const (
 	recordEvent journalOperation = iota
 	checkUnsubmitted
 	prepareMethodLink
+	readAuthorityClose
+	selectAuthorityClose
+	checkAuthorityStage
 )
 
 type retryHistory struct {
@@ -329,10 +338,10 @@ type retryHistory struct {
 // have opened the same ordinary stage. Its storage must still contain exactly
 // those two openings and the previous checkpoint's completed delivery.
 func (p *Publication) CheckRetryHistory(ctx context.Context, first, second PublicationEvent, prior Output) error {
-	return p.visit(ctx, second, checkUnsubmitted, &retryHistory{first, prior})
+	return p.visit(ctx, second, checkUnsubmitted, &retryHistory{first, prior}, nil)
 }
 
-func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation journalOperation, history *retryHistory) error {
+func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation journalOperation, history *retryHistory, selected *PublicationEvent) error {
 	f := p.File
 	for {
 		if err := ctx.Err(); err != nil {
@@ -374,11 +383,31 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		}
 		return s
 	}
+	authority := authorityJournal{children: make(map[string]PublicationEvent)}
 	apply := func(v PublicationEvent) (bool, error) {
+		if authorityEvent(v.Action) {
+			return authority.apply(v, state(v.Stage))
+		}
+		if v.Connector != "" || v.Source != "" {
+			return false, errors.New("unexpected report authority route")
+		}
+		if authority.close.Action != "" && v.Action != "receipt" {
+			return false, errAuthorityClosed
+		}
 		if publicationBoundary(v.Action) {
 			prior := states[v.Stage-1]
 			if prior == nil || prior.last != "receipt" || prior.result.Run != v.PriorRun || prior.result.Digest != v.PriorSHA {
 				return false, errors.New("prior checkpoint receipt changed")
+			}
+			if v.Action == "source-handoff" {
+				if _, ok := authority.children[v.Run]; ok {
+					return false, errors.New("report successor already dispatched")
+				}
+				for stage := range states {
+					if stage > v.Stage {
+						return false, errors.New("a later report stage is already recorded")
+					}
+				}
 			}
 			if v.Action == "checkpoint-link" || v.Action == "checkpoint-continue" {
 				if prior.result.Invocation != v.Former || prior.opens[v.Run] != v.Former+" "+v.Digest {
@@ -399,6 +428,12 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		if publicationBoundary(old.Action) {
 			fields = append(fields, "previous_invocation", "checkpoint_run", "checkpoint_sha256")
 		}
+		if authorityEvent(old.Action) {
+			fields = append(fields, "connector", "source")
+			if old.Action == "job-submit" || old.Former != "" {
+				fields = append(fields, "previous_invocation")
+			}
+		}
 		if !exactJSONFields(line, fields...) {
 			return errors.New("corrupt publication journal")
 		}
@@ -407,7 +442,37 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 			return errors.New("inconsistent publication journal")
 		}
 	}
+	if operation == readAuthorityClose {
+		*selected = authority.close
+		return ctx.Err()
+	}
+	if operation == selectAuthorityClose {
+		if authority.close.Action != "" {
+			if authority.close.Digest != v.Digest || authority.close.Source != v.Source || authority.close.Connector != v.Connector {
+				return errors.New("report closure binding changed")
+			}
+			*selected = authority.close
+			return f.Sync()
+		}
+		if v.Action == "job-cancelled" {
+			if child, ok := authority.children[v.Run]; ok {
+				if child.Former != v.Invocation || child.Digest != v.Digest || child.Source != v.Source || child.Connector != v.Connector {
+					return errors.New("report successor identity changed")
+				}
+				v.Invocation, v.Former = child.Invocation, child.Former
+			}
+		}
+		*selected = v
+	} else if authority.close.Action != "" && v.Action != "receipt" {
+		return errAuthorityClosed
+	}
 	current := state(v.Stage)
+	if operation == checkAuthorityStage {
+		if current.claim != "" && current.claim != v.Invocation || current.last != "" && current.result.Invocation != v.Invocation {
+			return errors.New("report writer changed")
+		}
+		return ctx.Err()
+	}
 	if history != nil {
 		first, prior := history.first, states[v.Stage-1]
 		if first.Stage != v.Stage || first.Run == v.Run || first.Invocation == v.Invocation || len(current.opens) != 2 ||
@@ -427,7 +492,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		return ctx.Err()
 	}
 	if operation == prepareMethodLink && (current.link == v || current.retry == v) {
-		if current.claim != v.Invocation || current.last != "" || current.submit.Action != "" || current.openedInvocation(v.Invocation) {
+		if _, sent := authority.children[v.Run]; sent || current.claim != v.Invocation || current.last != "" || current.submit.Action != "" || current.openedInvocation(v.Invocation) {
 			return errors.New("method registration already dispatched or opened")
 		}
 		return f.Sync()

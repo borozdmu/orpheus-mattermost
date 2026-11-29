@@ -20,6 +20,17 @@ import (
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
+func TestRunPreservesNativeHookFailure(t *testing.T) {
+	var source api.Run
+	if err := json.Unmarshal([]byte(`{"status":"failed","error":{"code":"hook_failed"},"hooks":[{"name":"before_run","error":{"code":"hook_failed"},"exit_code":1,"signal":null},{"name":"after_run","signal":15}]}`), &source); err != nil {
+		t.Fatal(err)
+	}
+	v := run(source)
+	if v.Error != "hook_failed" || len(v.Hooks) != 2 || v.Hooks[0].Error != "hook_failed" || v.Hooks[0].ExitCode == nil || *v.Hooks[0].ExitCode != 1 || v.Hooks[0].Signal != nil || v.Hooks[1].ExitCode != nil || v.Hooks[1].Signal == nil || *v.Hooks[1].Signal != 15 {
+		t.Fatal("hook error, exit status or signal lost in the Core response")
+	}
+}
+
 func TestSessionRecoversOnlyExactPinnedLocalExport(t *testing.T) {
 	for _, hook := range []string{"", sandbox.BeforeRun(), sandbox.AfterRun(), sandbox.LocalBeforeRun(""), sandbox.LocalAfterRun(), sandbox.LocalAfterRun() + "# changed\n"} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

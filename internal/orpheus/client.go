@@ -36,6 +36,7 @@ type Client struct {
 	cursors         map[string]string
 	reportCard      func() (reportjob.Card, error)
 	methodApprovals reportjob.MethodApprovals
+	authoritySubmit func(context.Context, reportjob.Card, reportjob.Stage, reportjob.PublicationEvent) error
 	methodSubmit    func(context.Context, reportjob.Card, reportjob.Stage, string, string) error
 }
 
@@ -67,7 +68,7 @@ func New(c config.Config, token string) (*Client, error) {
 	return &Client{
 		api: a, stream: stream, Config: c, cursors: map[string]string{},
 		reportCard: reportjob.Load, methodApprovals: reportjob.NativeMethodApprovals(),
-		methodSubmit: reportjob.RecordMethodSubmit,
+		methodSubmit: reportjob.RecordMethodSubmit, authoritySubmit: reportjob.RecordAuthoritySubmit,
 	}, err
 }
 func decode[T any](res *http.Response, err error) (T, error) {
@@ -160,7 +161,7 @@ func (c *Client) Runs(ctx context.Context, id string) ([]conversation.Run, error
 	return result, nil
 }
 func run(r api.Run) conversation.Run {
-	v := conversation.Run{CancelRequested: r.CancelRequestedAt != nil, Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
+	v := conversation.Run{CancelRequested: r.CancelRequestedAt != nil, Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), StopMethod: ptr(r.StopMethod), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
 	if r.Phase != nil {
 		v.Phase = string(*r.Phase)
 	}
@@ -172,7 +173,10 @@ func run(r api.Run) conversation.Run {
 		v.FinalMessageID = r.FinalMessage.ID.String()
 	}
 	for _, h := range r.Hooks {
-		item := conversation.Hook{StartedAt: h.StartedAt, DeadlineAt: h.DeadlineAt, FinishedAt: h.FinishedAt, Name: string(h.Name), Status: string(h.Status), Completeness: string(h.OutputCompleteness)}
+		item := conversation.Hook{StartedAt: h.StartedAt, DeadlineAt: h.DeadlineAt, FinishedAt: h.FinishedAt, ExitCode: h.ExitCode, Signal: h.Signal, Name: string(h.Name), Status: string(h.Status), Completeness: string(h.OutputCompleteness)}
+		if h.Error != nil {
+			item.Error = h.Error.Code
+		}
 		if h.Output != nil {
 			data, err := h.Output.AsTextResult()
 			if err == nil {
@@ -379,6 +383,14 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		env = map[string]string{}
 		envFrom = []string{}
 	}
+	if e.Report == nil && access != nil && access.Assignment != nil {
+		var candidate struct {
+			ReportJob *agentcontract.ReportJob `json:"report_job"`
+		}
+		if err := json.Unmarshal(*access.Assignment, &candidate); err != nil || candidate.ReportJob != nil {
+			return conversation.Accepted{}, errors.New("unexpected report authority on ordinary input")
+		}
+	}
 	var methodCard reportjob.Card
 	var methodAssignment agentcontract.Assignment
 	if stage := e.Report; stage != nil {
@@ -396,7 +408,13 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		if err != nil {
 			return conversation.Accepted{}, err
 		}
-		if stage.Method != nil {
+		if a.ReportJob != nil {
+			binding, err := e.ReportBinding(card)
+			if err != nil || len(input) != 1 || input[0].Text != a.Text || a.ReportJob.InputSHA256 != agentcontract.ReportInputSHA256(input[0].Text) || len(e.Request.Files) != 1 || a.ReportJob.JobID.String() != card.Job || a.ReportJob.BindingSHA256 != binding {
+				return conversation.Accepted{}, errors.New("report authority does not match its original command")
+			}
+		}
+		if stage.Method != nil || a.ReportJob != nil {
 			methodAssignment = a
 			f := e.Request.Files[0]
 			if access.InvocationID != stage.Invocation(e.Key().Invocation(e.Anchor)) || a.InvocationID != access.InvocationID ||
@@ -488,6 +506,11 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	switch operation {
 	case "session":
 		var editors []api.RequestEditorFn
+		if methodAssignment.ReportJob != nil {
+			editors = append(editors, func(_ context.Context, req *http.Request) error {
+				return agentcontract.SignReportRequest(req, os.Getenv("ORPHEUS_AUDIENCE_SECRET"))
+			})
+		}
 		if e.Report != nil && e.Report.MethodSubmitPredecessor() != "" {
 			if e.Predecessor != e.Report.MethodSubmitPredecessor() || predecessor != e.Predecessor {
 				return conversation.Accepted{}, errors.New("invalid method registration identity")
@@ -513,6 +536,20 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 					return err
 				}
 				return c.methodSubmit(ctx, methodCard, *e.Report, access.InvocationID.String(), attachments.Hash(material))
+			})
+		}
+		if job := methodAssignment.ReportJob; job != nil && job.PreviousInvocationID != nil {
+			if e.Predecessor != predecessor || !reportjob.GUID(predecessor) {
+				return conversation.Accepted{}, errors.New("invalid report authority predecessor")
+			}
+			// Last editor, after request authentication and any method registration.
+			// Persistence precedes HTTP. It proves which request may have reached
+			// Core and cannot serve as a receipt of its acceptance.
+			editors = append(editors, func(ctx context.Context, _ *http.Request) error {
+				return c.authoritySubmit(ctx, methodCard, *e.Report, reportjob.PublicationEvent{
+					Stage: e.Report.Number, Run: predecessor, Former: job.PreviousInvocationID.String(),
+					Invocation: methodAssignment.InvocationID.String(), Digest: job.BindingSHA256, Action: "job-submit", Connector: methodAssignment.Delivery.Connector, Source: methodAssignment.Delivery.Source,
+				})
 			})
 		}
 		result, err = decode[api.Accepted](c.api.CreateSession(ctx, &api.CreateSessionParams{IdempotencyKey: &key}, sessionBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.

@@ -166,7 +166,7 @@ func validateProtectedContext(env conversation.Envelope, w config.Workflow) erro
 }
 
 func protectedContract(s *conversation.Session, r *conversation.Run, w config.Workflow, key conversation.Key) (conversation.Envelope, error) {
-	if s == nil || r == nil {
+	if s == nil || r == nil || w.Access == nil {
 		return conversation.Envelope{}, errors.New("missing protected run")
 	}
 	env, err := contract(*s, *r)
@@ -181,8 +181,37 @@ func protectedContract(s *conversation.Session, r *conversation.Run, w config.Wo
 			return env, errors.New("unknown report admission")
 		}
 		invocation = env.Report.Invocation(invocation)
+		if a == nil || a.Assignment == nil {
+			return env, errReportBinding
+		}
+		signed, err := reportAssignment(env, card, key.Source)
+		if err != nil {
+			return env, err
+		}
+		if err = frozenReportContext(env, w, signed); err != nil {
+			return env, err
+		}
+		if signed.ReportJob != nil {
+			// During before_run the input can still be pending delivery to the model.
+			// The run itself has already been durably registered with this one input.
+			count := 0
+			for _, m := range s.Messages {
+				if m.RunID != r.ID || m.Role != "user" {
+					continue
+				}
+				if m.ExternalKey != key.MessageKey(env.Anchor) || m.Text != signed.Text || !conversation.HasMetadata(m.Metadata) {
+					return env, errReportBinding
+				}
+				count++
+			}
+			if count != 1 {
+				return env, errReportBinding
+			}
+		}
+	} else if err = validateProtectedContext(env, w); err != nil {
+		return env, err
 	}
-	if validateProtectedContext(env, w) != nil || env.ContextStart == nil || env.ContextStart.CreatedAt <= 0 || !config.ValidID(env.ContextStart.PostID) || env.Key() != key || a.InvocationID != invocation {
+	if env.ContextStart == nil || env.ContextStart.CreatedAt <= 0 || !config.ValidID(env.ContextStart.PostID) || env.Key() != key || a.InvocationID != invocation {
 		return env, errors.New("unknown protected context provenance")
 	}
 	return env, nil

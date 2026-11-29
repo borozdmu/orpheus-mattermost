@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus/agentcontract"
@@ -62,6 +63,12 @@ func corporateReaders(w config.Workflow, roster []string) ([]agentcontract.Princ
 	return readers, nil
 }
 func corporateAssignment(p *pending) error {
+	return signCorporateAssignment(p, nil)
+}
+
+// An accepted predecessor supplies the already authorised identity and scope.
+// A missing report grant on a legacy predecessor requires one ordinary admission.
+func signCorporateAssignment(p *pending, predecessor *agentcontract.Assignment) error {
 	w := p.Workflow
 	if w.AgentID == "" {
 		return nil
@@ -70,14 +77,20 @@ func corporateAssignment(p *pending) error {
 	if a == nil || proof == nil || proof.Audience == nil || !w.Access.VerifyAccountCards {
 		return errors.New("corporate agent requires confirmed employee cards")
 	}
-	readers, err := corporateReaders(w, proof.AudienceSubjects)
-	if err != nil {
-		return err
-	}
+	var readers []agentcontract.Principal
 	var author agentcontract.Principal
-	for _, r := range readers {
-		if r.ID == a.Subject.ID {
-			author = r
+	var err error
+	if predecessor != nil && predecessor.ReportJob != nil {
+		readers, author = predecessor.Readers, predecessor.Author
+	} else {
+		readers, err = corporateReaders(w, proof.AudienceSubjects)
+		if err != nil {
+			return err
+		}
+		for _, r := range readers {
+			if r.ID == a.Subject.ID {
+				author = r
+			}
 		}
 	}
 	var text []string
@@ -85,6 +98,34 @@ func corporateAssignment(p *pending) error {
 		text = append(text, m.Text)
 	}
 	task := agentcontract.Assignment{Audience: *proof.Audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: strings.Join(text, "\n\n"), Delivery: agentcontract.Route{Connector: "mattermost", Source: p.Envelope.Source, Chat: p.Envelope.Channel, Thread: p.Envelope.Root, Message: p.Envelope.Anchor}, Confirmation: agentcontract.Confirmation{Revision: w.EffectiveRevision, ObservedAt: a.ContextObservedAt}}
+	if stage := p.Envelope.Report; stage != nil {
+		card, err := loadReportCard()
+		if err != nil {
+			return err
+		}
+		binding, err := p.Envelope.ReportBinding(card)
+		if err != nil {
+			return err
+		}
+		if len(p.Messages) != 1 {
+			return errReportBinding
+		}
+		job, err := uuid.Parse(stage.Job)
+		if err != nil {
+			return errReportBinding
+		}
+		task.ReportJob = &agentcontract.ReportJob{JobID: job, BindingSHA256: binding, InputSHA256: agentcontract.ReportInputSHA256(p.Messages[0].Text)}
+		switch {
+		case predecessor != nil && predecessor.ReportJob != nil:
+			old := predecessor.ReportJob
+			if old.JobID != task.ReportJob.JobID || old.BindingSHA256 != binding || predecessor.InvocationID == a.InvocationID {
+				return errReportBinding
+			}
+			task.ReportJob.PreviousInvocationID = new(predecessor.InvocationID)
+		case predecessor == nil && (stage.Number != 1 || stage.Attempt != 0):
+			return errReportBinding
+		}
+	}
 	for _, f := range p.Envelope.Request.Files {
 		task.Attachments = append(task.Attachments, agentcontract.Attachment{ID: f.FileID, Name: f.Name})
 	}

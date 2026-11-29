@@ -80,14 +80,21 @@ func (m *Manager) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /mattermost-report/v1/jobs/{job}/{action}", m.reportHTTP)
 	mux.HandleFunc("POST /mattermost-report/v1/jobs/{job}/{action}", m.reportHTTP)
-	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(m.Logger, func(ctx context.Context, a agentcontract.Assignment) error {
-		for _, c := range m.connections {
-			if c.runtime.Engine.SourceID == a.Delivery.Source {
-				return c.runtime.Engine.confirmExternal(ctx, a)
+	lookup := func(report bool) func(context.Context, agentcontract.Assignment) error {
+		return func(ctx context.Context, a agentcontract.Assignment) error {
+			for _, c := range m.connections {
+				e := c.runtime.Engine
+				if e.SourceID == a.Delivery.Source {
+					if report {
+						return e.confirmReportStage(ctx, a)
+					}
+					return e.confirmExternal(ctx, a)
+				}
 			}
+			return errors.New("unknown connector")
 		}
-		return errors.New("unknown connector")
-	}))
+	}
+	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(m.Logger, lookup(false), lookup(true)))
 	schedules, err := scheduleHandler(func(source string) *Engine {
 		for _, c := range m.connections {
 			if c.runtime.Engine.SourceID == source {

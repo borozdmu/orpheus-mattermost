@@ -194,16 +194,17 @@ func (s Stage) ApprovedSecond(c Card, first MethodApproval, a SecondApproval) bo
 }
 
 type Stage struct {
-	Card       string          `json:"card_sha256"`
-	Job        string          `json:"job_id"`
-	Number     int             `json:"stage"`
-	Attempt    int             `json:"attempt,omitzero"`
-	Diagnostic bool            `json:"diagnostic_replay,omitzero"`
-	Recovery   string          `json:"operator_recovery_sha256,omitzero"`
-	Storage    string          `json:"publication_storage_sha256,omitzero"`
-	RetryRun   string          `json:"retry_run,omitzero"`
-	Prior      *Output         `json:"previous,omitempty"`
-	Method     *MethodRevision `json:"method_revision,omitempty"`
+	Card            string          `json:"card_sha256"`
+	Job             string          `json:"job_id"`
+	Number          int             `json:"stage"`
+	Attempt         int             `json:"attempt,omitzero"`
+	Diagnostic      bool            `json:"diagnostic_replay,omitzero"`
+	LateSourceRetry bool            `json:"late_source_retry,omitzero"`
+	Recovery        string          `json:"operator_recovery_sha256,omitzero"`
+	Storage         string          `json:"publication_storage_sha256,omitzero"`
+	RetryRun        string          `json:"retry_run,omitzero"`
+	Prior           *Output         `json:"previous,omitempty"`
+	Method          *MethodRevision `json:"method_revision,omitempty"`
 }
 
 func (s Stage) FirstChainedStage() bool {
@@ -214,6 +215,9 @@ func (s Stage) FirstChainedStage() bool {
 // A retry of the first v4 stage has the failed writer as its admission
 // predecessor. Its immutable input is still the earlier completed checkpoint.
 func (s Stage) MethodSubmitPredecessor() string {
+	if s.LateSourceRetry {
+		return s.RetryRun
+	}
 	if s.FirstChainedStage() {
 		return s.Method.RegistrationRun()
 	}
@@ -228,6 +232,9 @@ func (s Stage) Valid(c Card) bool {
 		return false
 	}
 	if s.Method != nil && (!s.Method.valid(c) || s.Number < s.Method.First) {
+		return false
+	}
+	if s.LateSourceRetry && (!s.Diagnostic || s.Storage == "" || s.Recovery != "" || s.Method == nil || s.Method.CompletedRun == "" || s.Number <= s.Method.First) {
 		return false
 	}
 	if s.Diagnostic && (s.Number < 2 || s.Attempt != 1) {
@@ -274,7 +281,9 @@ func (s Stage) logicalInvocation(anchor uuid.UUID) uuid.UUID {
 	}
 	if s.Method != nil {
 		domain := "orpheus.mattermost.method-invocation.v1"
-		if s.Diagnostic {
+		if s.LateSourceRetry {
+			domain = "orpheus.mattermost.late-source-diagnostic.v1"
+		} else if s.Diagnostic {
 			domain = "orpheus.mattermost.method-diagnostic-invocation.v1"
 		}
 		b, _ := json.Marshal([]any{domain, s.Job, s.Number, s.Method, s.Prior, s.Attempt, s.RetryRun})

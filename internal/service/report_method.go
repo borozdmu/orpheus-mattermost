@@ -58,7 +58,7 @@ func (e *Engine) reportCommand(ctx context.Context, card reportjob.Card, env con
 	}
 	u := env.Report.Method
 	if u == nil {
-		if !reportjob.MatchesCommand(post.Message, e.Bot.Username, card) {
+		if len(env.Request.Files) != 1 || len(post.FileIDs) != 1 || post.FileIDs[0] != env.Request.Files[0].FileID || !reportjob.MatchesCommand(post.Message, e.Bot.Username, card) {
 			return empty, errReportOrigin
 		}
 		return post, nil

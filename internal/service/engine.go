@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/orpheus-agents/orpheus-mattermost/internal/feedback"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/agentbox"
@@ -52,6 +54,7 @@ type Sandbox interface {
 }
 
 type pending struct {
+	reportParent  *acceptedReport
 	VoicePrepared bool
 
 	Channel                   mattermost.Channel
@@ -66,10 +69,13 @@ type VoiceTranscriber interface {
 }
 
 type Engine struct {
-	reportMu        sync.Mutex
-	corporateMu     sync.RWMutex
-	corporateConfig *config.Config
-	Voice           VoiceTranscriber
+	submittingReport *pending
+	currentReport    acceptedReport
+	reportMu         sync.Mutex
+	closedReport     uuid.UUID
+	corporateMu      sync.RWMutex
+	corporateConfig  *config.Config
+	Voice            VoiceTranscriber
 
 	Config       config.Config
 	MM           MM
@@ -483,11 +489,31 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
+	if err := e.resumeReportClose(ctx, w, key, snapshot); err != nil {
+		return err
+	}
 	current, run, err := active(snapshot)
 	if err != nil {
 		return err
 	}
+	if run != nil && run.CancelRequested {
+		if handled, err := e.closeCancelledReport(ctx, w, key, current, run); handled || err != nil {
+			return err
+		}
+	}
 	if !inScope {
+		// Even without access to the native thread, Core's recorded cancellation
+		// closes the latest accepted stage. A lost admission is never guessed.
+		if run == nil {
+			for _, session := range slices.Backward(snapshot.Sessions) {
+				if last := session.Latest(); last != nil {
+					if _, err := e.closeCancelledReport(ctx, w, key, &session, last); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
 		e.clear(key)
 		if run != nil {
 			err = e.API.Cancel(ctx, current.ID, run.ID)
@@ -537,6 +563,20 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		return nil
 	}
 	if frozen, ok := e.get(key); ok {
+		if frozen.reportParent != nil {
+			for _, s := range snapshot.Sessions {
+				if s.ID != frozen.reportParent.session {
+					continue
+				}
+				for _, r := range s.Runs {
+					if r.ID == frozen.Predecessor && r.CancelRequested {
+						if handled, err := e.closeCancelledReport(ctx, w, key, &s, &r); handled || err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
 		if w.AdmissionCheckpoint != nil && frozen.Workflow.EffectiveRevision != w.EffectiveRevision {
 			return errors.New("pending admission belongs to a previous ownership period")
 		}
@@ -918,10 +958,22 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return err
 		}
 	}
-	if stage := p.Envelope.Report; stage != nil && stage.Method != nil {
+	if stage := p.Envelope.Report; stage != nil {
 		card, err := loadReportCard()
 		if err != nil {
 			return err
+		}
+		a, err := reportAssignment(p.Envelope, card, e.SourceID)
+		if err != nil {
+			return err
+		}
+		if a.ReportJob != nil {
+			if err := checkReportWriter(ctx, card, stage, a); err != nil {
+				return err
+			}
+			if err := e.reportRoute(ctx, p.Envelope, a); err != nil {
+				return err
+			}
 		}
 		if stage.MethodSubmitPredecessor() != "" {
 			if err := e.confirmMethodRegistration(ctx, card, p); err != nil {
@@ -932,7 +984,12 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return err
 		}
 	}
-	_, err := e.API.Submit(ctx, p.Workflow, p.Envelope, p.Messages, p.Session, p.Run, p.Predecessor)
+	var err error
+	if p.Envelope.Report != nil {
+		_, err = e.submitReport(ctx, p)
+	} else {
+		_, err = e.API.Submit(ctx, p.Workflow, p.Envelope, p.Messages, p.Session, p.Run, p.Predecessor)
+	}
 	if err == nil {
 		e.clear(key)
 		if e.Notify != nil {

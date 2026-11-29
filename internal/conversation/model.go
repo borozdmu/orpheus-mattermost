@@ -128,6 +128,9 @@ type Hook struct {
 	StartedAt    *time.Time
 	DeadlineAt   *time.Time
 	FinishedAt   *time.Time
+	ExitCode     *int
+	Signal       *int
+	Error        string
 	Name         string
 	Status       string
 	Completeness string
@@ -144,6 +147,7 @@ type Run struct {
 	Observation     string
 	Error           string
 	ErrorMessage    string
+	StopMethod      string
 	StopReason      string
 	AgentStatus     string
 	Hooks           []Hook

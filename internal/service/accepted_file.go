@@ -13,6 +13,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 )
 
 // CheckAcceptedFile reads exactly one accepted trigger attachment using the
@@ -85,6 +86,30 @@ func (e *Engine) readBoundFile(ctx context.Context, w config.Workflow, env conve
 		}
 		return e.workflowGate(ctx, w, env, audience, []string{post.UserID})
 	}
+	return e.readNativeFile(ctx, w, env, file, sha, check)
+}
+
+// The program file belongs to the signed native command and is read by the receiver.
+func (e *Engine) readReportMethod(ctx context.Context, w config.Workflow, env conversation.Envelope, card reportjob.Card, sha string) ([]byte, error) {
+	a, err := reportAssignment(env, card, e.SourceID)
+	if err != nil || len(env.Request.Files) != 1 {
+		return nil, errReportBinding
+	}
+	file := env.Request.Files[0]
+	if a.ReportJob == nil {
+		return e.readBoundFile(ctx, w, env, file, sha)
+	}
+	check := func() error {
+		if err := e.reportRoute(ctx, env, a); err != nil {
+			return err
+		}
+		_, err := e.reportCommand(ctx, card, env)
+		return err
+	}
+	return e.readNativeFile(ctx, w, env, file, sha, check)
+}
+
+func (e *Engine) readNativeFile(ctx context.Context, w config.Workflow, env conversation.Envelope, file attachments.InputFile, sha string, check func() error) ([]byte, error) {
 	if err := check(); err != nil {
 		return nil, err
 	}

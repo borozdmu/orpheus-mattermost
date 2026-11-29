@@ -2,6 +2,7 @@ package orpheus
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -77,6 +78,8 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 		{"changed-confirmed-run", r4, approved.FileName, r4.CompletedSHA, r4.CompletedPosition, r4.First, func(e *conversation.Envelope) { e.Report.Prior.Run = uuid.NewString() }},
 		{"continued-after-checkpoint", r4, approved.FileName, hash("7"), 80, r4.First + 1, nil},
 		{"registration-unavailable", r3, third.FileName, third.Checkpoint, third.Position, r3.First, nil},
+		{"late-source-bootstrap", r4, approved.FileName, hash("7"), 292, r4.First + 1, nil},
+		{"late-source-successor", r4, approved.FileName, hash("7"), 292, r4.First + 1, nil},
 		{"continued-third", r3, third.FileName, hash("4"), 35, r3.First + 1, nil},
 		{"changed-message", r3, third.FileName, third.Checkpoint, third.Position, r3.First, func(e *conversation.Envelope) { e.Versions[0].Hash = hash("f") }},
 		{"prior-native-run-changed", r3, third.FileName, third.Checkpoint, third.Position, r3.First, func(e *conversation.Envelope) { e.Predecessor = uuid.NewString() }},
@@ -100,6 +103,9 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 			if tc.name == "checkpoint-first-stage-retry" || tc.name == "retry-wrong-predecessor" || tc.name == "v3-first-stage-retry" {
 				s.Attempt, s.RetryRun = 1, uuid.NewString()
 			}
+			if strings.HasPrefix(tc.name, "late-source-") {
+				s.Attempt, s.Diagnostic, s.LateSourceRetry, s.RetryRun = 1, true, true, uuid.NewString()
+			}
 			e := conversation.Envelope{Schema: 1, Source: "synthetic", Workflow: card.Workflow, Channel: card.Channel, Root: card.Thread, Anchor: post, Versions: []conversation.Version{{ID: post, Hash: tc.method.PostHash}}, Report: s, Request: attachments.Request{Schema: 1, SourceID: "synthetic", ChannelID: card.Channel, RootID: card.Thread, AnchorID: post, Files: []attachments.InputFile{{PostID: post, FileID: tc.method.File, Name: tc.filename, Origin: "thread", Size: 1200, ChannelID: card.Channel}}}}
 			predecessor := s.Prior.Run
 			if s.MethodSubmitPredecessor() != "" {
@@ -110,6 +116,17 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 			actor := agentcontract.Principal{Namespace: "mattermost:test", ID: card.Actor, PrincipalID: "subject"}
 			now := time.Now().UTC()
 			task := agentcontract.Assignment{Schema: agentcontract.Version, Agent: wf.AgentID, InvocationID: selected, Author: actor, Readers: []agentcontract.Principal{actor}, Audience: agentcontract.Audience{Kind: "exact", Instance: "test", ChannelID: card.Channel, ChannelType: "P", Complete: true}, Text: "continue report", Attachments: []agentcontract.Attachment{{ID: tc.method.File, Name: tc.filename}}, Delivery: agentcontract.Route{Connector: "mattermost", Source: e.Source, Chat: card.Channel, Thread: card.Thread, Message: post}, Confirmation: agentcontract.Confirmation{Revision: "test", ObservedAt: now}}
+			// Exercise the current grant format as well as historical unbound inputs.
+			if tc.name == "third" || tc.name == "continued-third" || tc.name == "approved-next-checkpoint" || s.LateSourceRetry {
+				binding, err := e.ReportBinding(card)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task.ReportJob = &agentcontract.ReportJob{JobID: uuid.MustParse(card.Job), BindingSHA256: binding, InputSHA256: agentcontract.ReportInputSHA256(task.Text), PreviousInvocationID: new(uuid.New())}
+			}
+			if tc.name == "late-source-bootstrap" {
+				task.ReportJob.PreviousInvocationID = nil
+			}
 			if err := task.Seal(secret); err != nil {
 				t.Fatal(err)
 			}
@@ -134,6 +151,14 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 				raw, readErr := io.ReadAll(r.Body)
 				if readErr != nil {
 					t.Error(readErr)
+				}
+				if task.ReportJob != nil {
+					id, err := uuid.Parse(r.Header.Get("Idempotency-Key"))
+					if err != nil || !agentcontract.VerifyReportRequest(secret, id, sha256.Sum256(raw), r.Header.Get(agentcontract.ReportRequestHeader)) {
+						t.Error("unsigned or modified SDK request")
+					}
+				} else if r.Header.Get(agentcontract.ReportRequestHeader) != "" {
+					t.Error("signed unrelated legacy request")
 				}
 				if s.MethodSubmitPredecessor() != "" {
 					select {
@@ -175,6 +200,14 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 					},
 				}
 			}
+			recordedAuthority := 0
+			client.authoritySubmit = func(_ context.Context, c reportjob.Card, stage reportjob.Stage, v reportjob.PublicationEvent) error {
+				recordedAuthority++
+				if c != card || task.ReportJob == nil || v != (reportjob.PublicationEvent{Stage: stage.Number, Run: predecessor, Invocation: selected.String(), Former: task.ReportJob.PreviousInvocationID.String(), Digest: task.ReportJob.BindingSHA256, Action: "job-submit", Connector: task.Delivery.Connector, Source: task.Delivery.Source}) {
+					t.Fatal("incorrect authority dispatch identity")
+				}
+				return nil
+			}
 			client.methodSubmit = func(_ context.Context, expected reportjob.Card, stage reportjob.Stage, invocation, digest string) error {
 				if stage.MethodSubmitPredecessor() == "" || expected != card || stage.Method.Approval != tc.method.Approval || invocation != selected.String() {
 					t.Error("wrong report registration")
@@ -185,6 +218,16 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 				registered <- digest
 				return nil
 			}
+			if task.ReportJob != nil {
+				if _, err := client.Submit(t.Context(), wf, e, []conversation.InputMessage{{Text: "changed after sealing"}}, "", "", predecessor); err == nil || len(got) != 0 {
+					t.Fatal("different worker input reached Core")
+				}
+				ordinary := e
+				ordinary.Report = nil
+				if _, err := client.Submit(t.Context(), wf, ordinary, []conversation.InputMessage{{Text: task.Text}}, "", "", predecessor); err == nil || len(got) != 0 {
+					t.Fatal("ordinary input used report authority")
+				}
+			}
 			accepted, err := client.Submit(t.Context(), wf, e, []conversation.InputMessage{{Text: task.Text}}, "", "", predecessor)
 			if tc.change != nil || tc.name == "registration-unavailable" || tc.name == "v3-first-stage-retry" {
 				if err == nil || len(got) != 0 {
@@ -194,6 +237,9 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 			}
 			if err != nil || accepted.RunID == "" || len(got) != 1 {
 				t.Fatalf("expected exactly one accepted HTTP submission: %v", err)
+			}
+			if (task.ReportJob != nil && task.ReportJob.PreviousInvocationID != nil) != (recordedAuthority == 1) {
+				t.Fatal("missing or unexpected report authority dispatch")
 			}
 			body := <-got
 			if body.Env == nil || (*body.Env)["MM_REPORT_METHOD_SHA256"] != tc.method.To || (*body.Env)["MM_REPORT_CAPABILITY"] == "" || body.AccessContext == nil || body.AccessContext.InvocationID != selected || body.AllowMultipleRuns == nil || *body.AllowMultipleRuns {

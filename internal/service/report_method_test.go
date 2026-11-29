@@ -258,7 +258,11 @@ func TestReportMethodRequiresUnchangedCommandsAtByteRelease(t *testing.T) {
 				if op == "result" {
 					b, name = methodWorkbook(t), reportjob.WorkbookName
 				}
-				if code, _ := f.call(t, s.ID, r.ID, token, op, name, b); code != http.StatusForbidden {
+				expect := http.StatusForbidden
+				if issue == "audience" && op != "result" {
+					expect = http.StatusOK
+				} // internal read by the already admitted report
+				if code, _ := f.call(t, s.ID, r.ID, token, op, name, b); code != expect {
 					t.Fatal("method no longer bound to native consent", op, code)
 				}
 			}
