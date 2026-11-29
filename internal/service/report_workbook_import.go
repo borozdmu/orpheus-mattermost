@@ -107,6 +107,11 @@ func hasWorkbookRecipient(readers []agentcontract.Principal, g reportjob.Workboo
 }
 
 func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, card reportjob.Card, g reportjob.WorkbookGrant, request reportjob.ImportRequest) ([]byte, error) {
+	return e.readGrantedWorkbook(ctx, w, card, g, request, reportjob.LoadOwnerWorkbookCorrection)
+}
+
+func (e *Engine) readGrantedWorkbook(ctx context.Context, w config.Workflow, card reportjob.Card, g reportjob.WorkbookGrant, request reportjob.ImportRequest,
+	loadCorrection func(reportjob.WorkbookGrant, string) (reportjob.OwnerWorkbookCorrection, error)) ([]byte, error) {
 	mm, ok := e.MM.(workbookRecipient)
 	if !ok || w.Access == nil {
 		return nil, errReportBinding
@@ -128,8 +133,15 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 	if env.Report.Method != nil {
 		method = env.Report.Method.To
 	}
+	original := g
+	var correction *reportjob.OwnerWorkbookCorrection
 	if method != g.MethodSHA {
-		return nil, errReportBinding
+		doc, err := loadCorrection(g, request.GrantSHA)
+		if err != nil || method != doc.OriginalMethod || !doc.MatchesCheckpoint(env.Report.Prior) {
+			return nil, errReportBinding
+		}
+		correction = &doc
+		original.Post, original.File, original.SHA, original.Size = doc.OriginalPost, doc.OriginalFile, doc.OriginalSHA, doc.OriginalSize
 	}
 	a, err := reportAssignment(env, card, e.SourceID)
 	if err != nil || a.ReportJob == nil {
@@ -142,7 +154,7 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 	if err != nil {
 		return nil, err
 	}
-	err = j.VerifyDeliveredWorkbook(ctx, reportjob.PublicationEvent{Stage: env.Report.Number, Run: r.ID, Invocation: a.InvocationID.String(), Digest: a.ReportJob.BindingSHA256, Source: e.SourceID, File: g.File, ResultSHA: g.SHA, Size: g.Size})
+	err = j.VerifyDeliveredWorkbook(ctx, reportjob.PublicationEvent{Stage: env.Report.Number, Run: r.ID, Invocation: a.InvocationID.String(), Digest: a.ReportJob.BindingSHA256, Source: e.SourceID, File: original.File, ResultSHA: original.SHA, Size: original.Size})
 	_ = j.File.Close()
 	if err != nil {
 		return nil, err
@@ -155,8 +167,23 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 	if err != nil {
 		return nil, err
 	}
-	if out == nil || out.Post != g.Post || out.File != g.File || out.SHA != g.SHA || artifact.Name != reportjob.WorkbookName || artifact.Size != g.Size || !slices.ContainsFunc(posts, func(post mattermost.Post) bool { return finalWorkbookPost(post, g.Post) }) {
+	sourceIndex := slices.IndexFunc(posts, func(post mattermost.Post) bool { return finalWorkbookPost(post, original.Post) })
+	if out == nil || out.Post != original.Post || out.File != original.File || out.SHA != original.SHA || artifact.Name != reportjob.WorkbookName || artifact.Size != original.Size || sourceIndex < 0 {
 		return nil, errReportBinding
+	}
+	sender := e.Bot.ID
+	if correction != nil {
+		origin := reportRequest{e: e, w: w, card: card, env: env, run: *r}
+		if _, err := origin.checkpointReceipt(ctx, snap, &delivery.Publisher{Posts: posts}); err != nil {
+			return nil, err
+		}
+		if correction.OwnerPostAt <= posts[sourceIndex].CreateAt || card.Actor == e.Bot.ID {
+			return nil, errReportBinding
+		}
+		if err := e.ownerWorkbookPost(ctx, card, g, *correction); err != nil {
+			return nil, err
+		}
+		sender = card.Actor
 	}
 	check := func() error {
 		readers, err := corporateReaders(w, []string{g.Recipient})
@@ -166,7 +193,7 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 		if !hasWorkbookRecipient(readers, g, w.Access.Namespace) {
 			return errReportBinding
 		}
-		return mm.RecipientCanReadFile(ctx, g.Team, g.Channel, g.Root, g.Post, g.File, g.Recipient, e.Bot.ID)
+		return mm.RecipientCanReadFile(ctx, g.Team, g.Channel, g.Root, g.Post, g.File, g.Recipient, sender)
 	}
 	if err = reportjob.ConfirmWorkbookImport(ctx, g, request, check); err != nil {
 		return nil, err
@@ -178,19 +205,29 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 	if int64(len(result)) != g.Size || attachments.Hash(result) != g.SHA {
 		return nil, errReportBinding
 	}
-	finalPost, err := e.MM.Post(ctx, g.Post)
+	finalPost, err := e.MM.Post(ctx, original.Post)
 	if err != nil {
 		return nil, err
 	}
-	if !finalWorkbookPost(finalPost, g.Post) {
+	if !finalWorkbookPost(finalPost, original.Post) {
 		return nil, errReportBinding
 	}
 	final, artifact, err := e.reportReceipt(ctx, &delivery.Publisher{Posts: []mattermost.Post{finalPost}}, env, *r)
 	if err != nil {
 		return nil, err
 	}
-	if final == nil || *final != *out || artifact.Size != g.Size || artifact.Name != reportjob.WorkbookName {
+	if final == nil || *final != *out || artifact.Size != original.Size || artifact.Name != reportjob.WorkbookName {
 		return nil, errReportBinding
+	}
+	if correction != nil {
+		if err := e.ownerWorkbookPost(ctx, card, g, *correction); err != nil {
+			return nil, err
+		}
+		doc, err := loadCorrection(g, request.GrantSHA)
+		if err != nil || doc != *correction {
+			return nil, errReportBinding
+		}
+		return result, nil
 	}
 	info, err := e.MM.File(ctx, g.File)
 	if err != nil {
@@ -235,4 +272,27 @@ func completedWorkbookRun(snap conversation.Snapshot, key conversation.Key, g re
 		return nil, nil, errReportBinding
 	}
 	return session, run, nil
+}
+
+// ownerWorkbookPost verifies native ownership independently of the receiver's
+// ability to download the file. Human publications have no bot delivery receipt.
+func (e *Engine) ownerWorkbookPost(ctx context.Context, card reportjob.Card, g reportjob.WorkbookGrant, c reportjob.OwnerWorkbookCorrection) error {
+	post, err := e.MM.Post(ctx, g.Post)
+	if err != nil {
+		return err
+	}
+	if post.ID != g.Post || post.UserID != card.Actor || post.RootID != card.Thread || post.ChannelID != card.Channel ||
+		post.CreateAt != c.OwnerPostAt || post.DeleteAt != 0 || post.EditAt != 0 || post.Type != "" ||
+		post.Props[delivery.Property] != nil || attachments.Hash([]byte(post.Message)) != c.OwnerPostSHA || !slices.Equal(post.FileIDs, []string{g.File}) {
+		return errReportBinding
+	}
+	info, err := e.MM.File(ctx, g.File)
+	if err != nil {
+		return err
+	}
+	if info.ID != g.File || info.ChannelID != card.Channel || info.PostID != g.Post || info.UserID != card.Actor ||
+		info.Name != c.Name || info.MIME != reportjob.WorkbookMIME || info.Size != g.Size || info.DeleteAt == nil || *info.DeleteAt != 0 {
+		return errReportBinding
+	}
+	return nil
 }
