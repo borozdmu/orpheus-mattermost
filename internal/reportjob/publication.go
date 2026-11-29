@@ -260,17 +260,17 @@ func (p *Publication) PrepareMethodLink(ctx context.Context, v PublicationEvent)
 	if v.Action != "method-link" {
 		return errors.New("invalid method link preparation")
 	}
-	return p.visit(ctx, v, prepareMethodLink)
+	return p.visit(ctx, v, prepareMethodLink, nil)
 }
 
 func (p *Publication) Record(ctx context.Context, v PublicationEvent) error {
-	return p.visit(ctx, v, recordEvent)
+	return p.visit(ctx, v, recordEvent, nil)
 }
 
 // Before a new admission, reject a stage carrying any unsettled result
 // intent, even if an inconsistent hook claims it was safe to run again.
 func (p *Publication) CheckUnsubmitted(ctx context.Context, v PublicationEvent) error {
-	return p.visit(ctx, v, checkUnsubmitted)
+	return p.visit(ctx, v, checkUnsubmitted, nil)
 }
 
 type journalOperation int
@@ -281,7 +281,19 @@ const (
 	prepareMethodLink
 )
 
-func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation journalOperation) error {
+type retryHistory struct {
+	first PublicationEvent
+	prior Output
+}
+
+// CheckRetryHistory requires both independently authenticated native runs to
+// have opened the same ordinary stage. Its storage must still contain exactly
+// those two openings and the previous checkpoint's completed delivery.
+func (p *Publication) CheckRetryHistory(ctx context.Context, first, second PublicationEvent, prior Output) error {
+	return p.visit(ctx, second, checkUnsubmitted, &retryHistory{first, prior})
+}
+
+func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation journalOperation, history *retryHistory) error {
 	f := p.File
 	for {
 		if err := ctx.Err(); err != nil {
@@ -352,6 +364,15 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		}
 	}
 	current := state(v.Stage)
+	if history != nil {
+		first, prior := history.first, states[v.Stage-1]
+		if first.Stage != v.Stage || first.Run == v.Run || first.Invocation == v.Invocation || len(current.opens) != 2 ||
+			current.claim != "" || current.last != "" || current.opens[first.Run] != first.Invocation+" "+first.Digest ||
+			current.opens[v.Run] != v.Invocation+" "+v.Digest || prior == nil || prior.last != "receipt" ||
+			prior.result.Run != history.prior.Run || prior.result.Digest != history.prior.SHA {
+			return errors.New("checkpoint or diagnostic retry openings changed")
+		}
+	}
 	if operation == checkUnsubmitted {
 		if current.last != "" || current.claim != "" && current.claim != v.Invocation {
 			return errors.New("unsettled report publication")

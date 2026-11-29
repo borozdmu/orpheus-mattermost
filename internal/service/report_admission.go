@@ -194,6 +194,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	}
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
 	var handoff, dnsHandoff bool
+	var firstOpening *reportjob.PublicationEvent
 	secondChange := replacement != nil && replacement.Previous != nil
 	chained := secondChange && replacement.Previous.Previous != nil
 	if chained {
@@ -227,6 +228,12 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return false, nil
 		}
 		diagnostic := legacyCalculationFailure(prev, run) || sourceCalculationFailure(prev, run)
+		if !submitted && legacyCatalogStop(prev, run) {
+			firstOpening, err = e.catalogRetryPredecessor(ctx, w, key, card, snap, p, prev, run)
+			if err != nil {
+				return true, err
+			}
+		}
 		dnsHandoff = submitted && preconnectSubmissionFailure(prev, run)
 		var recovery string
 		if !submitted && prev.Report.Diagnostic && run.Error == "service_credentials_expired" {
@@ -242,7 +249,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 				recovery = approval.Digest()
 			}
 		}
-		ordinaryRetry := !prev.Report.Diagnostic && prev.Report.Attempt < 3 && (diagnostic || reportHookWitness(prev, run, "retry-before-upload", "report-retry-v1") || legacyInitialMethodRefusal(prev, run))
+		ordinaryRetry := !prev.Report.Diagnostic && prev.Report.Attempt < 3 && (diagnostic || firstOpening != nil || reportHookWitness(prev, run, "retry-before-upload", "report-retry-v1") || legacyInitialMethodRefusal(prev, run))
 		if method := prev.Report.Method; method != nil && method.Previous != nil && method.First == prev.Report.Number {
 			// The final transfer gave this exact invocation the only remaining
 			// writer slot for its stage. A receipt advances to a new stage.
@@ -288,7 +295,13 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		if prev.Report.Storage != j.Approval.Registration() {
 			return true, errReportBinding
 		}
-		if err = j.CheckUnsubmitted(ctx, reportjob.PublicationEvent{Stage: prev.Report.Number, Run: run.ID, Invocation: previousAssignment.InvocationID.String(), Digest: previousAssignment.Confirmation.Digest}); err != nil {
+		opening := reportjob.PublicationEvent{Stage: prev.Report.Number, Run: run.ID, Invocation: previousAssignment.InvocationID.String(), Digest: previousAssignment.Confirmation.Digest}
+		if firstOpening != nil {
+			err = j.CheckRetryHistory(ctx, *firstOpening, opening, *prev.Report.Prior)
+		} else {
+			err = j.CheckUnsubmitted(ctx, opening)
+		}
+		if err != nil {
 			return true, err
 		}
 	}

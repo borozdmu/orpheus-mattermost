@@ -25,6 +25,18 @@ SOURCE_DIAGNOSTICS = (
     'unconfirmed_custom_value', 'marker_size_rejected', 'incorrect_history_field',
 )
 REVIEWED_TRANSPORT_SHA256 = 'ae181f2f646d884af6524548fcfc39f68bfbd5c9464d576b0c674a1cf5443c34'
+# The second dialect belongs only to this complete, reviewed report program.
+PROJECTED_METHOD_SHA256 = '55c23ed814803ef337f3d8d6ca620595a33803bb1b13ce2388d406e141c0ba5f'
+PROJECTED_TRANSPORT_SHA256 = '03af35c0b1866a924584d3e42e2610217561d5ce6d39580024566b69c5239eb3'
+PARTITION_DIAGNOSTICS = {
+    'partition_scan': ('data_service_unavailable', 'data_access_denied', 'source_not_granted',
+                       'invalid_partition_page', 'incomplete_partition_aliases', 'duplicate_partition_cursor',
+                       'incomplete_partition_page', 'invalid_positive_identifier', 'wrong_live_store',
+                       'repeated_partition_identifier', 'incomplete_partition_roster', 'scoped_source_changed'),
+    'source_controls': ('data_service_unavailable', 'data_access_denied', 'source_not_granted',
+                        'incomplete_live_control', 'incomplete_page', 'missing_order_qualification_field',
+                        'duplicate_qualification_value', 'repeated_dictionary_cursor', 'scoped_source_changed'),
+}
 CATALOG_DIAGNOSTICS = (
     'kord_request_failed', 'data_service_unavailable', 'data_access_denied',
     'source_not_granted', 'source_not_configured', 'invalid_capability', 'capability_expired',
@@ -37,11 +49,25 @@ REPORT_DIAGNOSTICS = SOURCE_DIAGNOSTICS + (
     'required_key_missing', 'invalid_value', 'invalid_type', 'io_error', 'memory_error',
 ) + tuple(action + '_' + code for action in ('schema', 'sources') for code in CATALOG_DIAGNOSTICS)
 
+REPORT_DIAGNOSTICS += ('reviewed_source_validation',) + tuple(
+    phase + '_' + code for phase, codes in PARTITION_DIAGNOSTICS.items() for code in (*codes, 'unclassified')
+)
+
 REPORT_PROGRAM = """
 import hashlib, json, runpy, sys, zipfile
 
 method = sys.argv[1]
-labels, source_codes, catalog_codes, transport_sha = json.loads(sys.argv[2])
+labels, source_codes, catalog_codes, old_transport, new_method, new_transport, phases = json.loads(sys.argv[2])
+with open(method, 'rb') as src:
+    projected = hashlib.file_digest(src, 'sha256').hexdigest() == new_method
+transport = None
+if zipfile.is_zipfile(method):
+    with zipfile.ZipFile(method) as archive:
+        parts = [part for part in archive.infolist() if part.filename == 'transport.py']
+        if len(parts) == 1 and parts[0].file_size <= 65536:
+            with archive.open(parts[0]) as src:
+                transport = hashlib.file_digest(src, 'sha256').hexdigest()
+reviewed_catalog = transport == old_transport or (projected and transport == new_transport)
 sys.argv = [method]
 try:
     runpy.run_path(method, run_name='__main__')
@@ -54,22 +80,28 @@ except Exception as e:
     if kind in (('transport', 'SourceError'), ('transport', 'Changed')):
         reason = e.args[0] if len(e.args) == 1 and type(e.args[0]) is str else None
         label = reason if reason in source_codes else 'source_validation'
-        if kind == ('transport', 'SourceError'):
-            # Identify only the two operations exposed by the unchanged reviewed
-            # transport. Unknown exception text is never used in the output.
-            tb = e.__traceback__
-            actions = {'Kord.__init__': 'schema', 'Kord.require_live_grant': 'sources'}
-            while tb:
-                frame = tb.tb_frame
-                action = actions.get(frame.f_code.co_qualname)
-                if frame.f_globals.get('__name__') == 'transport' and action:
-                    with zipfile.ZipFile(method) as z:
-                        reviewed = hashlib.sha256(z.read('transport.py')).hexdigest() == transport_sha
-                    if reviewed:
-                        code = reason if reason in catalog_codes else 'unclassified'
-                        label = action + '_' + code
-                    break
-                tb = tb.tb_next
+        if projected and label == 'source_validation':
+            label = 'reviewed_source_validation'
+        phase = None
+        tb = e.__traceback__
+        while tb:
+            frame = tb.tb_frame
+            module = frame.f_globals.get('__name__')
+            name = frame.f_code.co_qualname
+            if reviewed_catalog and module == 'transport' and kind[1] == 'SourceError' and name in ('Kord.__init__', 'Kord.require_live_grant'):
+                phase = 'schema' if name == 'Kord.__init__' else 'sources'
+                label = phase + '_' + (reason if reason in catalog_codes else 'unclassified')
+                break
+            if projected:
+                if module == 'order_partition' and name == 'scan_page':
+                    phase = 'partition_scan'
+                elif ((module, name) in (('continuation', 'snapshot'), ('live_history', 'live_vocabulary'))
+                      or (module, name, tb.tb_lineno) == ('report_stage', 'staged', 211)):
+                    # Line 211 of the exact method is the combined scope/dictionary read.
+                    phase = 'source_controls'
+            tb = tb.tb_next
+        if phase in phases:
+            label = phase + '_' + (reason if reason in phases[phase] else 'unclassified')
         if kind == ('transport', 'Changed') and label == 'scoped_source_changed':
             # These exact instructions distinguish order, pagination and count
             # changes which the released program raises as one exception type.
@@ -91,7 +123,9 @@ except Exception as e:
 """
 
 def run_report(python, method, work, child):
-    allowed = json.dumps([REPORT_DIAGNOSTICS, SOURCE_DIAGNOSTICS, CATALOG_DIAGNOSTICS, REVIEWED_TRANSPORT_SHA256])
+    allowed = json.dumps([REPORT_DIAGNOSTICS, SOURCE_DIAGNOSTICS, CATALOG_DIAGNOSTICS,
+                          REVIEWED_TRANSPORT_SHA256, PROJECTED_METHOD_SHA256, PROJECTED_TRANSPORT_SHA256,
+                          PARTITION_DIAGNOSTICS])
     result = subprocess.run([python, '-I', '-c', REPORT_PROGRAM, method, allowed],
                             cwd=work, env=child, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=540, check=False)
