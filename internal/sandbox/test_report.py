@@ -51,6 +51,71 @@ class ReportDeliveryTest(unittest.TestCase):
                     self.assertEqual(status == 75, retryable)
                     self.assertEqual(output.getvalue(), 'report-calculation-v1 ' + expected + '\n')
 
+    def test_projected_method_checks_whole_archive_and_localizes_only_known_frames(self):
+        transport = ("class SourceError(RuntimeError): pass\n"
+                     "class Changed(SourceError): pass\n"
+                     "class Kord:\n"
+                     "    def __init__(self, error=None):\n"
+                     "        if error: raise SourceError(error)\n"
+                     "    def require_live_grant(self, error): raise SourceError(error)\n")
+        partition = ("from transport import SourceError, Changed\n"
+                     "def scan_page(error, changed=False):\n"
+                     "    if changed: raise Changed(error)\n"
+                     "    raise SourceError(error)\n")
+        method_body = ("from transport import Kord, SourceError\nfrom order_partition import scan_page\n"
+                       "from continuation import snapshot\nimport sys\n"
+                       "raise_if = __import__('os').environ['SYNTHETIC']\n"
+                       "action, reason = raise_if.split(':')\n"
+                       "if action == 'schema': Kord(reason)\n"
+                       "if action == 'sources': Kord().require_live_grant(reason)\n"
+                       "if action == 'scan': scan_page(reason)\n"
+                       "if action == 'changed': scan_page(reason, True)\n"
+                       "if action == 'control': snapshot(reason)\n"
+                       "raise SourceError(reason)\n")
+        run = REPORT['run_report']
+        cases = (
+            ('schema:data_service_unavailable', 'schema_data_service_unavailable', True),
+            ('sources:data_service_unavailable', 'sources_data_service_unavailable', True),
+            ('sources:data_access_denied', 'sources_data_access_denied', False),
+            ('schema:unreviewed_crm_client', 'schema_unreviewed_crm_client', False),
+            ('sources:secret-customer-row', 'sources_unclassified', False),
+            ('scan:incomplete_partition_aliases', 'partition_scan_incomplete_partition_aliases', False),
+            ('scan:wrong_live_store', 'partition_scan_wrong_live_store', False),
+            ('scan:data_service_unavailable', 'partition_scan_data_service_unavailable', False),
+            ('scan:secret-customer-row', 'partition_scan_unclassified', False),
+            ('changed:scoped_source_changed', 'partition_scan_scoped_source_changed', False),
+            ('control:incomplete_live_control', 'source_controls_incomplete_live_control', False),
+            ('control:data_service_unavailable', 'source_controls_data_service_unavailable', False),
+            ('other:data_service_unavailable', 'reviewed_source_validation', False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            method = Path(tmp) / 'method.pyz'
+            with zipfile.ZipFile(method, 'w') as z:
+                z.writestr('__main__.py', method_body)
+                z.writestr('transport.py', transport)
+                z.writestr('order_partition.py', partition)
+                z.writestr('continuation.py', "from transport import SourceError\ndef snapshot(error): raise SourceError(error)\n")
+            proof = dict(PROJECTED_METHOD_SHA256=hashlib.sha256(method.read_bytes()).hexdigest(),
+                         PROJECTED_TRANSPORT_SHA256=hashlib.sha256(transport.encode()).hexdigest())
+            for argument, expected, retry in cases:
+                with self.subTest(argument=argument), patch.dict(run.__globals__, proof), contextlib.redirect_stdout(io.StringIO()) as output:
+                    status = run(sys.executable, method.name, tmp, {'SYNTHETIC': argument})
+                    self.assertEqual(output.getvalue(), 'report-calculation-v1 ' + expected + '\n')
+                    self.assertEqual(status == 75, retry)
+                    self.assertNotEqual(status, 0)
+            wrong_module = dict(proof, PROJECTED_TRANSPORT_SHA256='0' * 64)
+            with patch.dict(run.__globals__, wrong_module), contextlib.redirect_stdout(io.StringIO()) as output:
+                status = run(sys.executable, method.name, tmp, {'SYNTHETIC': 'sources:data_service_unavailable'})
+                self.assertNotIn(status, (0, 75))
+                self.assertEqual(output.getvalue(), 'report-calculation-v1 reviewed_source_validation\n')
+            with zipfile.ZipFile(method, 'a') as z:
+                z.writestr('unexpected.py', 'pass')
+            with patch.dict(run.__globals__, proof), contextlib.redirect_stdout(io.StringIO()) as output:
+                status = run(sys.executable, method.name, tmp, {'SYNTHETIC': 'sources:data_service_unavailable'})
+                self.assertNotIn(status, (0, 75))
+                self.assertEqual(output.getvalue(), 'report-calculation-v1 source_validation\n')
+        self.assertLess(99 + len(REPORT['REPORT_DIAGNOSTICS']), 256)
+
     def test_signed_calculation_child_exposes_only_known_failure_classes(self):
         cases = [
             ('raise SourceError("unresolved_history_order_site")', 'unresolved_history_order_site'),

@@ -55,6 +55,22 @@ operation uses the same signed pre-submission retry and its existing limit
 of three attempts. Access denials and unknown source errors stop the stage.
 A signed submission attempt always takes precedence over a retry marker.
 
+One earlier hook reduced catalog errors from the reviewed projected-date
+program to `source_validation`. If an ordinary stage's first run returned a
+verified, signed pre-upload retry and its first retry stopped with exactly
+that old diagnostic, the receiver may use one remaining attempt to obtain a
+specific outcome. It verifies the two native run contracts, their order, the
+same approval, audience and checkpoint, and both exact openings in the
+publication journal. A previous output intent or a missing receipt prevents
+this recovery. The check consumes the existing attempt budget. A second
+unclassified failure cannot start another attempt through this rule.
+
+For that program the hook reports only predefined catalog, control and
+partition errors. An explicit temporary catalog outage uses the regular
+signed pre-upload retry. Unknown transport errors, access denials and
+invalid query results do not receive this classification. Only a delivered
+checkpoint with a strictly greater position advances the calculation.
+
 If the sandbox's temporary DNS lookup fails before it connects to the
 configured gateway or proxy, the hook can reopen the same submission once,
 within its original time budget. The receiver rechecks access on arrival.
