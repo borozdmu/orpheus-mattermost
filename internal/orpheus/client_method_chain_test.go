@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +25,18 @@ import (
 )
 
 func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
+	for _, source := range []string{"my", "other"} {
+		t.Run(source, func(t *testing.T) { testReportMethodChain(t, source) })
+	}
+}
+
+func testReportMethodChain(t *testing.T, source string) {
+	t.Helper()
 	id := func(c string) string { return strings.Repeat(c, 26) }
 	hash := func(c string) string { return strings.Repeat(c, 64) }
 	const secret = "synthetic-test-receiver-audience-witness"
 	t.Setenv("ORPHEUS_AUDIENCE_SECRET", secret)
-	card := reportjob.Card{Schema: "orpheus.mattermost.report-card.v1", Job: uuid.NewString(), Workflow: "report", Channel: id("c"), Thread: id("t"), Actor: id("a"), Method: hash("a"), Source: "my", Revision: "synthetic", URL: "https://beta-kord.skillum.ai" + reportjob.BasePath}
+	card := reportjob.Card{Schema: "orpheus.mattermost.report-card.v1", Job: uuid.NewString(), Workflow: "report", Channel: id("c"), Thread: id("t"), Actor: id("a"), Method: hash("a"), Source: source, Revision: "synthetic", URL: "https://beta-kord.skillum.ai" + reportjob.BasePath}
 	first := reportjob.MethodApproval{Schema: "orpheus.mattermost.method-approval.v1", Job: card.Job, Card: card.Digest(), From: card.Method, To: hash("b"), FileName: "first.pyz"}
 	second := reportjob.SecondApproval{Schema: "orpheus.mattermost.method-approval.v2", Job: card.Job, Card: card.Digest(), Previous: first.Digest(), From: first.To, To: hash("c"), FileName: "second.pyz", Checkpoint: hash("2"), Position: 24, Stage: 11}
 	third := reportjob.ChainedApproval{Schema: "orpheus.mattermost.method-approval.v3", Job: card.Job, Card: card.Digest(), Previous: second.Digest(), From: second.To, To: hash("d"), FileName: "third.pyz", Checkpoint: hash("3"), Position: 34, Stage: 18, StoppedRun: uuid.NewString(), Failure: "marker_size_rejected"}
@@ -58,7 +66,7 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 	write("second.json", "MM_REPORT_SECOND_METHOD_APPROVAL", second)
 	write(second.Digest()+".json", "", third)
 	write(third.Digest()+".json", "", approved)
-	wf := config.Workflow{ID: card.Workflow, AgentID: "test-agent", Services: []string{"kord"}, Mattermost: config.Endpoint{TokenEnv: "TEST_MM_TOKEN"}}
+	wf := config.Workflow{ID: card.Workflow, AgentID: "test-agent", Services: []string{"kord", "marketing-google", "other-service"}, EnvFrom: []string{"ORDINARY_SETTING"}, Mattermost: config.Endpoint{TokenEnv: "TEST_MM_TOKEN"}}
 
 	for _, tc := range []struct {
 		name                 string
@@ -242,6 +250,22 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 				t.Fatal("missing or unexpected report authority dispatch")
 			}
 			body := <-got
+			wantServices := wf.Services
+			if task.ReportJob != nil && source == "my" {
+				wantServices = []string{"kord"}
+				if body.Configuration.Sandbox.EnvFrom == nil || len(*body.Configuration.Sandbox.EnvFrom) != 0 {
+					t.Fatal("single-source session retained unrelated workflow environment")
+				}
+			} else if body.Configuration.Sandbox.EnvFrom == nil || !slices.Equal(*body.Configuration.Sandbox.EnvFrom, wf.EnvFrom) {
+				t.Fatal("unrelated source lost its workflow environment")
+			}
+			if body.AccessContext == nil || body.AccessContext.Assignment == nil ||
+				!slices.Equal(*body.AccessContext.Assignment, *e.AccessContext.Assignment) {
+				t.Fatal("changed signed source assignment")
+			}
+			if body.Configuration.Sandbox.Services == nil || !slices.Equal(*body.Configuration.Sandbox.Services, wantServices) {
+				t.Fatalf("expected services %v for report session", wantServices)
+			}
 			if body.Env == nil || (*body.Env)["MM_REPORT_METHOD_SHA256"] != tc.method.To || (*body.Env)["MM_REPORT_CAPABILITY"] == "" || body.AccessContext == nil || body.AccessContext.InvocationID != selected || body.AllowMultipleRuns == nil || *body.AllowMultipleRuns {
 				t.Fatal("wrong method, grant or session contract sent to Core")
 			}
