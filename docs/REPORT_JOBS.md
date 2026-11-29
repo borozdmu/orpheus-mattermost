@@ -309,3 +309,55 @@ The ledger must show exactly two dispatches, each followed by the corresponding 
 The first stage of the approved v5 method permits one retry only after a signed, complete, temporary pre-upload failure. The registered new writer must have opened the same archive. The journal and original readers are checked again. An unsigned source validation failure or an ambiguous upload cannot authorize that retry.
 
 A later v5 change requires a higher stage and a strictly higher native checkpoint position from the previous method. Every new program and all three run identifiers must be distinct from every earlier method change.
+
+### Import a delivered workbook into an authorised private job
+
+The Telegram receiver may import one aggregate workbook after a real private
+button response. An operator first pins the completed source session/run,
+native post/file, file SHA-256 and size, calculation program, source revision,
+semantic profile, corporate subject and both native account IDs in an immutable
+`orpheus.report-workbook-import.v1` grant. Both receivers pin the same raw JSON
+digest. The receiver serving the file also requires the signed original source
+assignment, the authenticated append-only `job-delivered` record, the recorded
+native upload with its FileID, and the current genuine delivery receipt. Only
+the final workbook qualifies. A checkpoint or a file supplied by the caller
+cannot be imported.
+
+One HMAC-authenticated POST goes through the existing HTTPS route
+`/mattermost-report/v1/jobs/<grant UUID>/result`. The independent
+`Orpheus-Report-Import` credential signs the bytes
+`orpheus.report-import.v1\n` followed by the exact JSON body. The body contains
+`job_id`, `invocation_id`, `telegram_chat_id`, `telegram_user_id`,
+`telegram_message_id`, `grant_sha256`, `nonce` and `issued_at`. The last value
+is Unix time in seconds. The private receiver signs only after checking its
+native click and active private job, and signs again before actual delivery.
+The ordinary Bearer stage API uses its original authorization.
+
+The initial permission requires an active human and active team/channel
+membership on the exact private local channel. The native post and file info
+must agree on the attached file, its creator and route. Mattermost's role API
+must explicitly confirm `read_channel_content` on a current matching explicit
+role, a standard role with confirmed default team/channel schemes, or an
+unambiguous standard `channel_user` role. Both the original assignment
+and the current account mapping must identify the same corporate subject.
+The receiver persists the positive decision for that grant, private job and
+native click before returning any bytes. A lost response or later invocation
+of the same private job uses the original permission. The receiver rechecks the
+authentic source file, route, grant and digest. A changed recipient, different
+click, missing/corrupt receipt or positive cancellation cannot authorise a new
+private delivery.
+
+The endpoint returns the verified workbook with
+`X-Orpheus-File-SHA256`, `X-Orpheus-Grant-SHA256` and `Cache-Control: no-store`.
+A known temporary service failure returns 503, a missing grant 425 and an
+unconfirmed identity, permission or result 403. These failures return no file.
+No public link or delegated human token is involved.
+
+The receiver reads `MM_REPORT_IMPORT_GRANT_DIR/<grant UUID>.json` in a
+root-controlled directory and `MM_REPORT_IMPORT_SECRET_FILE` from a separate
+root-owned secret file readable by the service group. `MM_REPORT_IMPORT_STATE_DIR`
+is a dedicated persistent directory, owned by the Mattermost process with mode
+0700. Preserve it, the grant and the existing audience-signing key across
+updates. Other services and sandboxes must not mount this directory. It stores
+only a signed record, never the workbook. Startup with the feature unconfigured
+leaves the ordinary report workflow available.
