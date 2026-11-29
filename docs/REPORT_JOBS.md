@@ -323,6 +323,14 @@ native upload with its FileID, and the current genuine delivery receipt. Only
 the final workbook qualifies. A checkpoint or a file supplied by the caller
 cannot be imported.
 
+`source_id` is the public catalog ID of the calculation. `provider_source`
+is the identifier on the access service and the native Mattermost job card.
+The reviewed calculation reads the catalog and validates that a single entry
+has both identifiers with the required operation. The private receiver checks
+both identifiers and `source_revision` against its original job. Mattermost
+checks the provider identifier and revision against its original card. Both
+receivers verify the digest of this same immutable grant.
+
 One HMAC-authenticated POST goes through the existing HTTPS route
 `/mattermost-report/v1/jobs/<grant UUID>/result`. The independent
 `Orpheus-Report-Import` credential signs the bytes

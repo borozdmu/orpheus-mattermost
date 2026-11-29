@@ -18,28 +18,29 @@ const WorkbookMIME = "application/vnd.openxmlformats-officedocument.spreadsheetm
 const maxImportWorkbookSize = 20_000_000
 
 type WorkbookGrant struct {
-	Schema    string `json:"schema"`
-	ID        string `json:"grant_id"`
-	SourceJob string `json:"source_job_id"`
-	CardSHA   string `json:"source_card_sha256"`
-	Source    string `json:"source_id"`
-	Revision  string `json:"source_revision"`
-	MethodSHA string `json:"source_method_sha256"`
-	Semantics string `json:"semantics_sha256"`
-	Team      string `json:"mm_team_id"`
-	Channel   string `json:"mm_channel_id"`
-	Root      string `json:"mm_root_post_id"`
-	Recipient string `json:"mm_recipient_id"`
-	Post      string `json:"mm_post_id"`
-	File      string `json:"mm_file_id"`
-	Session   string `json:"source_session_id"`
-	Run       string `json:"source_run_id"`
-	SHA       string `json:"file_sha256"`
-	Size      int64  `json:"file_size"`
-	Subject   string `json:"corporate_subject"`
-	TargetJob string `json:"telegram_job_id"`
-	Chat      int64  `json:"telegram_chat_id"`
-	User      int64  `json:"telegram_user_id"`
+	Schema         string `json:"schema"`
+	ID             string `json:"grant_id"`
+	SourceJob      string `json:"source_job_id"`
+	CardSHA        string `json:"source_card_sha256"`
+	Source         string `json:"source_id"`
+	ProviderSource string `json:"provider_source"`
+	Revision       string `json:"source_revision"`
+	MethodSHA      string `json:"source_method_sha256"`
+	Semantics      string `json:"semantics_sha256"`
+	Team           string `json:"mm_team_id"`
+	Channel        string `json:"mm_channel_id"`
+	Root           string `json:"mm_root_post_id"`
+	Recipient      string `json:"mm_recipient_id"`
+	Post           string `json:"mm_post_id"`
+	File           string `json:"mm_file_id"`
+	Session        string `json:"source_session_id"`
+	Run            string `json:"source_run_id"`
+	SHA            string `json:"file_sha256"`
+	Size           int64  `json:"file_size"`
+	Subject        string `json:"corporate_subject"`
+	TargetJob      string `json:"telegram_job_id"`
+	Chat           int64  `json:"telegram_chat_id"`
+	User           int64  `json:"telegram_user_id"`
 }
 
 func LoadWorkbookGrant(grant, digest string) (WorkbookGrant, error) {
@@ -53,8 +54,8 @@ func LoadWorkbookGrant(grant, digest string) (WorkbookGrant, error) {
 		return g, err
 	}
 	s := sha256.Sum256(raw)
-	if hex.EncodeToString(s[:]) != digest || !exactJSONFields(raw, strings.Fields("schema grant_id source_job_id source_card_sha256 source_id source_revision source_method_sha256 semantics_sha256 mm_team_id mm_channel_id mm_root_post_id mm_recipient_id mm_post_id mm_file_id source_session_id source_run_id file_sha256 file_size corporate_subject telegram_job_id telegram_chat_id telegram_user_id")...) || json.Unmarshal(raw, &g) != nil ||
-		g.Schema != "orpheus.report-workbook-import.v1" || g.ID != grant || !GUID(g.SourceJob) || !GUID(g.TargetJob) || g.TargetJob == g.SourceJob || !GUID(g.Session) || !GUID(g.Run) || g.Chat <= 0 || g.User != g.Chat || g.Size <= 0 || g.Size > maxImportWorkbookSize || !source.MatchString(g.Subject) || !source.MatchString(g.Source) || !source.MatchString(g.Revision) {
+	if hex.EncodeToString(s[:]) != digest || !exactJSONFields(raw, strings.Fields("schema grant_id source_job_id source_card_sha256 source_id provider_source source_revision source_method_sha256 semantics_sha256 mm_team_id mm_channel_id mm_root_post_id mm_recipient_id mm_post_id mm_file_id source_session_id source_run_id file_sha256 file_size corporate_subject telegram_job_id telegram_chat_id telegram_user_id")...) || json.Unmarshal(raw, &g) != nil ||
+		g.Schema != "orpheus.report-workbook-import.v1" || g.ID != grant || !GUID(g.SourceJob) || !GUID(g.TargetJob) || g.TargetJob == g.SourceJob || !GUID(g.Session) || !GUID(g.Run) || g.Chat <= 0 || g.User != g.Chat || g.Size <= 0 || g.Size > maxImportWorkbookSize || !source.MatchString(g.Subject) || !source.MatchString(g.Source) || !source.MatchString(g.ProviderSource) || !source.MatchString(g.Revision) {
 		return WorkbookGrant{}, errors.New("invalid workbook grant")
 	}
 	for _, sv := range []string{g.SHA, g.CardSHA, g.MethodSHA, g.Semantics} {

@@ -64,7 +64,7 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 		t.Fatal("fixture has no human recipient")
 	}
 	post := f.mm.posts[len(f.mm.posts)-1]
-	g := reportjob.WorkbookGrant{Schema: "orpheus.report-workbook-import.v1", ID: uuid.NewString(), SourceJob: f.card.Job, CardSHA: f.card.Digest(), Source: f.card.Source, Revision: f.card.Revision, MethodSHA: f.card.Method, Semantics: strings.Repeat("7", 64), Team: strings.Repeat("t", 26), Channel: f.card.Channel, Root: f.card.Thread, Recipient: reader, Post: post.ID, File: post.FileIDs[0], Session: s.ID, Run: r.ID, SHA: attachments.Hash(data), Size: int64(len(data)), Subject: subject, TargetJob: uuid.NewString(), Chat: 90, User: 90}
+	g := reportjob.WorkbookGrant{Schema: "orpheus.report-workbook-import.v1", ID: uuid.NewString(), SourceJob: f.card.Job, CardSHA: f.card.Digest(), Source: "crm_my_live", ProviderSource: f.card.Source, Revision: f.card.Revision, MethodSHA: f.card.Method, Semantics: strings.Repeat("7", 64), Team: strings.Repeat("t", 26), Channel: f.card.Channel, Root: f.card.Thread, Recipient: reader, Post: post.ID, File: post.FileIDs[0], Session: s.ID, Run: r.ID, SHA: attachments.Hash(data), Size: int64(len(data)), Subject: subject, TargetJob: uuid.NewString(), Chat: 90, User: 90}
 	info := f.mm.infos[g.File]
 	info.ChannelID, info.DeleteAt = g.Channel, new(int64)
 	f.mm.infos[g.File] = info
@@ -222,6 +222,35 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 	code, got, headers := call(req, secret)
 	if code != 200 || !bytes.Equal(got, data) || headers.Get("X-Orpheus-File-SHA256") != g.SHA || headers.Get("X-Orpheus-Grant-SHA256") != req.GrantSHA {
 		t.Fatalf("authenticated request: HTTP %d", code)
+	}
+	grantPath := filepath.Join(dir, g.ID+".json")
+	for name, mutate := range map[string]func(*reportjob.WorkbookGrant){
+		"public names cannot substitute for provider names": func(candidate *reportjob.WorkbookGrant) { candidate.ProviderSource = g.Source },
+		"foreign provider": func(candidate *reportjob.WorkbookGrant) { candidate.ProviderSource = "other-provider" },
+		"foreign revision": func(candidate *reportjob.WorkbookGrant) { candidate.Revision = "stale-v1" },
+		"absent public id": func(candidate *reportjob.WorkbookGrant) { candidate.Source = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := g
+			mutate(&changed)
+			different, err := json.Marshal(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(grantPath, different, 0400); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.WriteFile(grantPath, raw, 0400); err != nil {
+					t.Fatal(err)
+				}
+			})
+			newRequest := req
+			newRequest.GrantSHA = attachments.Hash(different)
+			if code, response, _ := call(newRequest, secret); code != http.StatusForbidden || len(response) != 0 {
+				t.Fatalf("invalid upload source returned HTTP %d", code)
+			}
+		})
 	}
 	invalid := req
 	invalid.Chat++

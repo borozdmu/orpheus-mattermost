@@ -52,7 +52,7 @@ func (m *Manager) importWorkbook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	card, err := loadReportCard()
-	if err != nil || g.TargetJob != req.Job || g.Chat != req.Chat || g.User != req.User || g.SourceJob != card.Job || g.CardSHA != card.Digest() || card.Channel != g.Channel || card.Thread != g.Root || card.Source != g.Source || card.Revision != g.Revision {
+	if err != nil || g.TargetJob != req.Job || g.Chat != req.Chat || g.User != req.User || g.SourceJob != card.Job || g.CardSHA != card.Digest() || card.Channel != g.Channel || card.Thread != g.Root || card.Source != g.ProviderSource || card.Revision != g.Revision {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
