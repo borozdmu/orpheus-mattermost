@@ -255,6 +255,9 @@ classes, without message bodies or credentials.
 
 Permanent POST failures and receipt conflicts suspend retries for that thread;
 run state remains observed, releasing capacity when no active run remains.
+During a delivery retry delay, rediscovery checks the current runs independently.
+The pending delivery keeps its retry time. A failed run-state check backs off and
+holds capacity until the connector confirms the current state.
 Inspect the thread and settings before reloading to reset retries. Deleted bot
 answers may be recreated. Exactly-once delivery across Mattermost and Orpheus is
 not guaranteed: `pending_post_id` supplements durable receipts but has a short TTL.
