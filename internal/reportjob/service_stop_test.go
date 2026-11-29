@@ -22,6 +22,59 @@ func TestServiceStopBindsOutageAndNativeInput(t *testing.T) {
 	if !matches(v) {
 		t.Fatal("complete observation rejected")
 	}
+	t.Run("retired Google service", func(t *testing.T) {
+		doc := v
+		doc.Schema = RetiredGoogleSchema
+		doc.DirectoryDown, doc.DirectoryUp = time.Time{}, time.Time{}
+		doc.IngressDown, doc.IngressUp = time.Time{}, time.Time{}
+		raw, err := json.Marshal(doc)
+		if err != nil || !matches(doc) || doc.Digest() == v.Digest() {
+			t.Fatal("retired service observation not distinct from outage", err)
+		}
+		got, err := decodeServiceStop(raw, doc.Run)
+		if err != nil || got != doc || !matches(got) {
+			t.Fatal("retired service evidence round trip", err)
+		}
+		for _, from := range []string{"directory_down_at", "directory_up_at", "ingress_down_at", "ingress_up_at"} {
+			if strings.Contains(string(raw), from) {
+				t.Fatalf("unexpected downtime field %s", from)
+			}
+			extra := strings.Replace(string(raw), "{", `{"`+from+`":null,`, 1)
+			if _, err := decodeServiceStop([]byte(extra), doc.Run); err == nil {
+				t.Fatalf("accepted extraneous field %s", from)
+			}
+		}
+		for _, bad := range []string{
+			strings.Replace(string(raw), RetiredGoogleSchema, outageServiceStopSchema, 1),
+			strings.Replace(string(raw), RetiredGoogleSchema, "other", 1),
+			strings.Replace(string(raw), `"worker_path":`, `"worker_path":"marketing-google/audience","worker_path":`, 1),
+		} {
+			if _, err := decodeServiceStop([]byte(bad), doc.Run); err == nil {
+				t.Fatal("invalid retired service evidence accepted")
+			}
+		}
+		for _, change := range []func(*ServiceStop){
+			func(b *ServiceStop) { b.WorkerPath = "kord/audience" },
+			func(b *ServiceStop) { b.ReceiverDenied = time.Time{} },
+			func(b *ServiceStop) { b.WorkerDenied = b.ReceiverDenied.Add(-time.Second) },
+			func(b *ServiceStop) { b.DirectoryDown = start },
+			func(b *ServiceStop) { b.ReceiverCode = "confirmed" },
+		} {
+			bad := doc
+			change(&bad)
+			if matches(bad) {
+				t.Fatal("conflicting observation accepted")
+			}
+		}
+		other := c
+		other.Source = "other"
+		otherStage := s
+		otherStage.Card = other.Digest()
+		doc.Card = otherStage.Card
+		if doc.Matches(other, otherStage, v.Session, v.Run, v.Invocation, v.Assignment, v.Binding, start, end) {
+			t.Fatal("retired service evidence accepted for another source")
+		}
+	})
 	for name, change := range map[string]func(*ServiceStop){
 		"directory response outside outage": func(b *ServiceStop) { b.DirectoryUp = b.ReceiverDenied },
 		"front returned before worker":      func(b *ServiceStop) { b.IngressUp = b.WorkerDenied },
