@@ -113,21 +113,24 @@ type Output struct {
 // MethodRevision binds each approved replacement to its two native commands.
 // Each revision retains the exact chain of earlier approvals and native posts.
 type MethodRevision struct {
-	CompletedRun      string          `json:"completed_run,omitempty"`
-	CompletedSHA      string          `json:"completed_sha256,omitempty"`
-	CompletedPosition int64           `json:"completed_position,omitempty"`
-	Previous          *MethodRevision `json:"previous_method,omitempty"`
-	StoppedRun        string          `json:"stopped_run,omitempty"`
-	Approval          string          `json:"approval_sha256"`
-	Original          string          `json:"original_post_id"`
-	OriginalHash      string          `json:"original_post_sha256"`
-	OriginalEdited    int64           `json:"original_edit_at"`
-	Post              string          `json:"approval_post_id"`
-	PostHash          string          `json:"approval_post_sha256"`
-	File              string          `json:"method_file_id"`
-	From              string          `json:"from_sha256"`
-	To                string          `json:"to_sha256"`
-	First             int             `json:"first_stage"`
+	StoppedPosition      int64           `json:"stopped_checkpoint_position,omitempty"`
+	StoppedCheckpointRun string          `json:"stopped_checkpoint_run,omitempty"`
+	FirstStoppedRun      string          `json:"first_stopped_run,omitempty"`
+	CompletedRun         string          `json:"completed_run,omitempty"`
+	CompletedSHA         string          `json:"completed_sha256,omitempty"`
+	CompletedPosition    int64           `json:"completed_position,omitempty"`
+	Previous             *MethodRevision `json:"previous_method,omitempty"`
+	StoppedRun           string          `json:"stopped_run,omitempty"`
+	Approval             string          `json:"approval_sha256"`
+	Original             string          `json:"original_post_id"`
+	OriginalHash         string          `json:"original_post_sha256"`
+	OriginalEdited       int64           `json:"original_edit_at"`
+	Post                 string          `json:"approval_post_id"`
+	PostHash             string          `json:"approval_post_sha256"`
+	File                 string          `json:"method_file_id"`
+	From                 string          `json:"from_sha256"`
+	To                   string          `json:"to_sha256"`
+	First                int             `json:"first_stage"`
 }
 
 func (u MethodRevision) RegistrationRun() string {
@@ -138,6 +141,17 @@ func (u MethodRevision) RegistrationRun() string {
 }
 
 func (u MethodRevision) validBoundary() bool {
+	if u.FirstStoppedRun != "" {
+		if !GUID(u.FirstStoppedRun) || !GUID(u.StoppedRun) || !GUID(u.StoppedCheckpointRun) || u.StoppedPosition <= 0 ||
+			u.FirstStoppedRun == u.StoppedRun || u.FirstStoppedRun == u.StoppedCheckpointRun || u.StoppedRun == u.StoppedCheckpointRun ||
+			u.Previous == nil || u.Previous.CompletedRun == "" && u.Previous.FirstStoppedRun == "" ||
+			u.StoppedPosition <= max(u.Previous.CompletedPosition, u.Previous.StoppedPosition) || u.CompletedRun != "" {
+			return false
+		}
+	} else if u.StoppedPosition != 0 || u.StoppedCheckpointRun != "" {
+		return false
+	}
+
 	if u.CompletedRun == "" {
 		return u.CompletedSHA == "" && u.CompletedPosition == 0
 	}
@@ -226,7 +240,7 @@ func (s Stage) MethodSubmitPredecessor() string {
 	if s.FirstChainedStage() {
 		return s.Method.RegistrationRun()
 	}
-	if u := s.Method; u != nil && u.CompletedRun != "" && s.Number == u.First && s.Attempt > 0 {
+	if u := s.Method; u != nil && (u.CompletedRun != "" || u.FirstStoppedRun != "") && s.Number == u.First && s.Attempt > 0 {
 		return s.RetryRun
 	}
 	return ""

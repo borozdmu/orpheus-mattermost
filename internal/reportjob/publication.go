@@ -130,37 +130,41 @@ func OpenPublication(card Card) (*Publication, error) {
 }
 
 type PublicationEvent struct {
-	Stage      int    `json:"stage"`
-	Run        string `json:"run"`
-	Invocation string `json:"invocation"`
-	Action     string `json:"action"`
-	Digest     string `json:"digest"`
-	Former     string `json:"previous_invocation,omitempty"`
-	PriorRun   string `json:"checkpoint_run,omitempty"`
-	PriorSHA   string `json:"checkpoint_sha256,omitempty"`
-	Connector  string `json:"connector,omitempty"`
-	Source     string `json:"source,omitempty"`
-	File       string `json:"file_id,omitempty"`
-	Name       string `json:"file_name,omitempty"`
-	Size       int64  `json:"file_size,omitempty"`
-	ResultSHA  string `json:"stopped_result_sha256,omitempty"`
-	AuditSHA   string `json:"upload_audit_sha256,omitempty"`
+	ValidationBinding string `json:"validation_binding_sha256,omitempty"`
+	FirstRun          string `json:"first_stopped_run,omitempty"`
+	FirstAssignment   string `json:"first_assignment_sha256,omitempty"`
+	Stage             int    `json:"stage"`
+	Run               string `json:"run"`
+	Invocation        string `json:"invocation"`
+	Action            string `json:"action"`
+	Digest            string `json:"digest"`
+	Former            string `json:"previous_invocation,omitempty"`
+	PriorRun          string `json:"checkpoint_run,omitempty"`
+	PriorSHA          string `json:"checkpoint_sha256,omitempty"`
+	Connector         string `json:"connector,omitempty"`
+	Source            string `json:"source,omitempty"`
+	File              string `json:"file_id,omitempty"`
+	Name              string `json:"file_name,omitempty"`
+	Size              int64  `json:"file_size,omitempty"`
+	ResultSHA         string `json:"stopped_result_sha256,omitempty"`
+	AuditSHA          string `json:"upload_audit_sha256,omitempty"`
 }
 
 type publicationState struct {
-	opens        map[string]string
-	result       PublicationEvent
-	uploaded     PublicationEvent
-	last         string
-	claim        string
-	handedOff    bool
-	replaced     bool
-	continuation PublicationEvent
-	methodLinked bool
-	link         PublicationEvent
-	submit       PublicationEvent
-	retry        PublicationEvent
-	retryCount   int
+	validationTrail []PublicationEvent // First five events suffice to distinguish the required four from any other history.
+	opens           map[string]string
+	result          PublicationEvent
+	uploaded        PublicationEvent
+	last            string
+	claim           string
+	handedOff       bool
+	replaced        bool
+	continuation    PublicationEvent
+	methodLinked    bool
+	link            PublicationEvent
+	submit          PublicationEvent
+	retry           PublicationEvent
+	retryCount      int
 }
 
 func (s *publicationState) apply(v PublicationEvent) (bool, error) {
@@ -238,6 +242,11 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		}
 		s.claim, s.replaced, s.methodLinked, s.link = v.Invocation, true, true, v
 		s.last, s.result = "", PublicationEvent{}
+	case "validation-method-link":
+		if s.claim != "" || s.last != "" || s.replaced || len(s.opens) != 2 || s.openedInvocation(v.Invocation) {
+			return false, conflict
+		}
+		s.claim, s.replaced, s.methodLinked, s.link = v.Invocation, true, true, v
 	case "checkpoint-link", "checkpoint-continue":
 		if v.Stage < 2 || !GUID(v.Former) || v.Former == v.Invocation || v.PriorRun != v.Run || !sha.MatchString(v.PriorSHA) {
 			return false, conflict
@@ -254,9 +263,15 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 			s.continuation = v
 		}
 	case "checkpoint-retry":
-		if s.link.Action != "checkpoint-link" || s.submit.Action != "method-submit" || s.submit.Invocation != v.Former ||
-			s.claim != v.Former || s.claim == v.Invocation || s.last != "" || s.retryCount >= 3 ||
-			v.Run == v.PriorRun || v.PriorRun != s.link.PriorRun || v.PriorSHA != s.link.PriorSHA || len(s.opens) != s.retryCount+1 ||
+		baseOpens, limit := 1, 3
+		if s.link.Action == "validation-method-link" {
+			baseOpens, limit = 3, 1
+		} else if s.link.Action != "checkpoint-link" {
+			return false, conflict
+		}
+		if s.submit.Action != "method-submit" || s.submit.Invocation != v.Former ||
+			s.claim != v.Former || s.claim == v.Invocation || s.last != "" || s.retryCount >= limit ||
+			v.Run == v.PriorRun || v.PriorRun != s.link.PriorRun || v.PriorSHA != s.link.PriorSHA || len(s.opens) != s.retryCount+baseOpens ||
 			s.opens[v.Run] != v.Former+" "+v.Digest || s.openedInvocation(v.Invocation) {
 			return false, conflict
 		}
@@ -368,7 +383,7 @@ func (s *publicationState) openedInvocation(invocation string) bool {
 // PrepareMethodLink may re-use an exact, recorded handover before Core HTTP.
 // A process restart cannot reconstruct a request after its dispatch boundary.
 func (p *Publication) PrepareMethodLink(ctx context.Context, v PublicationEvent) error {
-	if v.Action != "method-link" && v.Action != "checkpoint-link" && v.Action != "checkpoint-retry" && v.Action != "source-handoff" && v.Action != "upload-handoff" {
+	if v.Action != "method-link" && v.Action != "checkpoint-link" && v.Action != "checkpoint-retry" && v.Action != "source-handoff" && v.Action != "upload-handoff" && v.Action != "validation-method-link" {
 		return errors.New("invalid method link preparation")
 	}
 	return p.visit(ctx, v, prepareMethodLink, nil, nil)
@@ -411,7 +426,7 @@ func (p *Publication) CheckUnsubmitted(ctx context.Context, v PublicationEvent) 
 
 func publicationBoundary(action string) bool {
 	switch action {
-	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue", "checkpoint-retry", "source-handoff", "upload-handoff":
+	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue", "checkpoint-retry", "source-handoff", "upload-handoff", "validation-method-link":
 		return true
 	}
 	return false
@@ -493,6 +508,18 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		if v.Action != "upload-handoff" && (v.ResultSHA != "" || v.AuditSHA != "") {
 			return false, errors.New("unexpected upload recovery evidence")
 		}
+		st := state(v.Stage)
+		if v.Action == "validation-method-link" {
+			prior := states[v.Stage-1]
+			if prior == nil || !validationOpenings(st.validationTrail, prior.result, v) {
+				return false, errors.New("incomplete validation pair")
+			}
+		} else if v.FirstRun != "" || v.FirstAssignment != "" || v.ValidationBinding != "" {
+			return false, errors.New("unexpected validation pair")
+		}
+		if len(st.validationTrail) < 5 {
+			st.validationTrail = append(st.validationTrail, v)
+		}
 		if authorityEvent(v.Action) {
 			return authority.apply(v, state(v.Stage))
 		}
@@ -507,7 +534,14 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 			if prior == nil || prior.last != "receipt" || prior.result.Run != v.PriorRun || prior.result.Digest != v.PriorSHA {
 				return false, errors.New("prior checkpoint receipt changed")
 			}
-			if v.Action == "source-handoff" || v.Action == "upload-handoff" {
+			validationRetry := v.Action == "checkpoint-retry" && st.link.Action == "validation-method-link"
+			if validationRetry {
+				sent, ok := authority.children[st.link.Run]
+				if !ok || sent.Invocation != v.Former || sent.Former != st.link.Former || sent.Digest != st.link.ValidationBinding {
+					return false, errors.New("validated writer dispatch unconfirmed")
+				}
+			}
+			if validationRetry || v.Action == "source-handoff" || v.Action == "upload-handoff" || v.Action == "validation-method-link" {
 				if _, ok := authority.children[v.Run]; ok {
 					return false, errors.New("report successor already dispatched")
 				}
@@ -541,6 +575,9 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 			if old.AuditSHA != "" {
 				fields = append(fields, "upload_audit_sha256")
 			}
+		}
+		if old.Action == "validation-method-link" {
+			fields = append(fields, "first_stopped_run", "first_assignment_sha256", "validation_binding_sha256")
 		}
 		if publicationBoundary(old.Action) {
 			fields = append(fields, "previous_invocation", "checkpoint_run", "checkpoint_sha256")
