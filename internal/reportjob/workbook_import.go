@@ -15,6 +15,7 @@ import (
 
 const ImportAuthorization = "Orpheus-Report-Import "
 const WorkbookMIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+const maxImportWorkbookSize = 20_000_000
 
 type WorkbookGrant struct {
 	Schema    string `json:"schema"`
@@ -53,7 +54,7 @@ func LoadWorkbookGrant(grant, digest string) (WorkbookGrant, error) {
 	}
 	s := sha256.Sum256(raw)
 	if hex.EncodeToString(s[:]) != digest || !exactJSONFields(raw, strings.Fields("schema grant_id source_job_id source_card_sha256 source_id source_revision source_method_sha256 semantics_sha256 mm_team_id mm_channel_id mm_root_post_id mm_recipient_id mm_post_id mm_file_id source_session_id source_run_id file_sha256 file_size corporate_subject telegram_job_id telegram_chat_id telegram_user_id")...) || json.Unmarshal(raw, &g) != nil ||
-		g.Schema != "orpheus.report-workbook-import.v1" || g.ID != grant || !GUID(g.SourceJob) || !GUID(g.TargetJob) || g.TargetJob == g.SourceJob || !GUID(g.Session) || !GUID(g.Run) || g.Chat <= 0 || g.User != g.Chat || g.Size <= 0 || g.Size > 32<<20 || !source.MatchString(g.Subject) || !source.MatchString(g.Source) || !source.MatchString(g.Revision) {
+		g.Schema != "orpheus.report-workbook-import.v1" || g.ID != grant || !GUID(g.SourceJob) || !GUID(g.TargetJob) || g.TargetJob == g.SourceJob || !GUID(g.Session) || !GUID(g.Run) || g.Chat <= 0 || g.User != g.Chat || g.Size <= 0 || g.Size > maxImportWorkbookSize || !source.MatchString(g.Subject) || !source.MatchString(g.Source) || !source.MatchString(g.Revision) {
 		return WorkbookGrant{}, errors.New("invalid workbook grant")
 	}
 	for _, sv := range []string{g.SHA, g.CardSHA, g.MethodSHA, g.Semantics} {

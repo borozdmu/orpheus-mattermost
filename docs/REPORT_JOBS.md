@@ -338,8 +338,9 @@ membership on the exact private local channel. The native post and file info
 must agree on the attached file, its creator and route. Mattermost's role API
 must explicitly confirm `read_channel_content` on a current matching explicit
 role, a standard role with confirmed default team/channel schemes, or an
-unambiguous standard `channel_user` role. Both the original assignment
-and the current account mapping must identify the same corporate subject.
+unambiguous standard `channel_user` role. The current account mapping or the
+corporate directory must resolve that native account to the reviewed corporate
+subject. A recipient may have joined the channel after the source job began.
 The receiver persists the positive decision for that grant, private job and
 native click before returning any bytes. A lost response or later invocation
 of the same private job uses the original permission. The receiver rechecks the

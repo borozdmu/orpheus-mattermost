@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 )
 
@@ -82,7 +83,13 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 		t.Run(name, func(t *testing.T) {
 			copy := g
 			change(&copy)
-			b, err := f.e.importFinalWorkbook(t.Context(), f.w, f.card, copy, req)
+			changedRequest := req
+			changedBytes, err := json.Marshal(copy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changedRequest.GrantSHA = attachments.Hash(changedBytes)
+			b, err := f.e.importFinalWorkbook(t.Context(), f.w, f.card, copy, changedRequest)
 			if err == nil || len(b) != 0 {
 				t.Fatal("unbound workbook returned")
 			}
@@ -97,6 +104,37 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 	if err != nil || !bytes.Equal(got, data) || source.checks != 1 {
 		t.Fatal("initial authorization was not preserved", err)
 	}
+	for _, kind := range []string{"edited", "system", "temporary", "checkpoint position"} {
+		t.Run(kind, func(t *testing.T) {
+			changed := post
+			switch kind {
+			case "edited":
+				changed.EditAt = post.CreateAt + 1
+			case "system":
+				changed.Type = "system_generic"
+			default:
+				var receipt delivery.Receipt
+				if err := json.Unmarshal(post.Props[delivery.Property], &receipt); err != nil {
+					t.Fatal(err)
+				}
+				receipt.Temporary = kind == "temporary"
+				if kind == "checkpoint position" {
+					receipt.ReportPosition = 1
+				}
+				encoded, err := json.Marshal(receipt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				changed.Props = map[string]json.RawMessage{delivery.Property: encoded}
+			}
+			last := len(f.mm.posts) - 1
+			f.mm.posts[last] = changed
+			t.Cleanup(func() { f.mm.posts[last] = post })
+			if b, err := f.e.importFinalWorkbook(t.Context(), f.w, f.card, g, second); err == nil || len(b) != 0 {
+				t.Fatal("changed final post returned")
+			}
+		})
+	}
 	foreign := second
 	foreign.Message++
 	if b, err := f.e.importFinalWorkbook(t.Context(), f.w, f.card, g, foreign); err == nil || len(b) != 0 {
@@ -108,6 +146,39 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 		t.Fatal("new grant used another authorization")
 	}
 	source.denyAt = 0
+	t.Run("new member mapped by the current account directory", func(t *testing.T) {
+		member := g
+		member.ID, member.Recipient, member.Subject = uuid.NewString(), strings.Repeat("z", 26), "2027"
+		if hasWorkbookRecipient(a.Readers, member, f.w.Access.Namespace) {
+			t.Fatal("new member already in the historical group")
+		}
+		q := req
+		raw, _ := json.Marshal(member)
+		q.GrantSHA = attachments.Hash(raw)
+		t.Setenv("ORPHEUS_LIVE_AUDIENCE", "true")
+		directory := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				ID     string `json:"request_id"`
+				Method string `json:"method"`
+				Params struct {
+					IDs []string `json:"external_ids"`
+				} `json:"params"`
+			}
+			if json.NewDecoder(r.Body).Decode(&in) != nil || in.Method != "external.resolve_audience_accounts" || len(in.Params.IDs) != 1 || in.Params.IDs[0] != member.Recipient {
+				http.Error(w, "unexpected directory query", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"request_id": in.ID, "ok": true, "result": map[string]int{member.Recipient: 2027}})
+		}))
+		defer directory.Close()
+		old := accountDirectoryHTTP
+		accountDirectoryHTTP = directory.Client()
+		t.Cleanup(func() { accountDirectoryHTTP = old })
+		t.Setenv("ORPHEUS_ACCOUNT_DIRECTORY_URL", directory.URL)
+		if b, err := f.e.importFinalWorkbook(t.Context(), f.w, f.card, member, q); err != nil || !bytes.Equal(b, data) {
+			t.Fatal("current positive identity and file permission rejected", err)
+		}
+	})
 	if os.Geteuid() != 0 {
 		t.Log("root-owned grant wire exercised in the root Linux test profile")
 		return
@@ -119,6 +190,20 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 	}
 	t.Setenv("MM_REPORT_IMPORT_SECRET_FILE", filepath.Join(dir, "secret"))
 	t.Setenv("MM_REPORT_IMPORT_GRANT_DIR", dir)
+	for _, size := range []int64{20_000_000, 20_000_001} {
+		limited := g
+		limited.ID, limited.Size = uuid.NewString(), size
+		document, err := json.Marshal(limited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, limited.ID+".json"), document, 0400); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reportjob.LoadWorkbookGrant(limited.ID, attachments.Hash(document)); (err == nil) != (size == 20_000_000) {
+			t.Fatal("personal receiver file size limit", size, err)
+		}
+	}
 	raw, _ = json.Marshal(g)
 	if err = os.WriteFile(filepath.Join(dir, g.ID+".json"), raw, 0400); err != nil {
 		t.Fatal(err)

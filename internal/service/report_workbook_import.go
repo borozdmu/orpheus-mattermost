@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
@@ -130,7 +132,7 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 		return nil, errReportBinding
 	}
 	a, err := reportAssignment(env, card, e.SourceID)
-	if err != nil || a.ReportJob == nil || !hasWorkbookRecipient(a.Readers, g, w.Access.Namespace) {
+	if err != nil || a.ReportJob == nil {
 		return nil, errReportBinding
 	}
 	if _, err = e.reportCommand(ctx, card, env); err != nil {
@@ -153,7 +155,7 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 	if err != nil {
 		return nil, err
 	}
-	if out == nil || out.Post != g.Post || out.File != g.File || out.SHA != g.SHA || artifact.Name != reportjob.WorkbookName || artifact.Size != g.Size {
+	if out == nil || out.Post != g.Post || out.File != g.File || out.SHA != g.SHA || artifact.Name != reportjob.WorkbookName || artifact.Size != g.Size || !slices.ContainsFunc(posts, func(post mattermost.Post) bool { return finalWorkbookPost(post, g.Post) }) {
 		return nil, errReportBinding
 	}
 	check := func() error {
@@ -180,6 +182,9 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 	if err != nil {
 		return nil, err
 	}
+	if !finalWorkbookPost(finalPost, g.Post) {
+		return nil, errReportBinding
+	}
 	final, artifact, err := e.reportReceipt(ctx, &delivery.Publisher{Posts: []mattermost.Post{finalPost}}, env, *r)
 	if err != nil {
 		return nil, err
@@ -195,6 +200,12 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 		return nil, errReportBinding
 	}
 	return result, nil
+}
+
+func finalWorkbookPost(post mattermost.Post, id string) bool {
+	var receipt delivery.Receipt
+	return post.ID == id && post.Type == "" && post.CreateAt > 0 && post.EditAt == 0 && post.DeleteAt == 0 &&
+		json.Unmarshal(post.Props[delivery.Property], &receipt) == nil && !receipt.Temporary && receipt.ReportPosition == 0
 }
 
 func completedWorkbookRun(snap conversation.Snapshot, key conversation.Key, g reportjob.WorkbookGrant) (*conversation.Session, *conversation.Run, error) {
