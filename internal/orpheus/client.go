@@ -489,7 +489,7 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	case "session":
 		var editors []api.RequestEditorFn
 		if e.Report != nil && e.Report.FirstChainedStage() {
-			if e.Predecessor != e.Report.Method.StoppedRun || predecessor != e.Predecessor {
+			if e.Predecessor != e.Report.Method.RegistrationRun() || predecessor != e.Predecessor {
 				return conversation.Accepted{}, errors.New("invalid method registration identity")
 			}
 			// The SDK has encoded and constructed the request before this editor

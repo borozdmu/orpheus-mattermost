@@ -112,24 +112,41 @@ type Output struct {
 // MethodRevision binds each approved replacement to its two native commands.
 // Each revision retains the exact chain of earlier approvals and native posts.
 type MethodRevision struct {
-	Previous       *MethodRevision `json:"previous_method,omitempty"`
-	StoppedRun     string          `json:"stopped_run,omitempty"`
-	Approval       string          `json:"approval_sha256"`
-	Original       string          `json:"original_post_id"`
-	OriginalHash   string          `json:"original_post_sha256"`
-	OriginalEdited int64           `json:"original_edit_at"`
-	Post           string          `json:"approval_post_id"`
-	PostHash       string          `json:"approval_post_sha256"`
-	File           string          `json:"method_file_id"`
-	From           string          `json:"from_sha256"`
-	To             string          `json:"to_sha256"`
-	First          int             `json:"first_stage"`
+	CompletedRun      string          `json:"completed_run,omitempty"`
+	CompletedSHA      string          `json:"completed_sha256,omitempty"`
+	CompletedPosition int64           `json:"completed_position,omitempty"`
+	Previous          *MethodRevision `json:"previous_method,omitempty"`
+	StoppedRun        string          `json:"stopped_run,omitempty"`
+	Approval          string          `json:"approval_sha256"`
+	Original          string          `json:"original_post_id"`
+	OriginalHash      string          `json:"original_post_sha256"`
+	OriginalEdited    int64           `json:"original_edit_at"`
+	Post              string          `json:"approval_post_id"`
+	PostHash          string          `json:"approval_post_sha256"`
+	File              string          `json:"method_file_id"`
+	From              string          `json:"from_sha256"`
+	To                string          `json:"to_sha256"`
+	First             int             `json:"first_stage"`
+}
+
+func (u MethodRevision) RegistrationRun() string {
+	if u.CompletedRun != "" {
+		return u.CompletedRun
+	}
+	return u.StoppedRun
+}
+
+func (u MethodRevision) validBoundary() bool {
+	if u.CompletedRun == "" {
+		return u.CompletedSHA == "" && u.CompletedPosition == 0
+	}
+	return u.Previous != nil && u.Previous.Previous != nil && u.StoppedRun == "" && GUID(u.CompletedRun) && sha.MatchString(u.CompletedSHA) && u.CompletedPosition > 0
 }
 
 func (u MethodRevision) valid(card Card) bool {
 	methods, posts, files := map[string]bool{card.Method: true}, map[string]bool{}, map[string]bool{}
 	for v := &u; v != nil; v = v.Previous {
-		if v.First < 2 || !id.MatchString(v.Original) || !id.MatchString(v.Post) || v.Original == v.Post ||
+		if !v.validBoundary() || v.First < 2 || !id.MatchString(v.Original) || !id.MatchString(v.Post) || v.Original == v.Post ||
 			!id.MatchString(v.File) || !sha.MatchString(v.OriginalHash) || v.OriginalEdited < 0 || !sha.MatchString(v.PostHash) ||
 			!sha.MatchString(v.Approval) || !sha.MatchString(v.To) || methods[v.To] || posts[v.Post] || files[v.File] {
 			return false
@@ -140,7 +157,7 @@ func (u MethodRevision) valid(card Card) bool {
 			return v.StoppedRun == "" && v.From == card.Method && !posts[v.Original]
 		}
 		if v.From != p.To || v.Original != p.Post || v.OriginalHash != p.PostHash || v.OriginalEdited != 0 ||
-			v.First <= p.First || (p.Previous == nil && v.StoppedRun != "") || (p.Previous != nil && !GUID(v.StoppedRun)) {
+			v.First <= p.First || (p.Previous == nil && v.StoppedRun != "") || (p.Previous != nil && !GUID(v.RegistrationRun())) {
 			return false
 		}
 	}

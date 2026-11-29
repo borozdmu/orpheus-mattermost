@@ -523,3 +523,11 @@ workflow and channel IDs. Run `/orpheus-mattermost check-channel-admission
 fixtures on the deployment host. The command uses the ordinary client and its
 own credentials. Its stdout contains correlated JSON events and a final object
 with `status` (204, 403 or 503) and a bounded `code` for a refusal or failure.
+
+A preapproved handover uses `orpheus.mattermost.method-approval.v4` in the existing method approval directory. The immutable file is named after the previous approval digest. Its fields are `schema`, `job_id`, `card_sha256`, `previous_approval_sha256`, `from_sha256`, `to_sha256`, `file_name`, `checkpoint_sha256`, `position`, `stage` and `checkpoint_run`. The last four fields identify an already delivered ZIP of the current method. Enable the card on the verified receiver before the original author posts the new program in the same thread:
+
+    @bot /report-upgrade-after-checkpoint <job> <from> <to> <stage> <position> <checkpoint_sha256> <checkpoint_run>
+
+The receiver waits for the current worker to finish. The first new ZIP must have a native timestamp strictly after this post, with its own predecessor strictly before it. The receiver verifies both deliveries, membership, the signed assignment, all earlier commands, and the exact method attachment. A delivered workbook completes the job. The publication journal serializes admission of the ordinary successor and the new method. A restart can repeat a prepared transfer only before the Core HTTP boundary, or reuse the identical frozen request and idempotency key. After an uncertain dispatch, reconcile against Core. A changed or ambiguous native receipt cannot start the replacement.
+
+The source-error classifier has its own reviewed program and transport digests. A handover card authorizes execution of its attached program. Register an independently reviewed package digest before relying on package-specific diagnostic phases or automatic retries for typed catalog errors.

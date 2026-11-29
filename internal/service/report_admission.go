@@ -186,7 +186,13 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		return true, err
 	}
 	var replacement *reportjob.MethodRevision
-	if prev.Report.Method == nil || receipt == nil {
+	var checkpointApproval bool
+	if receipt != nil && prev.Report.Method != nil {
+		replacement, checkpointApproval, err = e.checkpointMethod(ctx, w, card, prev, run, snap, p, post, *receipt)
+		if err != nil {
+			return true, err
+		}
+	} else {
 		replacement, err = e.requestedMethod(card, prev, post, p.Posts)
 		if err != nil {
 			return true, err
@@ -197,13 +203,14 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	var firstOpening *reportjob.PublicationEvent
 	secondChange := replacement != nil && replacement.Previous != nil
 	chained := secondChange && replacement.Previous.Previous != nil
-	if chained {
+	advance := chained && replacement.CompletedRun != ""
+	if chained && !advance {
 		a, readErr := loadChainedApproval(card, replacement.Previous)
 		if readErr != nil || !a.Valid(card, replacement.Previous) || a.Digest() != replacement.Approval ||
 			a.StoppedRun != run.ID || !chainedMethodBoundary(prev, run, a.Failure) {
 			return true, errReportBinding
 		}
-	} else if secondChange && !secondMethodBoundary(prev, run) {
+	} else if secondChange && !advance && !secondMethodBoundary(prev, run) {
 		return true, errors.New("second method requires a confirmed pre-publication stop")
 	}
 	switch {
@@ -356,6 +363,8 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 		invocation := next.Envelope.AccessContext.InvocationID.String()
 		switch {
+		case advance:
+			err = reserveCheckpointSuccessor(ctx, card, prev, run, previousAssignment, *receipt, invocation, true)
 		case chained:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-link")
 		case secondChange:
@@ -368,6 +377,11 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			err = claimRecovery(ctx, card, nextStage, invocation)
 		}
 		if err != nil {
+			return true, err
+		}
+	}
+	if checkpointApproval && replacement == nil {
+		if err = reserveCheckpointSuccessor(ctx, card, prev, run, previousAssignment, *receipt, next.Envelope.AccessContext.InvocationID.String(), false); err != nil {
 			return true, err
 		}
 	}
@@ -505,6 +519,9 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 	req := reportRequest{e: e, w: p.Workflow, env: p.Envelope, card: card}
 	if _, err = req.checkpointReceipt(ctx, snapshot, publisher); err != nil {
 		return err
+	}
+	if p.Envelope.Report.Method.CompletedRun != "" {
+		return e.confirmCheckpointChoice(ctx, card, p, snapshot, publisher)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package reportjob
 import (
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -82,4 +83,66 @@ func TestMethodRegistrationDurableBoundary(t *testing.T) {
 		require(record(next))
 	}
 	require(record(event(19)))
+}
+
+func TestCheckpointLinkAndOrdinaryAdvanceAreExclusive(t *testing.T) {
+	for _, ordering := range []string{"ordinary-first", "replacement-first", "race"} {
+		t.Run(ordering, func(t *testing.T) {
+			path, a := journalFixture(t)
+			record := func(e PublicationEvent) error { j := testJournal(t, path, a); return j.Record(t.Context(), e) }
+			link := func(e PublicationEvent) error {
+				j := testJournal(t, path, a)
+				return j.PrepareMethodLink(t.Context(), e)
+			}
+			prev := PublicationEvent{Stage: 33, Run: uuid.NewString(), Invocation: uuid.NewString(), Digest: strings.Repeat("a", 64), Action: "open"}
+			if err := record(prev); err != nil {
+				t.Fatal(err)
+			}
+			digest := strings.Repeat("c", 64)
+			for _, action := range []string{"result", "upload", "publish", "receipt"} {
+				x := prev
+				x.Action, x.Digest = action, digest
+				if err := record(x); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v := PublicationEvent{Stage: 34, Run: prev.Run, Invocation: uuid.NewString(), Former: prev.Invocation, Digest: prev.Digest, PriorRun: prev.Run, PriorSHA: digest, Action: "checkpoint-link"}
+			for _, bad := range []PublicationEvent{func() PublicationEvent { x := v; x.Digest = strings.Repeat("d", 64); return x }(), func() PublicationEvent { x := v; x.PriorSHA = strings.Repeat("e", 64); return x }()} {
+				if link(bad) == nil {
+					t.Fatal("unbound certificate")
+				}
+			}
+			normal := v
+			normal.Invocation = uuid.NewString()
+			normal.Action = "checkpoint-continue"
+			var ordinary, upgraded error
+			switch ordering {
+			case "ordinary-first":
+				ordinary = record(normal)
+				upgraded = link(v)
+			case "replacement-first":
+				upgraded = link(v)
+				ordinary = record(normal)
+			case "race":
+				var wg sync.WaitGroup
+				wg.Go(func() { ordinary = record(normal) })
+				wg.Go(func() { upgraded = link(v) })
+				wg.Wait()
+			}
+			if (ordinary == nil) == (upgraded == nil) {
+				t.Fatal("must admit exactly one choice", ordinary, upgraded)
+			}
+			if upgraded == nil {
+				if link(v) != nil {
+					t.Fatal("lost pre-HTTP registration")
+				}
+				intent := PublicationEvent{Stage: v.Stage, Run: v.Run, Invocation: v.Invocation, Digest: strings.Repeat("f", 64), Action: "method-submit"}
+				if record(intent) != nil || link(v) == nil || record(normal) == nil {
+					t.Fatal("uncertain dispatch admitted another writer")
+				}
+			} else if record(normal) != nil || link(v) == nil {
+				t.Fatal("lost ordinary successor fence")
+			}
+		})
+	}
 }

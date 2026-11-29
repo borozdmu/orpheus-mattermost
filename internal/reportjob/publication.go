@@ -147,6 +147,7 @@ type publicationState struct {
 	claim        string
 	handedOff    bool
 	replaced     bool
+	continuation PublicationEvent
 	methodLinked bool
 	link         PublicationEvent
 	submit       PublicationEvent
@@ -193,6 +194,21 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		s.methodLinked = v.Action == "method-link"
 		if s.methodLinked {
 			s.link = v
+		}
+	case "checkpoint-link", "checkpoint-continue":
+		if v.Stage < 2 || !GUID(v.Former) || v.Former == v.Invocation || v.PriorRun != v.Run || !sha.MatchString(v.PriorSHA) {
+			return false, conflict
+		}
+		if v.Action == "checkpoint-continue" && s.continuation == v {
+			return false, nil
+		}
+		if s.claim != "" || s.continuation.Action != "" || s.last != "" || len(s.opens) != 0 {
+			return false, conflict
+		}
+		if v.Action == "checkpoint-link" {
+			s.claim, s.methodLinked, s.link = v.Invocation, true, v
+		} else {
+			s.continuation = v
 		}
 	case "method-submit":
 		if !s.methodLinked || s.link.Run != v.Run || s.claim != v.Invocation || s.last != "" || s.openedInvocation(v.Invocation) {
@@ -257,7 +273,7 @@ func (s *publicationState) openedInvocation(invocation string) bool {
 // PrepareMethodLink may re-use an exact, recorded handover before Core HTTP.
 // A process restart cannot reconstruct a request after its dispatch boundary.
 func (p *Publication) PrepareMethodLink(ctx context.Context, v PublicationEvent) error {
-	if v.Action != "method-link" {
+	if v.Action != "method-link" && v.Action != "checkpoint-link" {
 		return errors.New("invalid method link preparation")
 	}
 	return p.visit(ctx, v, prepareMethodLink, nil)
@@ -271,6 +287,14 @@ func (p *Publication) Record(ctx context.Context, v PublicationEvent) error {
 // intent, even if an inconsistent hook claims it was safe to run again.
 func (p *Publication) CheckUnsubmitted(ctx context.Context, v PublicationEvent) error {
 	return p.visit(ctx, v, checkUnsubmitted, nil)
+}
+
+func publicationBoundary(action string) bool {
+	switch action {
+	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue":
+		return true
+	}
+	return false
 }
 
 type journalOperation int
@@ -336,10 +360,15 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		return s
 	}
 	apply := func(v PublicationEvent) (bool, error) {
-		if v.Action == "method-change" || v.Action == "dns-handoff" || v.Action == "method-link" {
+		if publicationBoundary(v.Action) {
 			prior := states[v.Stage-1]
 			if prior == nil || prior.last != "receipt" || prior.result.Run != v.PriorRun || prior.result.Digest != v.PriorSHA {
 				return false, errors.New("prior checkpoint receipt changed")
+			}
+			if v.Action == "checkpoint-link" || v.Action == "checkpoint-continue" {
+				if prior.result.Invocation != v.Former || prior.opens[v.Run] != v.Former+" "+v.Digest {
+					return false, errors.New("previous writer not confirmed")
+				}
 			}
 		} else if v.Former != "" || v.PriorSHA != "" || v.PriorRun != "" {
 			return false, errors.New("unexpected checkpoint references")
@@ -352,7 +381,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 			return errors.New("corrupt publication journal")
 		}
 		fields := []string{"stage", "run", "invocation", "action", "digest"}
-		if old.Action == "method-change" || old.Action == "dns-handoff" || old.Action == "method-link" {
+		if publicationBoundary(old.Action) {
 			fields = append(fields, "previous_invocation", "checkpoint_run", "checkpoint_sha256")
 		}
 		if !exactJSONFields(line, fields...) {
@@ -430,5 +459,5 @@ func RecordMethodSubmit(ctx context.Context, card Card, stage Stage, invocation,
 	if !stage.Valid(card) || !stage.FirstChainedStage() || stage.Storage != j.Approval.Registration() {
 		return errors.New("invalid method registration")
 	}
-	return j.Record(ctx, PublicationEvent{Stage: stage.Number, Run: stage.Method.StoppedRun, Invocation: invocation, Action: "method-submit", Digest: requestDigest})
+	return j.Record(ctx, PublicationEvent{Stage: stage.Number, Run: stage.Method.RegistrationRun(), Invocation: invocation, Action: "method-submit", Digest: requestDigest})
 }
