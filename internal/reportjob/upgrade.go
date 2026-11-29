@@ -66,6 +66,10 @@ func decodeMethodApproval(raw []byte, card Card) (MethodApproval, error) {
 }
 
 func readMethodApproval(file string) ([]byte, error) {
+	return readOperatorFile(file, false)
+}
+
+func readOperatorFile(file string, private bool) ([]byte, error) {
 	if !filepath.IsAbs(file) || filepath.Clean(file) != file || file == "/" {
 		return nil, errors.New("invalid report method approval path")
 	}
@@ -113,7 +117,7 @@ func readMethodApproval(file string) ([]byte, error) {
 		return nil, errors.New("report method approval file unavailable")
 	}
 	info, err := f.Stat()
-	if err != nil || !os.SameFile(st, info) {
+	if err != nil || !os.SameFile(st, info) || private && info.Mode().Perm()&0007 != 0 {
 		_ = f.Close()
 		return nil, errors.New("report method approval file changed")
 	}

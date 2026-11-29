@@ -42,6 +42,11 @@ var errReportOrigin = errors.New("report origin changed")
 var errReportBinding = errors.New("report admission mismatch")
 
 func (m *Manager) reportHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.Header.Get("Authorization"), reportjob.ImportAuthorization) {
+		m.importWorkbook(w, r)
+		return
+	}
+
 	w.Header().Set(reportReasonHeader, "request")
 	w.Header().Set("Cache-Control", "no-store")
 	card, err := loadReportCard()

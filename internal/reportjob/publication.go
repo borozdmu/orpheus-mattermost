@@ -439,6 +439,7 @@ const (
 	checkUnsubmitted
 	prepareMethodLink
 	readAuthorityClose
+	readDeliveredFile
 	selectAuthorityClose
 	checkAuthorityStage
 	checkAuthorityDispatch
@@ -596,6 +597,17 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		if err != nil || !add {
 			return errors.New("inconsistent publication journal")
 		}
+	}
+	if operation == readDeliveredFile {
+		st := states[v.Stage]
+		if st == nil || st.last != "receipt" || authority.close.Action != "job-delivered" ||
+			authority.close.Stage != v.Stage || authority.close.Run != v.Run || authority.close.Invocation != v.Invocation ||
+			authority.close.Digest != v.Digest || authority.close.Source != v.Source || authority.close.Connector != "mattermost" ||
+			st.result.Run != v.Run || st.result.Invocation != v.Invocation || st.result.Digest != v.ResultSHA ||
+			st.uploaded.File != v.File || st.uploaded.Size != v.Size || st.uploaded.Name != WorkbookName {
+			return errors.New("delivered workbook unconfirmed")
+		}
+		return ctx.Err()
 	}
 	if operation == readAuthorityClose {
 		*selected = authority.close
