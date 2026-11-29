@@ -29,18 +29,28 @@ func reportStorage(card reportjob.Card, existing string) (string, error) {
 }
 
 func (x *reportRequest) recordPublication(ctx context.Context, action, digest string) error {
-	journal, err := openPublication(x.card)
+	journal, err := x.transferJournal()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = journal.File.Close() }()
-	if x.env.Report.Storage == "" || x.env.Report.Storage != journal.Approval.Registration() {
-		return errReportBinding
+	return journal.Record(ctx, x.fileEvent(action, digest))
+}
+
+func (x *reportRequest) transferJournal() (*reportjob.Publication, error) {
+	j, err := reportAuthorityJournal(x.card, x.env.Report)
+	if err != nil {
+		return nil, err
 	}
-	if x.env.Report.Recovery != "" && x.env.Report.Recovery != journal.Approval.Digest() {
-		return errReportBinding
+	if x.env.Report.Recovery != "" && x.env.Report.Recovery != j.Approval.Digest() {
+		_ = j.File.Close()
+		return nil, errReportBinding
 	}
-	return journal.Record(ctx, reportjob.PublicationEvent{Stage: x.env.Report.Number, Run: x.run.ID, Invocation: x.assignment.InvocationID.String(), Action: action, Digest: digest})
+	return j, nil
+}
+
+func (x *reportRequest) fileEvent(action, sha string) reportjob.PublicationEvent {
+	return reportjob.PublicationEvent{Stage: x.env.Report.Number, Run: x.run.ID, Invocation: x.assignment.InvocationID.String(), Action: action, Digest: sha}
 }
 
 // Only a separately reviewed historical absence can cover a stage that

@@ -101,6 +101,7 @@ func (c Card) Command(username string) string { return "@" + username + " /repor
 func GUID(s string) bool                      { u, e := uuid.Parse(s); return e == nil && u != uuid.Nil && u.String() == s }
 
 type Output struct {
+	Producer string `json:"producer_run_id,omitempty"`
 	Post     string `json:"post_id"`
 	File     string `json:"file_id"`
 	SHA      string `json:"sha256"`
@@ -194,17 +195,21 @@ func (s Stage) ApprovedSecond(c Card, first MethodApproval, a SecondApproval) bo
 }
 
 type Stage struct {
-	Card            string          `json:"card_sha256"`
-	Job             string          `json:"job_id"`
-	Number          int             `json:"stage"`
-	Attempt         int             `json:"attempt,omitzero"`
-	Diagnostic      bool            `json:"diagnostic_replay,omitzero"`
-	LateSourceRetry bool            `json:"late_source_retry,omitzero"`
-	Recovery        string          `json:"operator_recovery_sha256,omitzero"`
-	Storage         string          `json:"publication_storage_sha256,omitzero"`
-	RetryRun        string          `json:"retry_run,omitzero"`
-	Prior           *Output         `json:"previous,omitempty"`
-	Method          *MethodRevision `json:"method_revision,omitempty"`
+	Card             string          `json:"card_sha256"`
+	Job              string          `json:"job_id"`
+	Number           int             `json:"stage"`
+	Attempt          int             `json:"attempt,omitzero"`
+	Diagnostic       bool            `json:"diagnostic_replay,omitzero"`
+	StoredFileID     string          `json:"confirmed_file_id,omitzero"`
+	StoredName       string          `json:"confirmed_result_name,omitzero"`
+	StoppedResultSHA string          `json:"stopped_result_sha256,omitzero"`
+	UploadAuditSHA   string          `json:"upload_audit_sha256,omitzero"`
+	LateSourceRetry  bool            `json:"late_source_retry,omitzero"`
+	Recovery         string          `json:"operator_recovery_sha256,omitzero"`
+	Storage          string          `json:"publication_storage_sha256,omitzero"`
+	RetryRun         string          `json:"retry_run,omitzero"`
+	Prior            *Output         `json:"previous,omitempty"`
+	Method           *MethodRevision `json:"method_revision,omitempty"`
 }
 
 func (s Stage) FirstChainedStage() bool {
@@ -215,7 +220,7 @@ func (s Stage) FirstChainedStage() bool {
 // A retry of the first v4 stage has the failed writer as its admission
 // predecessor. Its immutable input is still the earlier completed checkpoint.
 func (s Stage) MethodSubmitPredecessor() string {
-	if s.LateSourceRetry {
+	if s.LateSourceRetry || s.StoppedResultSHA != "" {
 		return s.RetryRun
 	}
 	if s.FirstChainedStage() {
@@ -234,6 +239,15 @@ func (s Stage) Valid(c Card) bool {
 	if s.Method != nil && (!s.Method.valid(c) || s.Number < s.Method.First) {
 		return false
 	}
+	if (s.StoredName != "") != (s.StoredFileID != "") || s.StoredName != "" && (!id.MatchString(s.StoredFileID) || s.StoppedResultSHA == "" || s.UploadAuditSHA != "" || s.StoredName != WorkbookName && s.StoredName != CheckpointName) {
+		return false
+	}
+	if s.UploadAuditSHA != "" && (s.StoppedResultSHA == "" || !sha.MatchString(s.UploadAuditSHA)) {
+		return false
+	}
+	if s.StoppedResultSHA != "" && (!sha.MatchString(s.StoppedResultSHA) || s.LateSourceRetry || !s.Diagnostic || s.Storage == "" || s.Recovery != "" || s.Number < 2 || s.Method != nil && s.Number <= s.Method.First) {
+		return false
+	}
 	if s.LateSourceRetry && (!s.Diagnostic || s.Storage == "" || s.Recovery != "" || s.Method == nil || s.Method.CompletedRun == "" || s.Number <= s.Method.First) {
 		return false
 	}
@@ -250,7 +264,7 @@ func (s Stage) Valid(c Card) bool {
 		return s.Prior == nil
 	}
 	p := s.Prior
-	return p != nil && id.MatchString(p.Post) && id.MatchString(p.File) && sha.MatchString(p.SHA) && p.Position > 0 && GUID(p.Run) && GUID(p.Session)
+	return p != nil && id.MatchString(p.Post) && id.MatchString(p.File) && sha.MatchString(p.SHA) && p.Position > 0 && GUID(p.Run) && GUID(p.Session) && (p.Producer == "" || GUID(p.Producer) && p.Producer != p.Run)
 }
 
 // Material contains no member, file or business data. A caller must also prove
@@ -275,6 +289,10 @@ func (s Stage) Invocation(anchor uuid.UUID) uuid.UUID {
 }
 
 func (s Stage) logicalInvocation(anchor uuid.UUID) uuid.UUID {
+	if s.StoppedResultSHA != "" {
+		b, _ := json.Marshal([]any{"orpheus.mattermost.unstarted-upload.v1", s.Job, s.Number, s.Method, s.Prior, s.Attempt, s.RetryRun, s.StoppedResultSHA, s.UploadAuditSHA, s.StoredName, s.StoredFileID})
+		return uuid.NewSHA1(anchor, b)
+	}
 	if s.Recovery != "" {
 		b, _ := json.Marshal([]any{"orpheus.mattermost.audited-recovery.v1", s.Job, s.Number, s.Method, s.Prior, s.Attempt, s.RetryRun, s.Recovery})
 		return uuid.NewSHA1(anchor, b)
@@ -304,8 +322,14 @@ func (s Stage) Manifest() map[string]any {
 	previous, digest, position := "", "", int64(0)
 	if s.Prior != nil {
 		previous, digest, position = s.Prior.Run, s.Prior.SHA, s.Prior.Position
+		if s.Prior.Producer != "" {
+			previous = s.Prior.Producer
+		}
 	}
 	manifest := map[string]any{"schema": "orpheus.report-job.v1", "job_id": s.Job, "stage": s.Number, "previous_run": previous, "checkpoint_sha256": digest, "position": position}
+	if s.StoredName != "" {
+		manifest["confirmed_upload"] = map[string]string{"name": s.StoredName, "sha256": s.StoppedResultSHA}
+	}
 	if s.Method != nil && s.Number == s.Method.First {
 		manifest["method_transition"] = map[string]string{"from_sha256": s.Method.From, "to_sha256": s.Method.To}
 	}

@@ -1,7 +1,9 @@
 import contextlib
+from email.message import Message
 import hashlib
 import http.server
 import io
+import json
 from pathlib import Path
 import runpy
 import socket
@@ -149,6 +151,79 @@ class ReportDeliveryTest(unittest.TestCase):
                                          'test-scope', 'test-run', 'test-session', action, 100,
                                          data, 'test.zip' if data else None)
 
+    def test_confirmed_upload_verifies_inputs_and_posts_only_the_stored_bytes(self):
+        method, checkpoint, data = b'method', b'prior', b'previously uploaded result'
+        sha = lambda value: hashlib.sha256(value).hexdigest()
+        ident, file_id = 'a' * 26, 'b' * 26
+        name = 'report.pyz'
+        request = dict(schema=1, source_id='synthetic', channel_id=ident, root_id=ident, anchor_post_id=ident,
+                       files=[dict(post_id=ident, channel_id=ident, file_id=file_id, origin='thread',
+                                   name=name, path=f"{FILES['BASE']}/input/files/{file_id}/{name}",
+                                   size_bytes=len(method), mime='application/octet-stream')],
+                       limits=dict(max_per_post=1, max_file_bytes=100, max_image_bytes=100,
+                                   max_batch_bytes=100, max_output_bytes=70))
+        stage = dict(schema='orpheus.report-job.v1', job_id='6d27ee21-9dff-41ba-8a83-8127dc8f24a4',
+                     stage=2, position=4, previous_run='7e88ef49-0ea9-4f8b-92c2-3cacdaaa51df',
+                     checkpoint_sha256=sha(checkpoint))
+        run = '41104176-39f3-497f-888b-31100b4f7a80'
+        session = 'fd31c6cf-59b8-4170-8049-5b9c5b605be9'
+        endpoint = 'https://beta-kord.skillum.ai/mattermost-report/v1/jobs/' + stage['job_id']
+        approved = dict(name='report-checkpoint.zip', sha256=sha(data))
+        ack = json.dumps(dict(sha256=sha(data), status='delivered')).encode()
+        get_inputs = ['method', 'checkpoint']
+        get_stored = [*get_inputs, 'stored-result']
+        submit = [*get_stored, 'result']
+        cases = [
+            ('checkpoint', approved, {}, submit, True),
+            ('workbook', dict(approved, name='MQL_2026_RetailCRM.xlsx'), {}, submit, True),
+            ('wrong method', approved, {'method': b'change'}, ['method'], False),
+            ('wrong input', approved, {'checkpoint': b'other'}, get_inputs, False),
+            ('unknown name', dict(approved, name='../../other'), {}, get_inputs, False),
+            ('wrong hash form', dict(approved, sha256='0' * 63), {}, get_inputs, False),
+            ('additional field', dict(approved, path='other'), {}, get_inputs, False),
+            ('missing field', dict(name='report-checkpoint.zip'), {}, get_inputs, False),
+            ('null', None, {}, get_inputs, False),
+            ('wrong stored bytes', approved, {'stored-result': b'changed'}, get_stored, False),
+            ('oversized stored result', approved, {'stored-result': b'x' * 71}, get_stored, False),
+            ('wrong native receipt', approved, {'result': b'{"status":"delivered"}'}, submit, False),
+        ]
+        step = REPORT['report_step']
+        for title, confirmed, overrides, expected, success in cases:
+            responses = dict(method=method, checkpoint=checkpoint, result=ack, **{'stored-result': data})
+            responses.update(overrides)
+            seen = []
+            def open_response(req, timeout):
+                action = req.full_url.rsplit('/', 1)[-1]
+                seen.append(action)
+                self.assertEqual(req.full_url, endpoint + '/' + action)
+                self.assertEqual(req.get_header('Authorization'), 'Bearer synthetic')
+                self.assertEqual(req.get_header('X-orpheus-run'), run)
+                self.assertEqual(req.get_header('X-orpheus-session'), session)
+                if action == 'result':
+                    self.assertEqual(req.get_method(), 'POST')
+                    self.assertEqual(req.data, data)
+                    self.assertEqual(req.get_header('X-artifact-name'), confirmed['name'])
+                    self.assertEqual(req.get_header('X-artifact-sha256'), confirmed['sha256'])
+                else:
+                    self.assertEqual(req.get_method(), 'GET')
+                return io.BytesIO(responses[action])
+            http = Mock()
+            http.open.side_effect = open_response
+            with self.subTest(case=title), tempfile.TemporaryDirectory() as work:
+                env = dict(ORPHEUS_RUN_ID=run, ORPHEUS_SESSION_ID=session, ORPHEUS_WORKSPACE_PATH=work,
+                           MM_INPUT_MANIFEST=json.dumps(request), MM_REPORT_METHOD_SHA256=sha(method),
+                           MM_REPORT_URL=endpoint, MM_REPORT_CAPABILITY='synthetic',
+                           MM_REPORT_STAGE=json.dumps(dict(stage, confirmed_upload=confirmed)))
+                with (patch.dict('os.environ', env), patch('urllib.request.build_opener', return_value=http),
+                      patch.dict(step.__globals__, run_report=Mock(side_effect=AssertionError('recalculation'))),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if success:
+                        step(FILES)
+                    else:
+                        with self.assertRaises((FILES['ProtocolError'], FILES['HookFailure'])):
+                            step(FILES)
+                    self.assertEqual(seen, expected)
+
     def test_uncertain_write_is_never_repeated(self):
         http = Mock()
         http.open.side_effect = TimeoutError()
@@ -196,6 +271,74 @@ class ReportDeliveryTest(unittest.TestCase):
             self.exchange(http, 'result', b'synthetic')
         self.assertEqual(ctx.exception.stage, 'report_response')
         self.assertEqual(http.open.call_count, 1)
+
+    def test_only_exact_receiver_publication_decisions_repeat_once(self):
+        endpoint = 'https://beta-kord.skillum.ai/mattermost-report/v1/jobs/44c4e659-11d7-4925-98dc-32aa411cdca4'
+        foreign = endpoint.replace('beta-kord.skillum.ai', 'other.invalid')
+        payload = b'synthetic sealed checkpoint'
+        name = 'report-checkpoint.zip'
+
+        def failure(url, reasons, code=503):
+            headers = Message()
+            for reason in reasons:
+                headers['X-Orpheus-Report-Reason'] = reason
+            err = urllib.error.HTTPError(url, code, 'private message', headers, io.BytesIO(b'private response'))
+            self.addCleanup(err.close)
+            return err
+
+        def post(http, base=endpoint):
+            return REPORT['report_exchange'](FILES, http, base, 'same cap', 'run', 'session', 'result',
+                                             100, payload, name)
+
+        for reason in ('upload-not-started', 'upload-confirmed'):
+            with self.subTest(reason=reason):
+                http = Mock()
+                http.open.side_effect = [failure(endpoint + '/result', [reason]), io.BytesIO(b'confirmed')]
+                with contextlib.redirect_stdout(io.StringIO()) as output, patch('time.sleep'):
+                    self.assertEqual(post(http), b'confirmed')
+                self.assertIn('report-http-v1 result ' + reason + ' 503', output.getvalue())
+                self.assertEqual(output.getvalue().count('report-submission-v1'), 1)
+                self.assertNotIn('private', output.getvalue())
+                first, second = http.open.call_args_list
+                a, b = first.args[0], second.args[0]
+                self.assertEqual((a.get_method(), a.full_url, a.data, a.header_items()),
+                                 ('POST', b.full_url, b.data, b.header_items()))
+                self.assertEqual(b.data, payload)
+                self.assertGreater(second.kwargs['timeout'], 0)
+                self.assertLessEqual(second.kwargs['timeout'], first.kwargs['timeout'])
+
+        plain = endpoint.replace('https://', 'http://')
+        alias = endpoint.replace('/jobs/', '/jobs/%2e%2e/')
+        for base, target, status, reasons in (
+                (endpoint, endpoint, 503, []), (endpoint, endpoint, 503, ['request']),
+                (endpoint, endpoint, 403, ['upload-not-started']),
+                (endpoint, endpoint, 503, ['upload-confirmed', 'upload-not-started']),
+                (endpoint, endpoint, 503, ['upload-confirmed', 'upload-confirmed']),
+                (foreign, foreign, 503, ['upload-confirmed']), (endpoint, foreign, 503, ['upload-confirmed']),
+                (plain, plain, 503, ['upload-not-started']), (alias, alias, 503, ['upload-confirmed'])):
+            with self.subTest(base=base, target=target, status=status, reasons=reasons):
+                http = Mock()
+                http.open.side_effect = failure(target + '/result', reasons, status)
+                with contextlib.redirect_stdout(io.StringIO()), patch('time.sleep'), self.assertRaises(FILES['HookFailure']):
+                    post(http, base)
+                self.assertEqual(http.open.call_count, 1)
+
+        dns = urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, 'temporary'))
+        def typed():
+            return failure(endpoint + '/result', ['upload-not-started'])
+        for pair in ((typed(), dns), (dns, typed()), (typed(), typed())):
+            http = Mock()
+            http.open.side_effect = [*pair, io.BytesIO(b'never')]
+            with contextlib.redirect_stdout(io.StringIO()), patch('time.sleep'), self.assertRaises(FILES['HookFailure']):
+                post(http)
+            self.assertEqual(http.open.call_count, 2)
+        http = Mock()
+        http.open.side_effect = typed()
+        with (contextlib.redirect_stdout(io.StringIO()), patch('time.monotonic', side_effect=[10.0, 235.0]),
+              patch('time.sleep') as sleep, self.assertRaises(FILES['HookFailure'])):
+            post(http)
+        self.assertEqual(http.open.call_count, 1)
+        sleep.assert_not_called()
 
     def test_temporary_dns_precedes_proxy_connect_and_server_write(self):
         receipts = []

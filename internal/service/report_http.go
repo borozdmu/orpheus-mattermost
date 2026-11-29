@@ -1,13 +1,13 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -177,7 +177,7 @@ func (x *reportRequest) current(ctx context.Context) error {
 
 func (x *reportRequest) permit(ctx context.Context, sha, purpose string) error {
 	if err := x.current(ctx); err != nil {
-		return err
+		return transferAt("origin-route", err)
 	}
 	check, ok := x.e.API.(interface {
 		CheckSourceRead(context.Context, orpheus.SourceRead, string) error
@@ -187,14 +187,14 @@ func (x *reportRequest) permit(ctx context.Context, sha, purpose string) error {
 	}
 	err := check.CheckSourceRead(ctx, orpheus.SourceRead{Invocation: x.assignment.InvocationID.String(), Assignment: x.assignment.Confirmation.Digest, Job: x.card.Job, SHA: sha, Source: x.card.Source, Revision: x.card.Revision, Purpose: purpose}, os.Getenv("ORPHEUS_AUDIENCE_SECRET"))
 	if err != nil {
-		return err
+		return transferAt("source-permit", err)
 	}
 	if x.assignment.ReportJob != nil && (purpose == "upload" || purpose == "publish") {
 		if err := x.e.confirmCorporate(ctx, x.assignment); err != nil {
-			return err
+			return transferAt("recipients", err)
 		}
 	}
-	return x.originCurrent(ctx)
+	return transferAt("origin", x.originCurrent(ctx))
 }
 
 func (x *reportRequest) serve(ctx context.Context, w http.ResponseWriter, r *http.Request) {
@@ -213,6 +213,8 @@ func (x *reportRequest) serve(ctx context.Context, w http.ResponseWriter, r *htt
 		data, err = x.e.readReportMethod(ctx, x.w, x.env, x.card, method)
 	case r.Method == "GET" && r.PathValue("action") == "checkpoint":
 		data, err = x.restore(ctx)
+	case r.Method == "GET" && r.PathValue("action") == "stored-result":
+		data, err = x.storedResult(ctx)
 	case r.Method == "POST" && r.PathValue("action") == "result":
 		limit := min(int64(32<<20), x.w.Files.MaxOutputBytes, x.env.Request.Limits.MaxOutputBytes)
 		if r.ContentLength <= 0 || r.ContentLength > limit {
@@ -238,6 +240,9 @@ func (x *reportRequest) serve(ctx context.Context, w http.ResponseWriter, r *htt
 		err = x.originCurrent(ctx)
 	}
 	if err != nil {
+		if detail, ok := errors.AsType[*transferFailure](err); ok {
+			slog.Warn("report transfer failed", "run", x.run.ID, "invocation", x.assignment.InvocationID, "phase", detail.phase, "class", transferClass(err))
+		}
 		reportFailure(w, err, r.PathValue("action"))
 		return
 	}
@@ -273,6 +278,12 @@ func (e *Engine) reportReceipt(ctx context.Context, p *delivery.Publisher, env c
 			return nil, zero, delivery.ErrConflict
 		}
 		out = &reportjob.Output{Post: post.ID, File: a.FileID, SHA: a.SHA256, Run: run.ID, Session: run.SessionID, Position: r.ReportPosition}
+		if env.Report.StoredName != "" {
+			if env.Report.StoredName != a.Name || env.Report.StoredFileID != a.FileID || env.Report.StoppedResultSHA != a.SHA256 {
+				return nil, zero, delivery.ErrConflict
+			}
+			out.Producer = env.Report.RetryRun
+		}
 		artifact = a
 	}
 	return out, artifact, nil
@@ -367,11 +378,11 @@ func (x *reportRequest) finish(ctx context.Context, name string, data []byte, sh
 	}
 	p := &delivery.Publisher{MM: x.e.MM, Key: x.env.Key(), BotID: x.e.Bot.ID}
 	if err = p.Refresh(ctx); err != nil {
-		return err
+		return x.lookupFailure(ctx, sha, "native-thread", err)
 	}
 	old, a, err := x.e.reportReceipt(ctx, p, x.env, x.run)
 	if err != nil {
-		return err
+		return x.lookupFailure(ctx, sha, "native-receipt", err)
 	}
 	if old != nil {
 		if old.SHA == sha && a.Name == name && a.Size == int64(len(data)) && old.Position == position {
@@ -379,27 +390,9 @@ func (x *reportRequest) finish(ctx context.Context, name string, data []byte, sh
 		}
 		return delivery.ErrConflict
 	}
-	if err = x.recordPublication(ctx, "result", sha); err != nil {
-		return err
-	}
-	if err = x.recordPublication(ctx, "upload", sha); err != nil {
-		return err
-	}
-	if err = x.permit(ctx, sha, "upload"); err != nil {
-		return err
-	}
-	sink, ok := x.e.MM.(interface {
-		Upload(context.Context, string, string, io.Reader) (mattermost.FileInfo, error)
-	})
-	if !ok {
-		return errors.New("upload unavailable")
-	}
-	uploaded, err := sink.Upload(ctx, x.env.Channel, name, bytes.NewReader(data))
+	uploaded, err := x.uploadFile(ctx, name, data, sha)
 	if err != nil {
 		return err
-	}
-	if !config.ValidID(uploaded.ID) || uploaded.PostID != "" || uploaded.UserID != x.e.Bot.ID || uploaded.Name != name || uploaded.Size != int64(len(data)) {
-		return errors.New("unexpected report upload")
 	}
 	a = attachments.Artifact{ArtifactID: attachments.ObjectHash([]string{x.run.ID, name, sha}), FileID: uploaded.ID, Name: name, Path: "snapshot/" + name, SHA256: sha, Size: int64(len(data))}
 	text := "Расчёт завершён. Итоговый Excel приложен."
@@ -415,13 +408,10 @@ func (x *reportRequest) finish(ctx context.Context, name string, data []byte, sh
 	part.Receipt.ReportStage = x.env.Report.Number
 	part.Receipt.ReportPosition = position
 	p.BeforeCreate = func(ctx context.Context) error {
-		if err := x.recordPublication(ctx, "publish", sha); err != nil {
-			return err
-		}
-		return x.permit(ctx, sha, "publish")
+		return x.beforeTransfer(ctx, "publish", sha)
 	}
 	if err = p.PublishOnce(ctx, part); err != nil {
-		return err
+		return x.lookupFailure(ctx, sha, "native-publish", err)
 	}
 	if err = p.Refresh(ctx); err != nil {
 		return err
@@ -450,7 +440,20 @@ func reportFailure(w http.ResponseWriter, err error, action string) {
 	case action == "admission" || action == "method" || action == "checkpoint" || action == "result":
 		reason = action
 	}
+	if detail, ok := errors.AsType[*transferFailure](err); ok {
+		if detail.retry != "" {
+			reason = detail.retry
+		}
+	}
 	w.Header().Set(reportReasonHeader, reason)
+	if temporaryReportError(err) {
+		http.Error(w, "stage temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	http.Error(w, "stage unconfirmed", http.StatusForbidden)
+}
+
+func temporaryReportError(err error) bool {
 	temporary := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 	if _, ok := errors.AsType[net.Error](err); ok {
 		temporary = true
@@ -464,9 +467,5 @@ func reportFailure(w http.ResponseWriter, err error, action string) {
 	if errors.Is(err, orpheus.ErrSourceReadUnavailable) {
 		temporary = true
 	}
-	if temporary {
-		http.Error(w, "stage temporarily unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	http.Error(w, "stage unconfirmed", http.StatusForbidden)
+	return temporary
 }
