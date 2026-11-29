@@ -73,6 +73,12 @@ func (p *Publication) CheckAuthorityStage(ctx context.Context, stage int, invoca
 	return p.visit(ctx, PublicationEvent{Stage: stage, Invocation: invocation}, checkAuthorityStage, nil, nil)
 }
 
+// CheckAuthorityDispatch requires the exact intent written by the SDK for the
+// original run, including its predecessor, subject binding and service route.
+func (p *Publication) CheckAuthorityDispatch(ctx context.Context, event PublicationEvent) error {
+	return p.visit(ctx, event, checkAuthorityDispatch, nil, nil)
+}
+
 func RecordAuthoritySubmit(ctx context.Context, card Card, stage Stage, event PublicationEvent) error {
 	if !stage.Valid(card) || stage.Number != event.Stage || event.Action != "job-submit" {
 		return errors.New("invalid report authority dispatch")

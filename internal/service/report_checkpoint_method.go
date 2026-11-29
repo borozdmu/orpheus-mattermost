@@ -225,6 +225,15 @@ func (e *Engine) confirmCheckpointRetry(ctx context.Context, card reportjob.Card
 				return errReportBinding
 			}
 			switch {
+			case next.ServiceStopSHA != "":
+				a, err := reportAssignment(prev, card, e.SourceID)
+				if err != nil {
+					return err
+				}
+				proof, err := serviceStopEvidence(ctx, p.Workflow, card, prev, run, session.SandboxState, a)
+				if err != nil || proof != next.ServiceStopSHA {
+					return errReportBinding
+				}
 			case next.StoppedResultSHA != "":
 				a, err := reportAssignment(prev, card, e.SourceID)
 				if err != nil || session.SandboxState != "deleted" {

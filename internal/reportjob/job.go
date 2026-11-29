@@ -219,6 +219,7 @@ type Stage struct {
 	StoppedResultSHA string          `json:"stopped_result_sha256,omitzero"`
 	UploadAuditSHA   string          `json:"upload_audit_sha256,omitzero"`
 	LateSourceRetry  bool            `json:"late_source_retry,omitzero"`
+	ServiceStopSHA   string          `json:"service_stop_sha256,omitzero"`
 	Recovery         string          `json:"operator_recovery_sha256,omitzero"`
 	Storage          string          `json:"publication_storage_sha256,omitzero"`
 	RetryRun         string          `json:"retry_run,omitzero"`
@@ -234,7 +235,7 @@ func (s Stage) FirstChainedStage() bool {
 // A retry of the first v4 stage has the failed writer as its admission
 // predecessor. Its immutable input is still the earlier completed checkpoint.
 func (s Stage) MethodSubmitPredecessor() string {
-	if s.LateSourceRetry || s.StoppedResultSHA != "" {
+	if s.LateSourceRetry || s.StoppedResultSHA != "" || s.ServiceStopSHA != "" {
 		return s.RetryRun
 	}
 	if s.FirstChainedStage() {
@@ -263,6 +264,10 @@ func (s Stage) Valid(c Card) bool {
 		return false
 	}
 	if s.LateSourceRetry && (!s.Diagnostic || s.Storage == "" || s.Recovery != "" || s.Method == nil || s.Method.CompletedRun == "" || s.Number <= s.Method.First) {
+		return false
+	}
+	if s.ServiceStopSHA != "" && (!sha.MatchString(s.ServiceStopSHA) || !s.Diagnostic || s.Storage == "" || s.Recovery != "" ||
+		s.LateSourceRetry || s.StoppedResultSHA != "" || s.Method == nil || s.Number <= s.Method.First) {
 		return false
 	}
 	if s.Diagnostic && (s.Number < 2 || s.Attempt != 1) {
@@ -303,6 +308,10 @@ func (s Stage) Invocation(anchor uuid.UUID) uuid.UUID {
 }
 
 func (s Stage) logicalInvocation(anchor uuid.UUID) uuid.UUID {
+	if s.ServiceStopSHA != "" {
+		b, _ := json.Marshal([]any{"orpheus.mattermost.service-stop-retry.v1", s.Job, s.Number, s.Method, s.Prior, s.Attempt, s.RetryRun, s.ServiceStopSHA})
+		return uuid.NewSHA1(anchor, b)
+	}
 	if s.StoppedResultSHA != "" {
 		b, _ := json.Marshal([]any{"orpheus.mattermost.unstarted-upload.v1", s.Job, s.Number, s.Method, s.Prior, s.Attempt, s.RetryRun, s.StoppedResultSHA, s.UploadAuditSHA, s.StoredName, s.StoredFileID})
 		return uuid.NewSHA1(anchor, b)

@@ -310,6 +310,14 @@ The first stage of the approved v5 method permits one retry only after a signed,
 
 A later v5 change requires a higher stage and a strictly higher native checkpoint position from the previous method. Every new program and all three run identifiers must be distinct from every earlier method change.
 
+### Resume after a verified interruption of the corporate directory
+
+For a registered report using Google and Kord, an operator can approve one diagnostic attempt at the same ordinary stage after an independently witnessed directory outage. Collect the original Core and receiver diagnostics, both container downtime intervals, the accepted assignment, the released sandbox, the journal and the preceding native checkpoint. Both logs must identify the same invocation and the failed Google audience check. Both times must fall inside the directory and ingress outages. The protected file `<run UUID>.service-stop.json` belongs in the existing `MM_REPORT_METHOD_APPROVAL_DIR`. Its evidence digest identifies the retained observations. See `internal/reportjob/service_stop.go` for its strict fields.
+
+The receiver requires the saved dispatch and opening, the completed native checkpoint, the original writer, the same method and a fresh positive confirmation of the original corporate audience. It fences the old writer and repeats the audience and checkpoint checks before submitting the child. Core issues fresh credentials through its normal Google and Kord checks. An outstanding result or dispatch, cancellation, changed audience or missing authorization keeps the stage stopped. A retry before the Core HTTP boundary keeps the same child identity. An uncertain dispatch is reconciled against accepted runs. The first confirmed checkpoint of that child resumes ordinary processing.
+
+The handoff uses the existing journal format. Once the new stage is recorded, use a compatible receiver for reconciliation. Older releases cannot validate this child's invocation against its signed assignment.
+
 ### Import a delivered workbook into an authorised private job
 
 The Telegram receiver may import one aggregate workbook after a real private

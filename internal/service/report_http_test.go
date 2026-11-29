@@ -166,7 +166,7 @@ func reportExample(t *testing.T) reportTest {
 	e, base, src, _, key, w := protectedFixture(t)
 	w.PrivateChannels = true
 	w.AgentID = "mark"
-	w.Services = []string{"kord"}
+	w.Services = []string{"kord", "marketing-google"}
 	w.Access.VerifyAccountCards = true
 	w.Access.ScopeContext = map[string]any{"agent_id": "mark", "policy_space_id": "mark-test"}
 	w.Access.IdentityProjection.ActorField = "actor_user_id"
