@@ -220,7 +220,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 	}
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
-	var handoff, dnsHandoff, checkpointRetry bool
+	var handoff, dnsHandoff, checkpointRetry, lateSourceHandoff bool
 	var firstOpening *reportjob.PublicationEvent
 	secondChange := replacement != nil && replacement.Previous != nil
 	chained := secondChange && replacement.Previous.Previous != nil
@@ -255,7 +255,8 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			// During the reconciliation window we only refresh the native receipt.
 			return false, nil
 		}
-		diagnostic := legacyCalculationFailure(prev, run) || sourceCalculationFailure(prev, run)
+		lateSourceHandoff = previousSession.SandboxState == "deleted" && lateSourceFailure(prev, run)
+		diagnostic := lateSourceHandoff || legacyCalculationFailure(prev, run) || sourceCalculationFailure(prev, run)
 		if !submitted && legacyCatalogStop(prev, run) {
 			firstOpening, err = e.catalogRetryPredecessor(ctx, w, key, card, snap, p, prev, run)
 			if err != nil {
@@ -299,6 +300,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		nextStage = *prev.Report
 		nextStage.Attempt++
 		nextStage.Diagnostic = diagnostic
+		nextStage.LateSourceRetry = lateSourceHandoff
 		nextStage.Recovery = recovery
 		nextStage.RetryRun = run.ID
 		notBefore := run.FinishedAt
@@ -315,7 +317,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	// A chained handover checks the exact old opening, prior receipt and writer
 	// under one lock in PrepareMethodLink. The old writer is already fenced
 	// if the previous process saved this link but never entered HTTP.
-	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry {
+	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry && !lateSourceHandoff {
 		j, openErr := openPublication(card)
 		if openErr != nil {
 			return true, openErr
@@ -397,7 +399,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return true, err
 		}
 	}
-	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry {
+	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry || lateSourceHandoff {
 		if _, err = e.reportCommand(ctx, card, next.Envelope); err != nil {
 			return true, err
 		}
@@ -413,6 +415,8 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "checkpoint-retry")
 		case dnsHandoff:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "dns-handoff")
+		case lateSourceHandoff:
+			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "source-handoff")
 		case handoff:
 			err = handoffRecovery(ctx, card, prev, run, previousAssignment, invocation)
 		default:
@@ -449,7 +453,26 @@ func sourceCalculationFailure(env conversation.Envelope, r conversation.Run) boo
 	if env.Report == nil || env.Report.Method == nil {
 		return false
 	}
-	return completeCalculationFailure(env, r, "report-calculation-v1 source_validation\nMattermost file hook failed: stage=report_calculation; validation failed: report calculation did not finish this stage\n")
+	return completeCalculationFailure(env, r, sourceValidationFailure)
+}
+
+const sourceValidationFailure = "report-calculation-v1 source_validation\nMattermost file hook failed: stage=report_calculation; validation failed: report calculation did not finish this stage\n"
+
+// A reconnecting Core worker may receive the genuine result file after its
+// deadline. The complete pre-upload hook result and the native journal must
+// both identify one stopped writer before its one diagnostic can take over.
+func lateSourceFailure(env conversation.Envelope, r conversation.Run) bool {
+	s := env.Report
+	if s == nil || s.Prior == nil || s.Storage == "" || s.Recovery != "" || s.Attempt != 0 || s.Diagnostic ||
+		s.Method == nil || s.Method.CompletedRun == "" || s.Number <= s.Method.First || r.Status != "failed" ||
+		r.Error != "hook_failed" || r.CancelRequested || r.StopReason != "" || r.StopMethod != "" || r.FinalMessageID != "" || r.FinishedAt == nil || len(r.Hooks) != 1 {
+		return false
+	}
+	h := r.Hooks[0]
+	return h.Name == "before_run" && h.Status == "failed" && h.Error == "hook_failed" && h.Signal == nil &&
+		h.ExitCode != nil && *h.ExitCode == 1 && h.Completeness == "complete" && h.Output == sourceValidationFailure &&
+		h.StartedAt != nil && h.DeadlineAt != nil && h.FinishedAt != nil && h.DeadlineAt.After(*h.StartedAt) &&
+		h.FinishedAt.After(*h.DeadlineAt) && !h.FinishedAt.After(*r.FinishedAt)
 }
 
 func completeCalculationFailure(env conversation.Envelope, r conversation.Run, output string) bool {

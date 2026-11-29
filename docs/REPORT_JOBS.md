@@ -55,6 +55,15 @@ operation uses the same signed pre-submission retry and its existing limit
 of three attempts. Access denials and unknown source errors stop the stage.
 A signed submission attempt always takes precedence over a retry marker.
 
+For a later ordinary stage of a checkpoint-approved method, a delayed worker
+observation can arrive after the hook deadline. One diagnostic is possible
+only from an intact native archive after the sandbox was deleted and Core
+recorded a complete pre-upload source failure with exit code 1. Under the
+publication lock, an exact opening and the prior receipt authorize the
+`source-handoff` event. Any previous delivery attempt prevents it. A restart
+before the SDK records `method-submit` may reconstruct that exact diagnostic.
+After dispatch, a fresh process waits for Core evidence of acceptance.
+
 One earlier hook reduced catalog errors from the reviewed projected-date
 program to `source_validation`. If an ordinary stage's first run returned a
 verified, signed pre-upload retry and its first retry stopped with exactly
@@ -248,7 +257,7 @@ The receiver retries an unacknowledged close with its original identifier
 after a restart. It keeps any unsettled external publication recorded.
 
 The receiver reads existing publication journals. After the first new
-`job-submit`, `job-delivered` or `job-cancelled` record, earlier binaries
+`source-handoff`, `job-submit`, `job-delivered` or `job-cancelled` record, earlier binaries
 reject the journal as an unknown format. Rollback of an active bound job
 requires a receiver that understands these records and the signed Core
 contract. Preserve the original journal inode and all events throughout a

@@ -161,7 +161,7 @@ func (c *Client) Runs(ctx context.Context, id string) ([]conversation.Run, error
 	return result, nil
 }
 func run(r api.Run) conversation.Run {
-	v := conversation.Run{CancelRequested: r.CancelRequestedAt != nil, Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
+	v := conversation.Run{CancelRequested: r.CancelRequestedAt != nil, Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), StopMethod: ptr(r.StopMethod), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
 	if r.Phase != nil {
 		v.Phase = string(*r.Phase)
 	}
@@ -173,7 +173,10 @@ func run(r api.Run) conversation.Run {
 		v.FinalMessageID = r.FinalMessage.ID.String()
 	}
 	for _, h := range r.Hooks {
-		item := conversation.Hook{StartedAt: h.StartedAt, DeadlineAt: h.DeadlineAt, FinishedAt: h.FinishedAt, Name: string(h.Name), Status: string(h.Status), Completeness: string(h.OutputCompleteness)}
+		item := conversation.Hook{StartedAt: h.StartedAt, DeadlineAt: h.DeadlineAt, FinishedAt: h.FinishedAt, ExitCode: h.ExitCode, Signal: h.Signal, Name: string(h.Name), Status: string(h.Status), Completeness: string(h.OutputCompleteness)}
+		if h.Error != nil {
+			item.Error = h.Error.Code
+		}
 		if h.Output != nil {
 			data, err := h.Output.AsTextResult()
 			if err == nil {

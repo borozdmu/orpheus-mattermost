@@ -175,7 +175,7 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		}
 		s.claim = v.Invocation
 		s.handedOff = true
-	case "method-change", "dns-handoff", "method-link":
+	case "method-change", "dns-handoff", "method-link", "source-handoff":
 		if v.Stage < 2 || !GUID(v.Former) || !GUID(v.PriorRun) || !sha.MatchString(v.PriorSHA) ||
 			v.Invocation == v.Former || v.PriorRun == v.Run || s.last != "" || s.opens[v.Run] != v.Former+" "+v.Digest {
 			return false, conflict
@@ -194,8 +194,12 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		} else if s.claim != "" || s.replaced || len(s.opens) != 1 {
 			return false, conflict
 		}
+		if v.Action == "source-handoff" && s.continuation.Action != "" &&
+			(s.continuation.Invocation != v.Former || s.continuation.PriorRun != v.PriorRun || s.continuation.PriorSHA != v.PriorSHA) {
+			return false, conflict
+		}
 		s.claim, s.replaced = v.Invocation, true
-		s.methodLinked = v.Action == "method-link"
+		s.methodLinked = v.Action == "method-link" || v.Action == "source-handoff"
 		if s.methodLinked {
 			s.link = v
 		}
@@ -290,7 +294,7 @@ func (s *publicationState) openedInvocation(invocation string) bool {
 // PrepareMethodLink may re-use an exact, recorded handover before Core HTTP.
 // A process restart cannot reconstruct a request after its dispatch boundary.
 func (p *Publication) PrepareMethodLink(ctx context.Context, v PublicationEvent) error {
-	if v.Action != "method-link" && v.Action != "checkpoint-link" && v.Action != "checkpoint-retry" {
+	if v.Action != "method-link" && v.Action != "checkpoint-link" && v.Action != "checkpoint-retry" && v.Action != "source-handoff" {
 		return errors.New("invalid method link preparation")
 	}
 	return p.visit(ctx, v, prepareMethodLink, nil, nil)
@@ -308,7 +312,7 @@ func (p *Publication) CheckUnsubmitted(ctx context.Context, v PublicationEvent) 
 
 func publicationBoundary(action string) bool {
 	switch action {
-	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue", "checkpoint-retry":
+	case "method-change", "dns-handoff", "method-link", "checkpoint-link", "checkpoint-continue", "checkpoint-retry", "source-handoff":
 		return true
 	}
 	return false
@@ -395,6 +399,16 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 			if prior == nil || prior.last != "receipt" || prior.result.Run != v.PriorRun || prior.result.Digest != v.PriorSHA {
 				return false, errors.New("prior checkpoint receipt changed")
 			}
+			if v.Action == "source-handoff" {
+				if _, ok := authority.children[v.Run]; ok {
+					return false, errors.New("report successor already dispatched")
+				}
+				for stage := range states {
+					if stage > v.Stage {
+						return false, errors.New("a later report stage is already recorded")
+					}
+				}
+			}
 			if v.Action == "checkpoint-link" || v.Action == "checkpoint-continue" {
 				if prior.result.Invocation != v.Former || prior.opens[v.Run] != v.Former+" "+v.Digest {
 					return false, errors.New("previous writer not confirmed")
@@ -478,7 +492,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		return ctx.Err()
 	}
 	if operation == prepareMethodLink && (current.link == v || current.retry == v) {
-		if current.claim != v.Invocation || current.last != "" || current.submit.Action != "" || current.openedInvocation(v.Invocation) {
+		if _, sent := authority.children[v.Run]; sent || current.claim != v.Invocation || current.last != "" || current.submit.Action != "" || current.openedInvocation(v.Invocation) {
 			return errors.New("method registration already dispatched or opened")
 		}
 		return f.Sync()

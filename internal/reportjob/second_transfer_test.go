@@ -20,6 +20,10 @@ func TestPublicationDNSHandoffFencesAllEarlierWriters(t *testing.T) {
 	testReportWriterTransfer(t, "dns-handoff")
 }
 
+func TestPublicationLateSourceHandoffFencesAllEarlierWriters(t *testing.T) {
+	testReportWriterTransfer(t, "source-handoff")
+}
+
 func testReportWriterTransfer(t *testing.T, action string) {
 	t.Helper()
 	for _, order := range []string{"replacement-first", "result-first", "concurrent"} {

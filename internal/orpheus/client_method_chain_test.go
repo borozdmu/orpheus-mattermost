@@ -78,6 +78,8 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 		{"changed-confirmed-run", r4, approved.FileName, r4.CompletedSHA, r4.CompletedPosition, r4.First, func(e *conversation.Envelope) { e.Report.Prior.Run = uuid.NewString() }},
 		{"continued-after-checkpoint", r4, approved.FileName, hash("7"), 80, r4.First + 1, nil},
 		{"registration-unavailable", r3, third.FileName, third.Checkpoint, third.Position, r3.First, nil},
+		{"late-source-bootstrap", r4, approved.FileName, hash("7"), 292, r4.First + 1, nil},
+		{"late-source-successor", r4, approved.FileName, hash("7"), 292, r4.First + 1, nil},
 		{"continued-third", r3, third.FileName, hash("4"), 35, r3.First + 1, nil},
 		{"changed-message", r3, third.FileName, third.Checkpoint, third.Position, r3.First, func(e *conversation.Envelope) { e.Versions[0].Hash = hash("f") }},
 		{"prior-native-run-changed", r3, third.FileName, third.Checkpoint, third.Position, r3.First, func(e *conversation.Envelope) { e.Predecessor = uuid.NewString() }},
@@ -101,6 +103,9 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 			if tc.name == "checkpoint-first-stage-retry" || tc.name == "retry-wrong-predecessor" || tc.name == "v3-first-stage-retry" {
 				s.Attempt, s.RetryRun = 1, uuid.NewString()
 			}
+			if strings.HasPrefix(tc.name, "late-source-") {
+				s.Attempt, s.Diagnostic, s.LateSourceRetry, s.RetryRun = 1, true, true, uuid.NewString()
+			}
 			e := conversation.Envelope{Schema: 1, Source: "synthetic", Workflow: card.Workflow, Channel: card.Channel, Root: card.Thread, Anchor: post, Versions: []conversation.Version{{ID: post, Hash: tc.method.PostHash}}, Report: s, Request: attachments.Request{Schema: 1, SourceID: "synthetic", ChannelID: card.Channel, RootID: card.Thread, AnchorID: post, Files: []attachments.InputFile{{PostID: post, FileID: tc.method.File, Name: tc.filename, Origin: "thread", Size: 1200, ChannelID: card.Channel}}}}
 			predecessor := s.Prior.Run
 			if s.MethodSubmitPredecessor() != "" {
@@ -112,12 +117,15 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 			now := time.Now().UTC()
 			task := agentcontract.Assignment{Schema: agentcontract.Version, Agent: wf.AgentID, InvocationID: selected, Author: actor, Readers: []agentcontract.Principal{actor}, Audience: agentcontract.Audience{Kind: "exact", Instance: "test", ChannelID: card.Channel, ChannelType: "P", Complete: true}, Text: "continue report", Attachments: []agentcontract.Attachment{{ID: tc.method.File, Name: tc.filename}}, Delivery: agentcontract.Route{Connector: "mattermost", Source: e.Source, Chat: card.Channel, Thread: card.Thread, Message: post}, Confirmation: agentcontract.Confirmation{Revision: "test", ObservedAt: now}}
 			// Exercise the current grant format as well as historical unbound inputs.
-			if tc.name == "third" || tc.name == "continued-third" || tc.name == "approved-next-checkpoint" {
+			if tc.name == "third" || tc.name == "continued-third" || tc.name == "approved-next-checkpoint" || s.LateSourceRetry {
 				binding, err := e.ReportBinding(card)
 				if err != nil {
 					t.Fatal(err)
 				}
 				task.ReportJob = &agentcontract.ReportJob{JobID: uuid.MustParse(card.Job), BindingSHA256: binding, InputSHA256: agentcontract.ReportInputSHA256(task.Text), PreviousInvocationID: new(uuid.New())}
+			}
+			if tc.name == "late-source-bootstrap" {
+				task.ReportJob.PreviousInvocationID = nil
 			}
 			if err := task.Seal(secret); err != nil {
 				t.Fatal(err)
@@ -230,7 +238,7 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 			if err != nil || accepted.RunID == "" || len(got) != 1 {
 				t.Fatalf("expected exactly one accepted HTTP submission: %v", err)
 			}
-			if (task.ReportJob != nil) != (recordedAuthority == 1) {
+			if (task.ReportJob != nil && task.ReportJob.PreviousInvocationID != nil) != (recordedAuthority == 1) {
 				t.Fatal("missing or unexpected report authority dispatch")
 			}
 			body := <-got
