@@ -30,44 +30,16 @@ func reservedMethodCommand(text, username string) bool {
 var loadSecondApproval = reportjob.LoadSecondApproval
 var loadChainedApproval = reportjob.LoadChainedApproval
 
-func approvedMethod(s reportjob.Stage, card reportjob.Card, user string) (name, command string, err error) {
-	u := s.Method
-	if u.Previous != nil && u.Previous.Previous != nil {
-		a, err := loadChainedApproval(card, u.Previous)
-		if err != nil || !a.Valid(card, u.Previous) || u.Approval != a.Digest() || u.StoppedRun != a.StoppedRun ||
-			u.From != a.From || u.To != a.To || u.First != a.Stage || s.Number < u.First ||
-			(s.Number == u.First && (s.Prior == nil || s.Prior.Position != a.Position || s.Prior.SHA != a.Checkpoint)) {
-			return "", "", errReportBinding
-		}
-		return a.FileName, a.Command(user), nil
-	}
-	a, err := loadMethodApproval(card)
-	if err != nil {
-		return "", "", err
-	}
-	if s.Method.Previous == nil {
-		if !s.Method.Approved(a, card) {
-			return "", "", errReportBinding
-		}
-		return a.FileName, a.Command(user), nil
-	}
-	next, err := loadSecondApproval(card, a)
-	if err != nil || !s.ApprovedSecond(card, a, next) {
-		return "", "", errReportBinding
-	}
-	return next.FileName, next.Command(user), nil
+func methodApprovals() reportjob.MethodApprovals {
+	return reportjob.MethodApprovals{First: loadMethodApproval, Second: loadSecondApproval, Chained: loadChainedApproval}
 }
 
 func reportMethodInputBound(env conversation.Envelope, card reportjob.Card) bool {
 	if env.Report == nil || env.Report.Method == nil {
 		return true
 	}
-	u := env.Report.Method
-	name, _, err := approvedMethod(*env.Report, card, "")
-	if err != nil || env.Anchor != u.Post || len(env.Request.Files) != 1 || env.Request.Files[0].FileID != u.File || env.Request.Files[0].Name != name {
-		return false
-	}
-	return slices.Contains(env.Versions, conversation.Version{ID: u.Post, Hash: u.PostHash})
+	_, err := env.ApprovedReportMethod(card, methodApprovals())
+	return err == nil
 }
 
 // reportCommand verifies the original command and every accepted replacement
@@ -95,7 +67,7 @@ func (e *Engine) reportCommand(ctx context.Context, card reportjob.Card, env con
 	stage := *env.Report
 	for u != nil {
 		stage.Method = u
-		name, command, err := approvedMethod(stage, card, e.Bot.Username)
+		name, command, err := methodApprovals().Method(stage, card, e.Bot.Username)
 		if err != nil || current.EditAt != 0 || current.ID != u.Post || conversation.PostVersion(current).Hash != u.PostHash ||
 			len(current.FileIDs) != 1 || current.FileIDs[0] != u.File || strings.TrimSpace(current.Message) != command {
 			return empty, errReportOrigin

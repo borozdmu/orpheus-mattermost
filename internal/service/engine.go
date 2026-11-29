@@ -923,6 +923,11 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		if err != nil {
 			return err
 		}
+		if stage.FirstChainedStage() {
+			if err := e.confirmMethodRegistration(ctx, card, p); err != nil {
+				return err
+			}
+		}
 		if _, err := e.reportCommand(ctx, card, p.Envelope); err != nil {
 			return err
 		}

@@ -1,0 +1,47 @@
+package reportjob
+
+import "errors"
+
+var errUnconfirmedMethod = errors.New("report method approval unconfirmed")
+
+// MethodApprovals reads each independently reviewed revision in its native format.
+type MethodApprovals struct {
+	First   func(Card) (MethodApproval, error)
+	Second  func(Card, MethodApproval) (SecondApproval, error)
+	Chained func(Card, *MethodRevision) (ChainedApproval, error)
+}
+
+func NativeMethodApprovals() MethodApprovals {
+	return MethodApprovals{LoadMethodApproval, LoadSecondApproval, LoadChainedApproval}
+}
+
+func (a MethodApprovals) Method(s Stage, card Card, user string) (name, command string, err error) {
+	u := s.Method
+	if u == nil {
+		return "", "", errUnconfirmedMethod
+	}
+	if u.Previous != nil && u.Previous.Previous != nil {
+		a, err := a.Chained(card, u.Previous)
+		if err != nil || !a.Valid(card, u.Previous) || u.Approval != a.Digest() || u.StoppedRun != a.StoppedRun ||
+			u.From != a.From || u.To != a.To || u.First != a.Stage || s.Number < u.First ||
+			(s.Number == u.First && (s.Attempt != 0 || s.Prior == nil || s.Prior.Position != a.Position || s.Prior.SHA != a.Checkpoint)) {
+			return "", "", errUnconfirmedMethod
+		}
+		return a.FileName, a.Command(user), nil
+	}
+	first, err := a.First(card)
+	if err != nil {
+		return "", "", err
+	}
+	if s.Method.Previous == nil {
+		if !s.Method.Approved(first, card) {
+			return "", "", errUnconfirmedMethod
+		}
+		return first.FileName, first.Command(user), nil
+	}
+	next, err := a.Second(card, first)
+	if err != nil || !s.ApprovedSecond(card, first, next) {
+		return "", "", errUnconfirmedMethod
+	}
+	return next.FileName, next.Command(user), nil
+}
