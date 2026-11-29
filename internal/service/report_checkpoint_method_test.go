@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 )
 
@@ -187,6 +189,146 @@ func TestApprovedCheckpointLostCoreReply(t *testing.T) {
 				}
 			} else if len(f.api.attempts) != n+1 {
 				t.Fatal("uncertain or revoked registration was submitted")
+			}
+		})
+	}
+}
+
+func TestApprovedCheckpointFirstStageRetries(t *testing.T) {
+	for _, fault := range []string{"recover", "cap", "no-open", "deny", "unsigned", "attempted", "uncertain-file", "changed-audience", "removed-checkpoint", "pre-http-restart", "uncertain-admission", "source-revoked"} {
+		t.Run(fault, func(t *testing.T) {
+			f, _, post, program := publishedApproval(t)
+			initial := len(f.api.attempts)
+			old := f.api.attempts[initial-1].Envelope
+			cp := methodCheckpoint(t, f, old.Report.Number, int(old.Report.Prior.Position)+3)
+			publishMethodResult(t, f, reportjob.CheckpointName, cp)
+			f.mm.posts[len(f.mm.posts)-1].CreateAt = post.CreateAt + 10
+			methodThread(t, f)
+			first := f.api.attempts[initial].Envelope
+			uploads, nativePosts := f.mm.uploads, len(f.mm.posts)
+			for attempt := range 4 {
+				before := len(f.api.attempts)
+				env := f.api.attempts[before-1].Envelope
+				s, r, token := f.stage(t)
+				j, err := openPublication(f.card)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The service fixture uses a fake Core. Record the real SDK's
+				// durable HTTP boundary before testing the first broker callback.
+				reg := env.Predecessor
+				err = j.Record(t.Context(), reportjob.PublicationEvent{Stage: env.Report.Number, Run: reg, Invocation: env.AccessContext.InvocationID.String(), Action: "method-submit", Digest: attachments.Hash([]byte("encoded admission " + reg))})
+				_ = j.File.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fault != "no-open" {
+					f.api.decisions = nil
+					if code, body := f.call(t, s.ID, r.ID, token, "checkpoint", "", nil); code != 200 || !bytes.Equal(body, cp) || !slices.Equal(f.api.decisions, []string{"restore", "restore"}) {
+						t.Fatal("checkpoint authorization", code)
+					}
+				}
+				if fault == "uncertain-file" {
+					f.e.MM = completedUploadWithLostResponse{f.mm}
+					if code, _ := f.call(t, s.ID, r.ID, token, "result", reportjob.WorkbookName, methodWorkbook(t)); code == 200 || f.mm.uploads != uploads+1 {
+						t.Fatal("missing uncertain upload")
+					}
+				}
+				last := &f.api.snapshot.Sessions[len(f.api.snapshot.Sessions)-1].Runs[0]
+				terminalHandoffHook(last, token)
+				h := &last.Hooks[0]
+				switch fault {
+				case "deny":
+					h.Output = "report-calculation-v1 schema_data_access_denied\n" + h.Output
+				case "unsigned":
+					terminalHandoffHook(last, "another stage")
+				case "attempted":
+					h.Output += reportSourceMarker(token, r.ID, "attempted-submission", "report-submission-v1")
+				case "changed-audience":
+					f.mm.audience = append(f.mm.audience, strings.Repeat("n", 26))
+				case "removed-checkpoint":
+					for i := range f.mm.posts {
+						if f.mm.posts[i].ID == env.Report.Prior.Post {
+							f.mm.posts[i].FileIDs = nil
+						}
+					}
+				default:
+					h.Output = "report-calculation-v1 sources_data_service_unavailable\n" + h.Output
+				}
+				lostAdmission := fault == "uncertain-admission" || fault == "pre-http-restart"
+				if lostAdmission {
+					f.api.failure = errors.New("injected admission failure")
+				}
+				_ = f.e.Thread(t.Context(), f.w, f.key, f.mm.channel, true)
+				if fault != "recover" && fault != "cap" && fault != "source-revoked" && !lostAdmission || attempt == 3 {
+					if len(f.api.attempts) != before {
+						t.Fatal("unexpected retry")
+					}
+					return
+				}
+				if len(f.api.attempts) != before+1 {
+					t.Fatal("signed failure of first v4 stage did not resume", attempt)
+				}
+				next := f.api.attempts[before].Envelope
+				if next.Report.Attempt != attempt+1 || next.Predecessor != r.ID || next.Report.RetryRun != r.ID || next.Report.Number != first.Report.Number || !next.Report.Method.Match(*first.Report.Method) || *next.Report.Prior != *first.Report.Prior || next.AccessContext.InvocationID == env.AccessContext.InvocationID || next.Report.Manifest()["method_transition"] == nil {
+					t.Fatal("unbound retry")
+				}
+				if code, _ := f.call(t, s.ID, r.ID, token, "result", reportjob.WorkbookName, methodWorkbook(t)); code == 200 || f.mm.uploads != uploads {
+					t.Fatal("earlier writer published")
+				}
+				if lostAdmission {
+					if fault == "uncertain-admission" {
+						j, err := openPublication(f.card)
+						if err != nil {
+							t.Fatal(err)
+						}
+						err = j.Record(t.Context(), reportjob.PublicationEvent{Stage: next.Report.Number, Run: r.ID, Invocation: next.AccessContext.InvocationID.String(), Action: "method-submit", Digest: attachments.Hash([]byte("actual uncertain SDK request"))})
+						_ = j.File.Close()
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					f.e.clear(f.key)
+					f.api.failure = nil
+					for range 2 {
+						_ = f.e.Thread(t.Context(), f.w, f.key, f.mm.channel, true)
+					}
+					if fault == "uncertain-admission" {
+						if len(f.api.attempts) != before+1 {
+							t.Fatal("dispatched registration replayed after restart")
+						}
+					} else if len(f.api.attempts) != before+2 || f.api.attempts[before+1].Envelope.AccessContext.InvocationID != next.AccessContext.InvocationID {
+						t.Fatal("definite pre-HTTP stop did not recover exactly once")
+					}
+					return
+				}
+				if fault == "cap" {
+					continue
+				}
+				ns, nr, nt := f.stage(t)
+				if code, body := f.call(t, ns.ID, nr.ID, nt, "method", "", nil); code != 200 || !bytes.Equal(body, program) {
+					t.Fatal("retried method", code)
+				}
+				f.api.decisions = nil
+				if fault == "source-revoked" {
+					f.api.decision = func(string) error { return &orpheus.Error{Status: 403} }
+				}
+				code, body := f.call(t, ns.ID, nr.ID, nt, "checkpoint", "", nil)
+				if fault == "source-revoked" {
+					if code != 403 || bytes.Equal(body, cp) {
+						t.Fatal("revocation ignored", code)
+					}
+					return
+				}
+				if code != 200 || !bytes.Equal(body, cp) || !slices.Equal(f.api.decisions, []string{"restore", "restore"}) {
+					t.Fatal("fresh restore", code)
+				}
+				publishMethodResult(t, f, reportjob.WorkbookName, methodWorkbook(t))
+				methodThread(t, f)
+				if len(f.api.attempts) != before+1 || f.mm.uploads != uploads+1 || len(f.mm.posts) != nativePosts+1 {
+					t.Fatal("missing or duplicate workbook")
+				}
+				return
 			}
 		})
 	}

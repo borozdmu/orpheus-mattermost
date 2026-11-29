@@ -146,3 +146,61 @@ func TestCheckpointLinkAndOrdinaryAdvanceAreExclusive(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointRetryFencesLateResult(t *testing.T) {
+	for _, order := range []string{"handoff-first", "result-first", "race"} {
+		t.Run(order, func(t *testing.T) {
+			path, a := journalFixture(t)
+			write := func(e PublicationEvent) error { j := testJournal(t, path, a); return j.Record(t.Context(), e) }
+			need := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			prior := PublicationEvent{Stage: 31, Run: uuid.NewString(), Invocation: uuid.NewString(), Digest: strings.Repeat("c", 64)}
+			for _, action := range []string{"open", "result", "upload", "publish", "receipt"} {
+				prior.Action = action
+				need(write(prior))
+			}
+			link := PublicationEvent{Stage: 32, Action: "checkpoint-link", PriorRun: prior.Run, PriorSHA: prior.Digest, Run: prior.Run, Former: prior.Invocation, Invocation: uuid.NewString(), Digest: prior.Digest}
+			need(write(link))
+			submit := PublicationEvent{Stage: 32, Action: "method-submit", Run: prior.Run, Invocation: link.Invocation, Digest: strings.Repeat("a", 64)}
+			need(write(submit))
+			writer := PublicationEvent{Stage: 32, Action: "open", Run: uuid.NewString(), Invocation: link.Invocation, Digest: strings.Repeat("f", 64)}
+			need(write(writer))
+			retry := PublicationEvent{Stage: 32, Action: "checkpoint-retry", PriorRun: prior.Run, PriorSHA: prior.Digest, Run: writer.Run, Former: writer.Invocation, Invocation: uuid.NewString(), Digest: writer.Digest}
+			writer.Action = "result"
+			var handoff, oldResult error
+			switch order {
+			case "handoff-first":
+				handoff, oldResult = write(retry), write(writer)
+			case "result-first":
+				oldResult, handoff = write(writer), write(retry)
+			default:
+				var wg sync.WaitGroup
+				wg.Go(func() { handoff = write(retry) })
+				wg.Go(func() { oldResult = write(writer) })
+				wg.Wait()
+			}
+			if (handoff == nil) == (oldResult == nil) {
+				t.Fatal("ambiguous writer", handoff, oldResult)
+			}
+			if handoff != nil {
+				return
+			}
+			if write(submit) == nil || write(writer) == nil {
+				t.Fatal("former writer remained valid")
+			}
+			next := submit
+			next.Run = writer.Run
+			next.Invocation = retry.Invocation
+			need(write(next))
+			need(write(next))
+			next.Digest = strings.Repeat("b", 64)
+			if write(next) == nil {
+				t.Fatal("changed frozen request")
+			}
+		})
+	}
+}

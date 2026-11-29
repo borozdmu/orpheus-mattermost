@@ -34,8 +34,13 @@ func (a MethodApprovals) Method(s Stage, card Card, user string) (name, command 
 		} else if u.CompletedRun != "" || u.StoppedRun != a.StoppedRun || u.First != a.Stage {
 			return "", "", errUnconfirmedMethod
 		}
-		if s.Number == u.First && (s.Attempt != 0 || s.Prior == nil || s.Prior.Position != position || s.Prior.SHA != checksum || a.AfterCheckpoint() && s.Prior.Run != u.CompletedRun) {
-			return "", "", errUnconfirmedMethod
+		if s.Number == u.First {
+			if s.Prior == nil || s.Prior.Position != position || s.Prior.SHA != checksum || a.AfterCheckpoint() && s.Prior.Run != u.CompletedRun {
+				return "", "", errUnconfirmedMethod
+			}
+			if s.Attempt != 0 && (!a.AfterCheckpoint() || s.Storage == "" || s.Diagnostic || s.Recovery != "" || !GUID(s.RetryRun)) {
+				return "", "", errUnconfirmedMethod
+			}
 		}
 		return a.FileName, a.Command(user), nil
 	}

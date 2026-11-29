@@ -161,7 +161,7 @@ func transferReportWriter(ctx context.Context, card reportjob.Card, prev convers
 	event := reportjob.PublicationEvent{Stage: s.Number, Run: run.ID, Invocation: invocation,
 		Action: action, Digest: assignment.Confirmation.Digest, Former: assignment.InvocationID.String(),
 		PriorRun: s.Prior.Run, PriorSHA: s.Prior.SHA}
-	if action == "method-link" {
+	if action == "method-link" || action == "checkpoint-retry" {
 		return journal.PrepareMethodLink(ctx, event)
 	}
 	return journal.Record(ctx, event)

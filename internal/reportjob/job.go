@@ -211,6 +211,18 @@ func (s Stage) FirstChainedStage() bool {
 	return u != nil && u.Previous != nil && u.Previous.Previous != nil && s.Number == u.First && s.Attempt == 0
 }
 
+// A retry of the first v4 stage has the failed writer as its admission
+// predecessor. Its immutable input is still the earlier completed checkpoint.
+func (s Stage) MethodSubmitPredecessor() string {
+	if s.FirstChainedStage() {
+		return s.Method.RegistrationRun()
+	}
+	if u := s.Method; u != nil && u.CompletedRun != "" && s.Number == u.First && s.Attempt > 0 {
+		return s.RetryRun
+	}
+	return ""
+}
+
 func (s Stage) Valid(c Card) bool {
 	if s.Card != c.Digest() || s.Job != c.Job || s.Number < 1 || s.Attempt < 0 || s.Attempt > 3 || s.Attempt == 0 && s.RetryRun != "" || s.Attempt > 0 && !GUID(s.RetryRun) {
 		return false

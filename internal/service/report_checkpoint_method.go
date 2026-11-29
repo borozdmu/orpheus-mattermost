@@ -191,3 +191,57 @@ func (e *Engine) confirmCheckpointChoice(ctx context.Context, card reportjob.Car
 	}
 	return nil
 }
+
+// A frozen v4 retry keeps its selected method, native archive and predecessor.
+// Re-read the signed failure and current thread before dispatching the request.
+func (e *Engine) confirmCheckpointRetry(ctx context.Context, card reportjob.Card, p pending, snap conversation.Snapshot, native *delivery.Publisher) error {
+	env := p.Envelope
+	next := env.Report
+	if next.RetryRun != p.Predecessor || env.Predecessor != next.RetryRun {
+		return errReportBinding
+	}
+	found := false
+	for _, session := range snap.Sessions {
+		for _, run := range session.Runs {
+			candidate, err := contract(session, run)
+			if err != nil || candidate.Report == nil || candidate.Report.Job != card.Job {
+				continue
+			}
+			if !run.Terminal() || candidate.Report.Number > next.Number ||
+				candidate.Report.Number == next.Number && candidate.Report.Attempt >= next.Attempt {
+				return errReportBinding
+			}
+			if run.ID != next.RetryRun {
+				continue
+			}
+			prev, err := protectedContract(&session, &run, p.Workflow, env.Key())
+			if err != nil || found || session.ExternalKey != env.Key().External() || run.SessionID != session.ID ||
+				!reportInputBound(p.Workflow, prev, card) || !signedPreUploadStop(prev, run) {
+				return errReportBinding
+			}
+			old := prev.Report
+			if old.Number != next.Number || old.Attempt+1 != next.Attempt || old.Storage != next.Storage ||
+				old.Method == nil || !old.Method.Match(*next.Method) || old.Prior == nil || *old.Prior != *next.Prior ||
+				prev.Anchor != env.Anchor || prev.AccessContext.Subject != env.AccessContext.Subject ||
+				prev.AccessProof.ProjectionDigest != env.AccessProof.ProjectionDigest ||
+				!slices.Equal(prev.AccessProof.AudienceSubjects, env.AccessProof.AudienceSubjects) {
+				return errReportBinding
+			}
+			if _, err = reportAssignment(prev, card, e.SourceID); err != nil {
+				return err
+			}
+			out, _, err := e.reportReceipt(ctx, native, prev, run)
+			if err != nil {
+				return err
+			}
+			if out != nil {
+				return errReportBinding
+			}
+			found = true
+		}
+	}
+	if !found {
+		return errReportBinding
+	}
+	return nil
+}
