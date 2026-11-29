@@ -158,9 +158,13 @@ func transferReportWriter(ctx context.Context, card reportjob.Card, prev convers
 	if journal.Approval.Registration() != s.Storage || s.Prior == nil {
 		return errReportBinding
 	}
-	return journal.Record(ctx, reportjob.PublicationEvent{Stage: s.Number, Run: run.ID, Invocation: invocation,
+	event := reportjob.PublicationEvent{Stage: s.Number, Run: run.ID, Invocation: invocation,
 		Action: action, Digest: assignment.Confirmation.Digest, Former: assignment.InvocationID.String(),
-		PriorRun: s.Prior.Run, PriorSHA: s.Prior.SHA})
+		PriorRun: s.Prior.Run, PriorSHA: s.Prior.SHA}
+	if action == "method-link" {
+		return journal.PrepareMethodLink(ctx, event)
+	}
+	return journal.Record(ctx, event)
 }
 
 func handoffRecovery(ctx context.Context, card reportjob.Card, prev conversation.Envelope, run conversation.Run, assignment agentcontract.Assignment, invocation string) error {

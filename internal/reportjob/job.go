@@ -189,6 +189,11 @@ type Stage struct {
 	Method     *MethodRevision `json:"method_revision,omitempty"`
 }
 
+func (s Stage) FirstChainedStage() bool {
+	u := s.Method
+	return u != nil && u.Previous != nil && u.Previous.Previous != nil && s.Number == u.First && s.Attempt == 0
+}
+
 func (s Stage) Valid(c Card) bool {
 	if s.Card != c.Digest() || s.Job != c.Job || s.Number < 1 || s.Attempt < 0 || s.Attempt > 3 || s.Attempt == 0 && s.RetryRun != "" || s.Attempt > 0 && !GUID(s.RetryRun) {
 		return false

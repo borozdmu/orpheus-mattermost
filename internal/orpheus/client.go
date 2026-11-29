@@ -4,6 +4,8 @@ package orpheus
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
@@ -26,11 +29,14 @@ import (
 )
 
 type Client struct {
-	api     *api.Client
-	stream  *api.Client
-	Config  config.Config
-	mu      sync.Mutex
-	cursors map[string]string
+	api             *api.Client
+	stream          *api.Client
+	Config          config.Config
+	mu              sync.Mutex
+	cursors         map[string]string
+	reportCard      func() (reportjob.Card, error)
+	methodApprovals reportjob.MethodApprovals
+	methodSubmit    func(context.Context, reportjob.Card, reportjob.Stage, string, string) error
 }
 
 var errorCodePattern = regexp.MustCompile(`^[a-z0-9_]{1,128}$`)
@@ -58,7 +64,11 @@ func New(c config.Config, token string) (*Client, error) {
 		return nil, err
 	}
 	stream, err := api.NewClient(c.Orpheus.BaseURL, editor, api.WithHTTPClient(&http.Client{CheckRedirect: h.CheckRedirect}))
-	return &Client{api: a, stream: stream, Config: c, cursors: map[string]string{}}, err
+	return &Client{
+		api: a, stream: stream, Config: c, cursors: map[string]string{},
+		reportCard: reportjob.Load, methodApprovals: reportjob.NativeMethodApprovals(),
+		methodSubmit: reportjob.RecordMethodSubmit,
+	}, err
 }
 func decode[T any](res *http.Response, err error) (T, error) {
 	var v T
@@ -369,33 +379,33 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		env = map[string]string{}
 		envFrom = []string{}
 	}
+	var methodCard reportjob.Card
+	var methodAssignment agentcontract.Assignment
 	if stage := e.Report; stage != nil {
-		card, err := reportjob.Load()
+		card, err := c.reportCard()
 		if err != nil || !stage.Valid(card) || sessionID != "" || runID != "" || localPolicy || access == nil || access.Assignment == nil ||
 			w.AgentID == "" || !slices.Contains(w.Services, "kord") || slices.Contains(w.EnvFrom, w.Mattermost.TokenEnv) {
 			return conversation.Accepted{}, errors.New("invalid native report submission")
 		}
-		method := card.Method
-		if stage.Method != nil {
-			approval, err := reportjob.LoadMethodApproval(card)
-			if err != nil || stage.Method.Post != e.Anchor || len(e.Request.Files) != 1 || stage.Method.File != e.Request.Files[0].FileID {
-				return conversation.Accepted{}, errors.New("report method replacement unconfirmed")
-			}
-			if stage.Method.Previous == nil {
-				if !stage.Method.Approved(approval, card) || approval.FileName != e.Request.Files[0].Name {
-					return conversation.Accepted{}, errors.New("report method replacement unconfirmed")
-				}
-			} else {
-				second, err := reportjob.LoadSecondApproval(card, approval)
-				if err != nil || !stage.ApprovedSecond(card, approval, second) || second.FileName != e.Request.Files[0].Name {
-					return conversation.Accepted{}, errors.New("second report method replacement unconfirmed")
-				}
-			}
-			method = stage.Method.To
+		method, err := e.ApprovedReportMethod(card, c.methodApprovals)
+		if err != nil {
+			return conversation.Accepted{}, err
 		}
+		methodCard = card
 		a, err := agentcontract.Decode(*access.Assignment)
 		if err != nil {
 			return conversation.Accepted{}, err
+		}
+		if stage.Method != nil {
+			methodAssignment = a
+			f := e.Request.Files[0]
+			if access.InvocationID != stage.Invocation(e.Key().Invocation(e.Anchor)) || a.InvocationID != access.InvocationID ||
+				a.Author.ID != card.Actor || a.Author.ID != access.Subject.ID || a.Author.Namespace != access.Subject.Namespace ||
+				a.Delivery.Connector != "mattermost" || a.Delivery.Source != e.Source || a.Delivery.Chat != card.Channel || a.Delivery.Thread != card.Thread || a.Delivery.Message != e.Anchor ||
+				len(a.Attachments) != 1 || a.Attachments[0].ID != f.FileID || a.Attachments[0].Name != f.Name ||
+				!a.Confirmation.ObservedAt.Equal(access.ContextObservedAt) || a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()) != nil {
+				return conversation.Accepted{}, errors.New("report assignment no longer confirms this method")
+			}
 		}
 		token := stage.Token(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), access.InvocationID.String(), a.Confirmation.Digest, access.ContextObservedAt)
 		if token == "" {
@@ -477,7 +487,35 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	var result api.Accepted
 	switch operation {
 	case "session":
-		result, err = decode[api.Accepted](c.api.CreateSession(ctx, &api.CreateSessionParams{IdempotencyKey: &key}, sessionBody)) //nolint:bodyclose // decode owns and closes the response body.
+		var editors []api.RequestEditorFn
+		if e.Report != nil && e.Report.FirstChainedStage() {
+			if e.Predecessor != e.Report.Method.StoppedRun || predecessor != e.Predecessor {
+				return conversation.Accepted{}, errors.New("invalid method registration identity")
+			}
+			// The SDK has encoded and constructed the request before this editor
+			// runs. Earlier local errors leave the durable writer eligible to retry.
+			editors = append(editors, func(ctx context.Context, req *http.Request) error {
+				if req.GetBody == nil || req.Header.Get("Idempotency-Key") != key {
+					return errors.New("invalid encoded method request")
+				}
+				copyBody, err := req.GetBody()
+				if err != nil {
+					return err
+				}
+				defer func() { _ = copyBody.Close() }()
+				digest := sha256.New()
+				n, err := io.Copy(digest, io.LimitReader(copyBody, int64(c.Config.MaxRequestBytes)+1))
+				if err != nil || n != int64(len(b)) {
+					return errors.New("method request encoding changed")
+				}
+				material, _ := json.Marshal([]string{"orpheus.report-method-submit.v1", key, hex.EncodeToString(digest.Sum(nil))})
+				if err := methodAssignment.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()); err != nil {
+					return err
+				}
+				return c.methodSubmit(ctx, methodCard, *e.Report, access.InvocationID.String(), attachments.Hash(material))
+			})
+		}
+		result, err = decode[api.Accepted](c.api.CreateSession(ctx, &api.CreateSessionParams{IdempotencyKey: &key}, sessionBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.
 	case "run":
 		sid, parseErr := uuid.Parse(sessionID)
 		if parseErr != nil {

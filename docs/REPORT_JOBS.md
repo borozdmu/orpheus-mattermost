@@ -196,3 +196,18 @@ the new invocation. A stage admits at most one such method change.
 Returning to an earlier program digest requires a new job. An unsettled
 upload, publication, or Core admission stops the transfer. If a native
 receipt arrives late, the receiver continues from that delivered file.
+
+The first session request for a v3 transition uses the deterministic invocation
+and Core idempotency key for the same human post and stopped run. Under the
+publication lock, the receiver may resume an identical `method-link` if no
+new writer opened, no result was attempted, and no session request reached the
+HTTP dispatch boundary. It verifies the entire chain of approvals, current
+audience, original posts, attachment and previous native receipt again.
+
+Immediately before HTTP, `method-submit` records the digest of the idempotency
+key and exact outgoing request bytes. While the original signed request is
+still available and current, the receiver can resubmit those exact bytes with
+that key. After a restart or expiry, a recorded dispatch requires an accepted
+session in Core before processing continues. If acceptance is still unknown,
+the receiver waits for history. The journal contains no signed request or
+credential. Local validation errors before a dispatch remain recoverable.

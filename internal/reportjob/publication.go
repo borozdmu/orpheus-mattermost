@@ -148,6 +148,8 @@ type publicationState struct {
 	handedOff    bool
 	replaced     bool
 	methodLinked bool
+	link         PublicationEvent
+	submit       PublicationEvent
 }
 
 func (s *publicationState) apply(v PublicationEvent) (bool, error) {
@@ -189,6 +191,21 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 		}
 		s.claim, s.replaced = v.Invocation, true
 		s.methodLinked = v.Action == "method-link"
+		if s.methodLinked {
+			s.link = v
+		}
+	case "method-submit":
+		if !s.methodLinked || s.link.Run != v.Run || s.claim != v.Invocation || s.last != "" || s.openedInvocation(v.Invocation) {
+			return false, conflict
+		}
+		if s.submit.Action != "" {
+			if s.submit != v {
+				return false, conflict
+			}
+			// Same request and Core idempotency key, while the writer is unopened.
+			return false, nil
+		}
+		s.submit = v
 	case "open":
 		if s.claim != "" && s.claim != v.Invocation {
 			return false, conflict
@@ -228,17 +245,43 @@ func (s *publicationState) apply(v PublicationEvent) (bool, error) {
 	return true, nil
 }
 
+func (s *publicationState) openedInvocation(invocation string) bool {
+	for _, opening := range s.opens {
+		if strings.HasPrefix(opening, invocation+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+// PrepareMethodLink may re-use an exact, recorded handover before Core HTTP.
+// A process restart cannot reconstruct a request after its dispatch boundary.
+func (p *Publication) PrepareMethodLink(ctx context.Context, v PublicationEvent) error {
+	if v.Action != "method-link" {
+		return errors.New("invalid method link preparation")
+	}
+	return p.visit(ctx, v, prepareMethodLink)
+}
+
 func (p *Publication) Record(ctx context.Context, v PublicationEvent) error {
-	return p.visit(ctx, v, true)
+	return p.visit(ctx, v, recordEvent)
 }
 
 // Before a new admission, reject a stage carrying any unsettled result
 // intent, even if an inconsistent hook claims it was safe to run again.
 func (p *Publication) CheckUnsubmitted(ctx context.Context, v PublicationEvent) error {
-	return p.visit(ctx, v, false)
+	return p.visit(ctx, v, checkUnsubmitted)
 }
 
-func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool) error {
+type journalOperation int
+
+const (
+	recordEvent journalOperation = iota
+	checkUnsubmitted
+	prepareMethodLink
+)
+
+func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation journalOperation) error {
 	f := p.File
 	for {
 		if err := ctx.Err(); err != nil {
@@ -309,7 +352,7 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 		}
 	}
 	current := state(v.Stage)
-	if !write {
+	if operation == checkUnsubmitted {
 		if current.last != "" || current.claim != "" && current.claim != v.Invocation {
 			return errors.New("unsettled report publication")
 		}
@@ -317,6 +360,12 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 			return errors.New("report opening changed")
 		}
 		return ctx.Err()
+	}
+	if operation == prepareMethodLink && current.link == v {
+		if current.claim != v.Invocation || current.last != "" || current.submit.Action != "" || current.openedInvocation(v.Invocation) {
+			return errors.New("method registration already dispatched or opened")
+		}
+		return f.Sync()
 	}
 	add, err := apply(v)
 	if err != nil {
@@ -347,4 +396,18 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, write bool)
 		return fmt.Errorf("publication persistence: %w", err)
 	}
 	return nil
+}
+
+// RecordMethodSubmit runs after local validation, at the SDK request boundary.
+// Only a fingerprint is persisted. No credentials or signed payloads enter the journal.
+func RecordMethodSubmit(ctx context.Context, card Card, stage Stage, invocation, requestDigest string) error {
+	j, err := OpenPublication(card)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = j.File.Close() }()
+	if !stage.Valid(card) || !stage.FirstChainedStage() || stage.Storage != j.Approval.Registration() {
+		return errors.New("invalid method registration")
+	}
+	return j.Record(ctx, PublicationEvent{Stage: stage.Number, Run: stage.Method.StoppedRun, Invocation: invocation, Action: "method-submit", Digest: requestDigest})
 }

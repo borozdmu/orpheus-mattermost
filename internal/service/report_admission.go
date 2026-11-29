@@ -276,7 +276,10 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			}
 		}
 	}
-	if receipt == nil && prev.Report.Storage != "" {
+	// A chained handover checks the exact old opening, prior receipt and writer
+	// under one lock in PrepareMethodLink. The old writer is already fenced
+	// if the previous process saved this link but never entered HTTP.
+	if receipt == nil && prev.Report.Storage != "" && !chained {
 		j, openErr := openPublication(card)
 		if openErr != nil {
 			return true, openErr
@@ -450,6 +453,45 @@ func (e *Engine) reportStop(ctx context.Context, w config.Workflow, env conversa
 		if err := p.PublishOnce(ctx, part); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Recheck the current route and original checkpoint when a frozen v3
+// registration is retried in memory as well as after rebuilding it.
+func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.Card, p pending) error {
+	key := p.Envelope.Key()
+	assignment, err := reportAssignment(p.Envelope, card, e.SourceID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if err = assignment.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), now); err != nil {
+		if !now.Before(assignment.Confirmation.ObservedAt) {
+			// The frozen assignment was genuine at issue time. Rebuild
+			// with a new observation only if PrepareMethodLink still
+			// proves this invocation never crossed the HTTP boundary.
+			e.clear(key)
+			if e.Notify != nil {
+				e.Notify(key)
+			}
+		}
+		return err
+	}
+	if err = e.confirmCorporate(ctx, assignment); err != nil {
+		return err
+	}
+	snapshot, err := e.API.Snapshot(ctx, key)
+	if err != nil {
+		return err
+	}
+	publisher := &delivery.Publisher{MM: e.MM, Key: key, BotID: e.Bot.ID}
+	if err = publisher.Refresh(ctx); err != nil {
+		return err
+	}
+	req := reportRequest{e: e, w: p.Workflow, env: p.Envelope, card: card}
+	if _, err = req.checkpointReceipt(ctx, snapshot, publisher); err != nil {
+		return err
 	}
 	return nil
 }
