@@ -221,6 +221,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	}
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
 	var handoff, dnsHandoff, checkpointRetry, lateSourceHandoff bool
+	var serviceStop string
 	var upload reportjob.PublicationEvent
 	var firstOpening *reportjob.PublicationEvent
 	var pairLink reportjob.PublicationEvent
@@ -266,7 +267,13 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return false, nil
 		}
 		lateSourceHandoff = previousSession.SandboxState == "deleted" && lateSourceFailure(prev, run)
-		diagnostic := lateSourceHandoff || legacyCalculationFailure(prev, run) || sourceCalculationFailure(prev, run)
+		if !submitted {
+			serviceStop, err = serviceStopEvidence(ctx, w, card, prev, run, previousSession.SandboxState, previousAssignment)
+			if err != nil {
+				return true, err
+			}
+		}
+		diagnostic := serviceStop != "" || lateSourceHandoff || legacyCalculationFailure(prev, run) || sourceCalculationFailure(prev, run)
 		if !submitted && legacyCatalogStop(prev, run) {
 			firstOpening, err = e.catalogRetryPredecessor(ctx, w, key, card, snap, p, prev, run)
 			if err != nil {
@@ -319,6 +326,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		nextStage.Diagnostic = diagnostic || upload.ResultSHA != ""
 		nextStage.StoppedResultSHA, nextStage.UploadAuditSHA, nextStage.StoredName, nextStage.StoredFileID = upload.ResultSHA, upload.AuditSHA, upload.Name, upload.File
 		nextStage.LateSourceRetry = lateSourceHandoff
+		nextStage.ServiceStopSHA = serviceStop
 		nextStage.Recovery = recovery
 		nextStage.RetryRun = run.ID
 		notBefore := run.FinishedAt
@@ -335,7 +343,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	// A chained handover checks the exact old opening, prior receipt and writer
 	// under one lock in PrepareMethodLink. The old writer is already fenced
 	// if the previous process saved this link but never entered HTTP.
-	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry && !lateSourceHandoff && upload.ResultSHA == "" {
+	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry && !lateSourceHandoff && serviceStop == "" && upload.ResultSHA == "" {
 		j, openErr := openPublication(card)
 		if openErr != nil {
 			return true, openErr
@@ -410,14 +418,23 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	if err := signCorporateAssignment(&next, &previousAssignment); err != nil {
 		return true, err
 	}
-	if replacement != nil {
-		// Refuse a mismatched native upload before establishing a new method
-		// generation. Both consent posts are rechecked after this bounded read.
-		if _, err := e.readReportMethod(ctx, w, next.Envelope, card, replacement.To); err != nil {
+	if serviceStop != "" {
+		assignment, err := reportAssignment(next.Envelope, card, e.SourceID)
+		if err != nil {
+			return true, err
+		}
+		if err := e.confirmCorporate(ctx, assignment); err != nil {
 			return true, err
 		}
 	}
-	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry || lateSourceHandoff || upload.ResultSHA != "" {
+	if replacement != nil || serviceStop != "" {
+		// Refuse a mismatched native upload before establishing a new method
+		// generation. Both consent posts are rechecked after this bounded read.
+		if _, err := e.readReportMethod(ctx, w, next.Envelope, card, nextStage.Method.To); err != nil {
+			return true, err
+		}
+	}
+	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry || lateSourceHandoff || serviceStop != "" || upload.ResultSHA != "" {
 		if _, err = e.reportCommand(ctx, card, next.Envelope); err != nil {
 			return true, err
 		}
@@ -444,7 +461,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		case upload.ResultSHA != "":
 			upload.Invocation = invocation
 			err = prepareUploadHandoff(ctx, card, prev.Report, upload)
-		case lateSourceHandoff:
+		case lateSourceHandoff || serviceStop != "":
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "source-handoff")
 		case handoff:
 			err = handoffRecovery(ctx, card, prev, run, previousAssignment, invocation)
@@ -599,7 +616,7 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 		}
 		return err
 	}
-	if assignment.ReportJob != nil && assignment.ReportJob.PreviousInvocationID != nil {
+	if assignment.ReportJob != nil && assignment.ReportJob.PreviousInvocationID != nil && p.Envelope.Report.ServiceStopSHA == "" {
 		err = e.reportRoute(ctx, p.Envelope, assignment)
 	} else {
 		err = e.confirmCorporate(ctx, assignment)
@@ -619,7 +636,12 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 	if _, err = req.checkpointReceipt(ctx, snapshot, publisher); err != nil {
 		return err
 	}
-	if p.Envelope.Report.StoppedResultSHA != "" {
+	if p.Envelope.Report.ServiceStopSHA != "" {
+		if _, err := e.readReportMethod(ctx, p.Workflow, p.Envelope, card, p.Envelope.Report.Method.To); err != nil {
+			return err
+		}
+	}
+	if p.Envelope.Report.StoppedResultSHA != "" || p.Envelope.Report.ServiceStopSHA != "" {
 		return e.confirmCheckpointRetry(ctx, card, p, snapshot, publisher)
 	}
 	method := p.Envelope.Report.Method

@@ -441,6 +441,7 @@ const (
 	readAuthorityClose
 	selectAuthorityClose
 	checkAuthorityStage
+	checkAuthorityDispatch
 	readUploadBoundary
 	readCarriedFile
 	prepareResult
@@ -619,6 +620,12 @@ func (p *Publication) visit(ctx context.Context, v PublicationEvent, operation j
 		*selected = v
 	} else if authority.close.Action != "" && v.Action != "receipt" {
 		return errAuthorityClosed
+	}
+	if operation == checkAuthorityDispatch {
+		if v.Action != "job-submit" || authority.children[v.Run] != v {
+			return errors.New("original report dispatch unconfirmed")
+		}
+		return ctx.Err()
 	}
 	current := state(v.Stage)
 	if operation == readCarriedFile {
