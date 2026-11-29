@@ -22,10 +22,25 @@ func (a MethodApprovals) Method(s Stage, card Card, user string) (name, command 
 	}
 	if u.Previous != nil && u.Previous.Previous != nil {
 		a, err := a.Chained(card, u.Previous)
-		if err != nil || !a.Valid(card, u.Previous) || u.Approval != a.Digest() || u.StoppedRun != a.StoppedRun ||
-			u.From != a.From || u.To != a.To || u.First != a.Stage || s.Number < u.First ||
-			(s.Number == u.First && (s.Attempt != 0 || s.Prior == nil || s.Prior.Position != a.Position || s.Prior.SHA != a.Checkpoint)) {
+		if err != nil || !a.Valid(card, u.Previous) || u.Approval != a.Digest() || u.From != a.From || u.To != a.To || s.Number < u.First {
 			return "", "", errUnconfirmedMethod
+		}
+		position, checksum := a.Position, a.Checkpoint
+		if a.AfterCheckpoint() {
+			if !GUID(u.CompletedRun) || u.StoppedRun != "" || u.First-1 <= a.Stage || u.CompletedPosition <= a.Position {
+				return "", "", errUnconfirmedMethod
+			}
+			position, checksum = u.CompletedPosition, u.CompletedSHA
+		} else if u.CompletedRun != "" || u.StoppedRun != a.StoppedRun || u.First != a.Stage {
+			return "", "", errUnconfirmedMethod
+		}
+		if s.Number == u.First {
+			if s.Prior == nil || s.Prior.Position != position || s.Prior.SHA != checksum || a.AfterCheckpoint() && s.Prior.Run != u.CompletedRun {
+				return "", "", errUnconfirmedMethod
+			}
+			if s.Attempt != 0 && (!a.AfterCheckpoint() || s.Storage == "" || s.Diagnostic || s.Recovery != "" || !GUID(s.RetryRun)) {
+				return "", "", errUnconfirmedMethod
+			}
 		}
 		return a.FileName, a.Command(user), nil
 	}

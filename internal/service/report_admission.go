@@ -186,24 +186,31 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		return true, err
 	}
 	var replacement *reportjob.MethodRevision
-	if prev.Report.Method == nil || receipt == nil {
+	var checkpointApproval bool
+	if receipt != nil && prev.Report.Method != nil {
+		replacement, checkpointApproval, err = e.checkpointMethod(ctx, w, card, prev, run, snap, p, post, *receipt)
+		if err != nil {
+			return true, err
+		}
+	} else {
 		replacement, err = e.requestedMethod(card, prev, post, p.Posts)
 		if err != nil {
 			return true, err
 		}
 	}
 	nextStage := reportjob.Stage{Card: card.Digest(), Job: card.Job, Method: prev.Report.Method}
-	var handoff, dnsHandoff bool
+	var handoff, dnsHandoff, checkpointRetry bool
 	var firstOpening *reportjob.PublicationEvent
 	secondChange := replacement != nil && replacement.Previous != nil
 	chained := secondChange && replacement.Previous.Previous != nil
-	if chained {
+	advance := chained && replacement.CompletedRun != ""
+	if chained && !advance {
 		a, readErr := loadChainedApproval(card, replacement.Previous)
 		if readErr != nil || !a.Valid(card, replacement.Previous) || a.Digest() != replacement.Approval ||
 			a.StoppedRun != run.ID || !chainedMethodBoundary(prev, run, a.Failure) {
 			return true, errReportBinding
 		}
-	} else if secondChange && !secondMethodBoundary(prev, run) {
+	} else if secondChange && !advance && !secondMethodBoundary(prev, run) {
 		return true, errors.New("second method requires a confirmed pre-publication stop")
 	}
 	switch {
@@ -251,9 +258,10 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 		}
 		ordinaryRetry := !prev.Report.Diagnostic && prev.Report.Attempt < 3 && (diagnostic || firstOpening != nil || reportHookWitness(prev, run, "retry-before-upload", "report-retry-v1") || legacyInitialMethodRefusal(prev, run))
 		if method := prev.Report.Method; method != nil && method.Previous != nil && method.First == prev.Report.Number {
-			// The final transfer gave this exact invocation the only remaining
-			// writer slot for its stage. A receipt advances to a new stage.
-			ordinaryRetry = false
+			// Only a v4 transfer from a completed checkpoint can rotate its
+			// registered writer after an authenticated pre-publication failure.
+			checkpointRetry = ordinaryRetry && method.CompletedRun != "" && prev.Report.Storage != "" && signedPreUploadStop(prev, run)
+			ordinaryRetry = checkpointRetry
 		}
 		if prev.Report.Recovery != "" {
 			handoff = ordinaryRetry && recoveredCalculationRetry(prev, run)
@@ -286,7 +294,7 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 	// A chained handover checks the exact old opening, prior receipt and writer
 	// under one lock in PrepareMethodLink. The old writer is already fenced
 	// if the previous process saved this link but never entered HTTP.
-	if receipt == nil && prev.Report.Storage != "" && !chained {
+	if receipt == nil && prev.Report.Storage != "" && !chained && !checkpointRetry {
 		j, openErr := openPublication(card)
 		if openErr != nil {
 			return true, openErr
@@ -350,16 +358,20 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			return true, err
 		}
 	}
-	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff {
+	if nextStage.Recovery != "" || handoff || secondChange || dnsHandoff || checkpointRetry {
 		if _, err = e.reportCommand(ctx, card, next.Envelope); err != nil {
 			return true, err
 		}
 		invocation := next.Envelope.AccessContext.InvocationID.String()
 		switch {
+		case advance:
+			err = reserveCheckpointSuccessor(ctx, card, prev, run, previousAssignment, *receipt, invocation, true)
 		case chained:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-link")
 		case secondChange:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "method-change")
+		case checkpointRetry:
+			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "checkpoint-retry")
 		case dnsHandoff:
 			err = transferReportWriter(ctx, card, prev, run, previousAssignment, invocation, "dns-handoff")
 		case handoff:
@@ -368,6 +380,11 @@ func (e *Engine) continueReport(ctx context.Context, w config.Workflow, key conv
 			err = claimRecovery(ctx, card, nextStage, invocation)
 		}
 		if err != nil {
+			return true, err
+		}
+	}
+	if checkpointApproval && replacement == nil {
+		if err = reserveCheckpointSuccessor(ctx, card, prev, run, previousAssignment, *receipt, next.Envelope.AccessContext.InvocationID.String(), false); err != nil {
 			return true, err
 		}
 	}
@@ -505,6 +522,12 @@ func (e *Engine) confirmMethodRegistration(ctx context.Context, card reportjob.C
 	req := reportRequest{e: e, w: p.Workflow, env: p.Envelope, card: card}
 	if _, err = req.checkpointReceipt(ctx, snapshot, publisher); err != nil {
 		return err
+	}
+	if p.Envelope.Report.Method.CompletedRun != "" {
+		if p.Envelope.Report.Attempt > 0 {
+			return e.confirmCheckpointRetry(ctx, card, p, snapshot, publisher)
+		}
+		return e.confirmCheckpointChoice(ctx, card, p, snapshot, publisher)
 	}
 	return nil
 }

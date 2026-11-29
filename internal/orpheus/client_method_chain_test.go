@@ -34,6 +34,8 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 	r1 := reportjob.MethodRevision{Approval: first.Digest(), Original: card.Thread, OriginalHash: hash("1"), Post: id("1"), PostHash: hash("2"), File: id("6"), From: first.From, To: first.To, First: 9}
 	r2 := reportjob.MethodRevision{Approval: second.Digest(), Original: r1.Post, OriginalHash: r1.PostHash, Post: id("2"), PostHash: hash("3"), File: id("7"), From: second.From, To: second.To, First: second.Stage, Previous: &r1}
 	r3 := reportjob.MethodRevision{Approval: third.Digest(), Original: r2.Post, OriginalHash: r2.PostHash, Post: id("3"), PostHash: hash("4"), File: id("8"), From: third.From, To: third.To, First: third.Stage, Previous: &r2, StoppedRun: third.StoppedRun}
+	approved := reportjob.ChainedApproval{Schema: reportjob.AfterCheckpointSchema, Job: card.Job, Card: card.Digest(), Previous: third.Digest(), From: third.To, To: hash("e"), FileName: "fourth.pyz", Checkpoint: hash("5"), Position: 65, Stage: 31, CheckpointRun: uuid.NewString()}
+	r4 := reportjob.MethodRevision{Previous: &r3, Approval: approved.Digest(), Original: r3.Post, OriginalHash: r3.PostHash, Post: id("4"), PostHash: hash("5"), File: id("9"), From: approved.From, To: approved.To, First: 36, CompletedRun: uuid.NewString(), CompletedSHA: hash("6"), CompletedPosition: 76}
 	dir := t.TempDir()
 	t.Setenv("MM_REPORT_METHOD_APPROVAL_DIR", dir)
 	write := func(name, env string, v any) {
@@ -54,6 +56,7 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 	write("first.json", "MM_REPORT_METHOD_APPROVAL", first)
 	write("second.json", "MM_REPORT_SECOND_METHOD_APPROVAL", second)
 	write(second.Digest()+".json", "", third)
+	write(third.Digest()+".json", "", approved)
 	wf := config.Workflow{ID: card.Workflow, AgentID: "test-agent", Services: []string{"kord"}, Mattermost: config.Endpoint{TokenEnv: "TEST_MM_TOKEN"}}
 
 	for _, tc := range []struct {
@@ -67,6 +70,12 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 		{"first", r1, first.FileName, hash("1"), 10, r1.First, nil},
 		{"second", r2, second.FileName, second.Checkpoint, second.Position, r2.First, nil},
 		{"third", r3, third.FileName, third.Checkpoint, third.Position, r3.First, nil},
+		{"approved-next-checkpoint", r4, approved.FileName, r4.CompletedSHA, r4.CompletedPosition, r4.First, nil},
+		{"checkpoint-first-stage-retry", r4, approved.FileName, r4.CompletedSHA, r4.CompletedPosition, r4.First, nil},
+		{"retry-wrong-predecessor", r4, approved.FileName, r4.CompletedSHA, r4.CompletedPosition, r4.First, func(e *conversation.Envelope) { e.Predecessor = e.Report.Prior.Run }},
+		{"v3-first-stage-retry", r3, third.FileName, third.Checkpoint, third.Position, r3.First, nil},
+		{"changed-confirmed-run", r4, approved.FileName, r4.CompletedSHA, r4.CompletedPosition, r4.First, func(e *conversation.Envelope) { e.Report.Prior.Run = uuid.NewString() }},
+		{"continued-after-checkpoint", r4, approved.FileName, hash("7"), 80, r4.First + 1, nil},
 		{"registration-unavailable", r3, third.FileName, third.Checkpoint, third.Position, r3.First, nil},
 		{"continued-third", r3, third.FileName, hash("4"), 35, r3.First + 1, nil},
 		{"changed-message", r3, third.FileName, third.Checkpoint, third.Position, r3.First, func(e *conversation.Envelope) { e.Versions[0].Hash = hash("f") }},
@@ -85,10 +94,16 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			post := tc.method.Post
 			s := &reportjob.Stage{Job: card.Job, Card: card.Digest(), Number: tc.number, Method: &tc.method, Storage: hash("7"), Prior: &reportjob.Output{Post: id("p"), File: id("f"), SHA: tc.checkpoint, Position: tc.position, Run: uuid.NewString(), Session: uuid.NewString()}}
+			if tc.method.CompletedRun != "" && s.FirstChainedStage() {
+				s.Prior.Run = tc.method.CompletedRun
+			}
+			if tc.name == "checkpoint-first-stage-retry" || tc.name == "retry-wrong-predecessor" || tc.name == "v3-first-stage-retry" {
+				s.Attempt, s.RetryRun = 1, uuid.NewString()
+			}
 			e := conversation.Envelope{Schema: 1, Source: "synthetic", Workflow: card.Workflow, Channel: card.Channel, Root: card.Thread, Anchor: post, Versions: []conversation.Version{{ID: post, Hash: tc.method.PostHash}}, Report: s, Request: attachments.Request{Schema: 1, SourceID: "synthetic", ChannelID: card.Channel, RootID: card.Thread, AnchorID: post, Files: []attachments.InputFile{{PostID: post, FileID: tc.method.File, Name: tc.filename, Origin: "thread", Size: 1200, ChannelID: card.Channel}}}}
 			predecessor := s.Prior.Run
-			if s.FirstChainedStage() {
-				predecessor = tc.method.StoppedRun
+			if s.MethodSubmitPredecessor() != "" {
+				predecessor = s.MethodSubmitPredecessor()
 			}
 			e.Predecessor = predecessor
 			selected := s.Invocation(e.Key().Invocation(post))
@@ -120,7 +135,7 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 				if readErr != nil {
 					t.Error(readErr)
 				}
-				if s.FirstChainedStage() {
+				if s.MethodSubmitPredecessor() != "" {
 					select {
 					case recorded := <-registered:
 						material, _ := json.Marshal([]string{"orpheus.report-method-submit.v1", r.Header.Get("Idempotency-Key"), attachments.Hash(raw)})
@@ -150,6 +165,9 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 					First:  func(reportjob.Card) (reportjob.MethodApproval, error) { return first, nil },
 					Second: func(reportjob.Card, reportjob.MethodApproval) (reportjob.SecondApproval, error) { return second, nil },
 					Chained: func(_ reportjob.Card, prior *reportjob.MethodRevision) (reportjob.ChainedApproval, error) {
+						if prior.Approval == third.Digest() {
+							return approved, nil
+						}
 						if prior.Approval != second.Digest() {
 							return reportjob.ChainedApproval{}, errors.New("unknown predecessor")
 						}
@@ -158,7 +176,7 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 				}
 			}
 			client.methodSubmit = func(_ context.Context, expected reportjob.Card, stage reportjob.Stage, invocation, digest string) error {
-				if !stage.FirstChainedStage() || expected != card || stage.Method.Approval != third.Digest() || invocation != selected.String() {
+				if stage.MethodSubmitPredecessor() == "" || expected != card || stage.Method.Approval != tc.method.Approval || invocation != selected.String() {
 					t.Error("wrong report registration")
 				}
 				if tc.name == "registration-unavailable" {
@@ -168,7 +186,7 @@ func TestSubmitReportMethodChainOverHTTP(t *testing.T) {
 				return nil
 			}
 			accepted, err := client.Submit(t.Context(), wf, e, []conversation.InputMessage{{Text: task.Text}}, "", "", predecessor)
-			if tc.change != nil || tc.name == "registration-unavailable" {
+			if tc.change != nil || tc.name == "registration-unavailable" || tc.name == "v3-first-stage-retry" {
 				if err == nil || len(got) != 0 {
 					t.Fatalf("altered report reached HTTP or returned success: %v", err)
 				}
