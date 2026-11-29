@@ -130,7 +130,7 @@ func (x *reportRequest) originCurrent(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if r.ID != x.run.ID || r.SessionID != x.run.SessionID || r.Terminal() || r.CancelRequested || r.Phase != "before_run" {
+	if r.ID != x.run.ID || r.SessionID != x.run.SessionID || r.Terminal() || r.CancelRequested || r.Phase != "before_run" || x.assignment.ReportJob != nil && !liveReportRun(r) {
 		return errReportStage
 	}
 	now := time.Now()

@@ -384,3 +384,18 @@ func TestReportAuthorityCancellationSurvivesUncertainSuccessorAndRestart(t *test
 		})
 	}
 }
+
+func TestReportAuthorityCancellingStageCannotReadOrPublish(t *testing.T) {
+	f := reportExample(t)
+	s, r, token := f.stage(t)
+	f.api.snapshot.Sessions[0].Runs[0].Status = "cancelling"
+	if code, _ := f.call(t, s.ID, r.ID, token, "method", "", nil); code == http.StatusOK {
+		t.Fatal("cancelling stage read the report method")
+	}
+	if code, _ := f.call(t, s.ID, r.ID, token, "result", reportjob.WorkbookName, methodWorkbook(t)); code == http.StatusOK {
+		t.Fatal("cancelling stage published a result")
+	}
+	if f.mm.uploads != 0 || len(f.api.closures) != 0 {
+		t.Fatal("partial cancellation initiated an external action")
+	}
+}
