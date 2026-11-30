@@ -72,7 +72,8 @@ func TestRegisteredBotRecipientsRequireCorporateWorkflowAndNoTriggers(t *testing
 			w.StartOnMention, w.Links.Enabled = new(true), new(false)
 			switch scenario {
 			case "connector input":
-				w.Access.ConnectorInput = true
+				// DevKord's corporate workflow also exports original local files.
+				w.Access.ConnectorInput, w.Access.LocalFiles, w.Access.LocalFilesOriginal = true, true, true
 			case "connector transport environment":
 				w.Access.ConnectorInput = true
 				w.EnvFrom = []string{w.Mattermost.TokenEnv}

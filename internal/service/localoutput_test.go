@@ -251,3 +251,20 @@ func TestLocalOutputOriginalLimitsAndDuplicateNames(t *testing.T) {
 		})
 	}
 }
+
+func TestOutputExportForConnectorInput(t *testing.T) {
+	w := config.Workflow{Access: &config.Access{ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true}}
+	cases := []struct {
+		env           conversation.Envelope
+		export, local bool
+	}{
+		{conversation.Envelope{ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true}, true, true},
+		{conversation.Envelope{ConnectorInput: true}, false, false},
+		{conversation.Envelope{}, true, false},
+	}
+	for _, c := range cases {
+		if export, local := outputExport(w, c.env, conversation.Session{}); export != c.export || local != c.local {
+			t.Errorf("%+v: export=%v local=%v", c.env, export, local)
+		}
+	}
+}
