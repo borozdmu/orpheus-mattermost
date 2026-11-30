@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -70,7 +71,9 @@ func (k Key) Invocation(anchor string) uuid.UUID {
 }
 
 type Envelope struct {
-	LocalFiles bool `json:"local_files,omitzero"`
+	Report         *reportjob.Stage `json:"report_job,omitzero"`
+	ConnectorInput bool             `json:"connector_input,omitzero"`
+	LocalFiles     bool             `json:"local_files,omitzero"`
 	// LocalFilesOriginal freezes whether the run publishes the relay's original documents.
 	LocalFilesOriginal bool                `json:"local_files_original,omitzero"`
 	AccessContext      *api.AccessContext  `json:"access_context,omitzero"`
@@ -124,27 +127,36 @@ type Message struct {
 	CreatedAt   time.Time
 }
 type Hook struct {
+	StartedAt    *time.Time
+	DeadlineAt   *time.Time
+	FinishedAt   *time.Time
+	ExitCode     *int
+	Signal       *int
+	Error        string
 	Name         string
 	Status       string
 	Completeness string
 	Output       string
 }
 type Run struct {
-	Usage          api.Usage
-	ID             string
-	SessionID      string
-	Number         int
-	Status         string
-	Observation    string
-	Error          string
-	ErrorMessage   string
-	StopReason     string
-	AgentStatus    string
-	Hooks          []Hook
-	FinalMessageID string
-	CreatedAt      time.Time
-	FinishedAt     *time.Time
-	DeadlineAt     *time.Time
+	Phase           string
+	CancelRequested bool
+	Usage           api.Usage
+	ID              string
+	SessionID       string
+	Number          int
+	Status          string
+	Observation     string
+	Error           string
+	ErrorMessage    string
+	StopMethod      string
+	StopReason      string
+	AgentStatus     string
+	Hooks           []Hook
+	FinalMessageID  string
+	CreatedAt       time.Time
+	FinishedAt      *time.Time
+	DeadlineAt      *time.Time
 }
 
 func (r Run) Terminal() bool {
@@ -152,7 +164,9 @@ func (r Run) Terminal() bool {
 }
 
 type Session struct {
-	Profile string
+	// Services are the immutable service codes accepted by Core for this session.
+	Services []string
+	Profile  string
 	// LocalFiles identifies the connector's pinned local export hook in the
 	// immutable session configuration, including inputs accepted before the flag.
 	LocalFiles        bool

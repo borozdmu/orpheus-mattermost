@@ -255,6 +255,9 @@ classes, without message bodies or credentials.
 
 Permanent POST failures and receipt conflicts suspend retries for that thread;
 run state remains observed, releasing capacity when no active run remains.
+During a delivery retry delay, rediscovery checks the current runs independently.
+The pending delivery keeps its retry time. A failed run-state check backs off and
+holds capacity until the connector confirms the current state.
 Inspect the thread and settings before reloading to reset retries. Deleted bot
 answers may be recreated. Exactly-once delivery across Mattermost and Orpheus is
 not guaranteed: `pending_post_id` supplements durable receipts but has a short TTL.
@@ -363,6 +366,8 @@ signed reader principal. Missing registration, inactive bot, changed owner or
 unconfirmed human blocks admission. Receive-only bots are excluded from actor,
 trigger and input authority. `peer_recipient` keeps its fixed-audience behavior
 and cannot be mixed with this registry. Local-policy modes cannot use this list.
+A signed corporate workflow may select `access_context.connector_input: true` when its receiver has the local input processor. The receiver verifies and projects the triggering posts and their attachments before signing the resulting assignment. The sandbox receives the selected services and their per-run credentials. The receiver retains its Mattermost credential. Configure `local_files` only with an installed local output exporter.
+
 See [corporate bot verification](CORPORATE.md#registered-bot-recipients).
 The trusted Provider must also support the separate read-only
 `external.confirm_bot_audience` method, allowed on the receiver's service
@@ -524,3 +529,13 @@ workflow and channel IDs. Run `/orpheus-mattermost check-channel-admission
 fixtures on the deployment host. The command uses the ordinary client and its
 own credentials. Its stdout contains correlated JSON events and a final object
 with `status` (204, 403 or 503) and a bounded `code` for a refusal or failure.
+
+A preapproved handover uses `orpheus.mattermost.method-approval.v4` in the existing method approval directory. The immutable file is named after the previous approval digest. Its fields are `schema`, `job_id`, `card_sha256`, `previous_approval_sha256`, `from_sha256`, `to_sha256`, `file_name`, `checkpoint_sha256`, `position`, `stage` and `checkpoint_run`. The last four fields identify an already delivered ZIP of the current method. Enable the card on the verified receiver before the original author posts the new program in the same thread:
+
+    @bot /report-upgrade-after-checkpoint <job> <from> <to> <stage> <position> <checkpoint_sha256> <checkpoint_run>
+
+The receiver waits for the current worker to finish. The first new ZIP must have a native timestamp strictly after this post, with its own predecessor strictly before it. The receiver verifies both deliveries, membership, the signed assignment, all earlier commands, and the exact method attachment. A delivered workbook completes the job. The publication journal serializes admission of the ordinary successor and the new method. A restart can repeat a prepared transfer only before the Core HTTP boundary, or reuse the identical frozen request and idempotency key. After an uncertain dispatch, reconcile against Core. A changed or ambiguous native receipt cannot start the replacement.
+
+The source-error classifier has its own reviewed program and transport digests. A handover card authorizes execution of its attached program. Register an independently reviewed package digest before relying on package-specific diagnostic phases or automatic retries for typed catalog errors.
+
+On the first stage of a v4 handover, a complete signed pre-upload calculation failure may retry the selected method and checkpoint with fresh authorization up to three times. The receiver verifies the preceding native receipt, the recorded Core dispatch and the opened writer before fencing that writer under the journal lock. Each replacement writer records its own request fingerprint before Core dispatch. A possibly submitted file, an unmatched failure, or an inconclusive Core dispatch with no exact frozen request stops the retry.

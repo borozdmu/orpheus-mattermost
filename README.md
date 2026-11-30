@@ -222,6 +222,8 @@ Choose it only with a relay that validates formats itself and for an audience
 entitled to the full documents. Existing bot receipts
 prevent duplicate uploads after reconciliation. Incomplete exports are not
 published. Transport secrets and original Mattermost input files never enter this output path. A run keeps the `local_files_original` value accepted with its input, also after reconciliation or transfer.
+A signed corporate workflow with `connector_input: true` uses the same pinned
+prepare and export hooks and this output path when `local_files` is set.
 
 The accepted input freezes whether the run exports local files. Reconciliation
 also recognizes the exact pinned local export hook in immutable session history

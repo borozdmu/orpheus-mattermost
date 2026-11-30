@@ -20,6 +20,38 @@ import (
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
+func TestRunPreservesNativeHookFailure(t *testing.T) {
+	var source api.Run
+	if err := json.Unmarshal([]byte(`{"status":"failed","error":{"code":"hook_failed"},"hooks":[{"name":"before_run","error":{"code":"hook_failed"},"exit_code":1,"signal":null},{"name":"after_run","signal":15}]}`), &source); err != nil {
+		t.Fatal(err)
+	}
+	v := run(source)
+	if v.Error != "hook_failed" || len(v.Hooks) != 2 || v.Hooks[0].Error != "hook_failed" || v.Hooks[0].ExitCode == nil || *v.Hooks[0].ExitCode != 1 || v.Hooks[0].Signal != nil || v.Hooks[1].ExitCode != nil || v.Hooks[1].Signal == nil || *v.Hooks[1].Signal != 15 {
+		t.Fatal("hook error, exit status or signal lost in the Core response")
+	}
+}
+
+func TestSessionReadsImmutableServiceCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.SessionPage{Items: []api.Session{{
+			ID: uuid.New(), Namespace: new("mattermost/assistant"),
+			Configuration: api.Configuration{Sandbox: api.SandboxConfiguration{Services: []api.Service{
+				{Code: "kord", Name: "Kord source"},
+				{Code: "marketing-google", Name: "Unrelated service"},
+			}}},
+		}}})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.Sessions(t.Context(), "mattermost/assistant", "")
+	if err != nil || len(got) != 1 || !slices.Equal(got[0].Services, []string{"kord", "marketing-google"}) {
+		t.Fatal("accepted service metadata lost", err)
+	}
+}
+
 func TestSessionRecoversOnlyExactPinnedLocalExport(t *testing.T) {
 	for _, hook := range []string{"", sandbox.BeforeRun(), sandbox.AfterRun(), sandbox.LocalBeforeRun(""), sandbox.LocalAfterRun(), sandbox.LocalAfterRun() + "# changed\n"} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -617,5 +649,68 @@ func TestOrdinarySubmitOnlyCreatesFreshSessionWithExplicitEmptyServices(t *testi
 	e.Request.Files = []attachments.InputFile{{FileID: "fake"}}
 	if _, err = c.Submit(t.Context(), w, e, input, "", "", ""); err == nil || calls != 2 {
 		t.Fatal("file or reused workspace was submitted")
+	}
+}
+
+func TestSignedConnectorInputUsesOnlyRunServices(t *testing.T) {
+	bodySeen := 0
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		bodySeen++
+		var body api.CreateSession
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.EnvFrom == nil || len(*body.EnvFrom) != 0 || body.Env == nil || len(*body.Env) != 0 ||
+			body.Configuration.Sandbox.EnvFrom != nil || body.AccessContext == nil || body.AccessContext.Assignment == nil ||
+			body.Configuration.Sandbox.Services == nil || !slices.Equal(*body.Configuration.Sandbox.Services, []string{"kord", "google-tools"}) ||
+			body.Configuration.Hooks == nil || *body.Configuration.Hooks.BeforeRun != sandbox.LocalBeforeRun("") || body.Configuration.Hooks.AfterRun != nil {
+			t.Error("expected only credential-free prepare and selected services with the signed context")
+		}
+		out.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(out).Encode(map[string]string{"session_id": uuid.NewString(), "run_id": uuid.NewString(), "message_id": uuid.NewString()})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := config.Workflow{AgentID: "example", Access: &config.Access{ConnectorInput: true}, Services: []string{"kord", "google-tools"}, Mattermost: config.Endpoint{TokenEnv: "PRIVATE_BOT_TOKEN"}}
+	e := conversation.Envelope{ConnectorInput: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(`{"fixture":true}`))}}
+	input := []conversation.InputMessage{{Text: "test"}}
+	if _, err = client.Submit(t.Context(), w, e, input, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	e.AccessContext.Assignment = nil
+	if _, err = client.Submit(t.Context(), w, e, input, "", "", ""); err == nil {
+		t.Error("accepted unsigned request")
+	}
+	if bodySeen != 1 {
+		t.Errorf("submitted %d requests", bodySeen)
+	}
+}
+
+func TestSignedConnectorInputWithLocalFilesInstallsLocalExport(t *testing.T) {
+	var hooks *api.HooksInput
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		var body api.CreateSession
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		hooks = body.Configuration.Hooks
+		out.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(out).Encode(map[string]string{"session_id": uuid.NewString(), "run_id": uuid.NewString(), "message_id": uuid.NewString()})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := config.Workflow{AgentID: "example", Access: &config.Access{ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true}, Services: []string{"kord", "local-output"}, Mattermost: config.Endpoint{TokenEnv: "PRIVATE_BOT_TOKEN"}}
+	e := conversation.Envelope{ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(`{"fixture":true}`))}}
+	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "test"}}, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if hooks == nil || hooks.BeforeRun == nil || *hooks.BeforeRun != sandbox.LocalBeforeRun("") || hooks.AfterRun == nil || *hooks.AfterRun != sandbox.LocalAfterRun() {
+		t.Error("connector input with local files must install the pinned prepare and export hooks")
 	}
 }

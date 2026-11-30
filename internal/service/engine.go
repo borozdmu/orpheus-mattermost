@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/orpheus-agents/orpheus-mattermost/internal/feedback"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/agentbox"
@@ -52,6 +54,7 @@ type Sandbox interface {
 }
 
 type pending struct {
+	reportParent  *acceptedReport
 	VoicePrepared bool
 
 	Channel                   mattermost.Channel
@@ -66,9 +69,13 @@ type VoiceTranscriber interface {
 }
 
 type Engine struct {
-	corporateMu     sync.RWMutex
-	corporateConfig *config.Config
-	Voice           VoiceTranscriber
+	submittingReport *pending
+	currentReport    acceptedReport
+	reportMu         sync.Mutex
+	closedReport     uuid.UUID
+	corporateMu      sync.RWMutex
+	corporateConfig  *config.Config
+	Voice            VoiceTranscriber
 
 	Config       config.Config
 	MM           MM
@@ -176,6 +183,9 @@ func hookOutput(s conversation.Session, r conversation.Run, env conversation.Env
 	return attachments.Output{}, errors.New("export result unknown")
 }
 func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversation.Session, r conversation.Run, w config.Workflow) (result error) {
+	if env, err := contract(s, r); err == nil && env.Report != nil {
+		return nil
+	}
 	defer func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -289,7 +299,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	// Export belongs to the accepted run, not today's workflow. Old local-policy
 	// runs without an export hook must not acquire a new failure notice on replay.
 	localFiles := env.LocalFiles || s.LocalFiles
-	if r.Terminal() && !stopped && (!w.Access.LocalPolicy() || localFiles) {
+	if r.Terminal() && !stopped && (!w.Access.LocalPolicy() && !env.ConnectorInput || localFiles) {
 		if localFiles {
 			output, err = e.localOutput(ctx, p, s, r, env, env.LocalFilesOriginal)
 		} else {
@@ -479,11 +489,31 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
+	if err := e.resumeReportClose(ctx, w, key, snapshot); err != nil {
+		return err
+	}
 	current, run, err := active(snapshot)
 	if err != nil {
 		return err
 	}
+	if run != nil && run.CancelRequested {
+		if handled, err := e.closeCancelledReport(ctx, w, key, current, run); handled || err != nil {
+			return err
+		}
+	}
 	if !inScope {
+		// Even without access to the native thread, Core's recorded cancellation
+		// closes the latest accepted stage. A lost admission is never guessed.
+		if run == nil {
+			for _, session := range slices.Backward(snapshot.Sessions) {
+				if last := session.Latest(); last != nil {
+					if _, err := e.closeCancelledReport(ctx, w, key, &session, last); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
 		e.clear(key)
 		if run != nil {
 			err = e.API.Cancel(ctx, current.ID, run.ID)
@@ -533,6 +563,20 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		return nil
 	}
 	if frozen, ok := e.get(key); ok {
+		if frozen.reportParent != nil {
+			for _, s := range snapshot.Sessions {
+				if s.ID != frozen.reportParent.session {
+					continue
+				}
+				for _, r := range s.Runs {
+					if r.ID == frozen.Predecessor && r.CancelRequested {
+						if handled, err := e.closeCancelledReport(ctx, w, key, &s, &r); handled || err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
 		if w.AdmissionCheckpoint != nil && frozen.Workflow.EffectiveRevision != w.EffectiveRevision {
 			return errors.New("pending admission belongs to a previous ownership period")
 		}
@@ -571,6 +615,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}
 	}
+	if run == nil {
+		handled, err := e.continueReport(ctx, w, key, channel, snapshot, p)
+		if err != nil || handled {
+			return err
+		}
+	}
 	var latest *conversation.Session
 	if len(snapshot.Sessions) > 0 {
 		latest = &snapshot.Sessions[len(snapshot.Sessions)-1]
@@ -586,7 +636,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		initial = false
 	}
 	rejected := p.Rejected(w.EffectiveRevision)
-	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool { return rejected[post.ID] })
+	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
+		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username)
+	})
 	posts, err = e.modelCommands(ctx, w, channel, p, posts)
 	if err != nil || len(posts) == 0 {
 		return err
@@ -623,7 +675,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if !initial {
 			builder.ContextStart = previous.ContextStart
 		}
-		builder.TriggerOnly = initial || w.Access.LocalPolicy()
+		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput
 	}
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
@@ -814,6 +866,18 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	if run == nil {
+		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
+			return err
+		}
+		if w.Access != nil && w.Access.ConnectorInput {
+			if frozen.Envelope.Report != nil {
+				return errors.New("report stages require their dedicated input contract")
+			}
+			// Freeze the observed, projected input before signing the assignment.
+			if err := projectLocalInput(ctx, &frozen, e.MM); err != nil {
+				return err
+			}
+		}
 		if err := corporateAssignment(&frozen); err != nil {
 			return err
 		}
@@ -894,7 +958,38 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return err
 		}
 	}
-	_, err := e.API.Submit(ctx, p.Workflow, p.Envelope, p.Messages, p.Session, p.Run, p.Predecessor)
+	if stage := p.Envelope.Report; stage != nil {
+		card, err := loadReportCard()
+		if err != nil {
+			return err
+		}
+		a, err := reportAssignment(p.Envelope, card, e.SourceID)
+		if err != nil {
+			return err
+		}
+		if a.ReportJob != nil {
+			if err := checkReportWriter(ctx, card, stage, a); err != nil {
+				return err
+			}
+			if err := e.reportRoute(ctx, p.Envelope, a); err != nil {
+				return err
+			}
+		}
+		if stage.MethodSubmitPredecessor() != "" {
+			if err := e.confirmMethodRegistration(ctx, card, p); err != nil {
+				return err
+			}
+		}
+		if _, err := e.reportCommand(ctx, card, p.Envelope); err != nil {
+			return err
+		}
+	}
+	var err error
+	if p.Envelope.Report != nil {
+		_, err = e.submitReport(ctx, p)
+	} else {
+		_, err = e.API.Submit(ctx, p.Workflow, p.Envelope, p.Messages, p.Session, p.Run, p.Predecessor)
+	}
 	if err == nil {
 		e.clear(key)
 		if e.Notify != nil {

@@ -27,6 +27,7 @@ type Access struct {
 	// that validates formats itself and for audiences entitled to the full files.
 	LocalFilesOriginal bool               `yaml:"local_files_original,omitempty" json:"local_files_original,omitempty"`
 	ChannelOnly        bool               `yaml:"channel_only,omitempty" json:"channel_only,omitempty"`
+	ConnectorInput     bool               `yaml:"connector_input,omitempty" json:"connector_input,omitempty"`
 	LocalServices      bool               `yaml:"local_services,omitempty" json:"local_services,omitempty"`
 	Peer               *PeerRecipient     `yaml:"peer_recipient,omitempty" json:"peer_recipient,omitempty"`
 	BotRecipients      []BotRecipient     `yaml:"bot_recipients,omitempty" json:"bot_recipients,omitempty"`
@@ -156,7 +157,7 @@ func (a Access) Validate() error {
 	if a.LocalFilesOriginal && !a.LocalFiles {
 		return errors.New("original local files require local files")
 	}
-	if a.LocalFiles && !a.LocalServices {
+	if a.LocalFiles && !a.LocalServices && !a.ConnectorInput {
 		return errors.New("local files require local services")
 	}
 	if !accessNamePattern.MatchString(a.Namespace) || !ValidID(a.BotID) || a.ScopeContext == nil {

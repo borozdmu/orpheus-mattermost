@@ -57,12 +57,14 @@ type User struct {
 	DeleteAt int64  `json:"delete_at"`
 }
 type FileInfo struct {
-	ID     string `json:"id"`
-	PostID string `json:"post_id"`
-	UserID string `json:"user_id"`
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	MIME   string `json:"mime_type"`
+	ChannelID string `json:"channel_id"`
+	DeleteAt  *int64 `json:"delete_at"`
+	ID        string `json:"id"`
+	PostID    string `json:"post_id"`
+	UserID    string `json:"user_id"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	MIME      string `json:"mime_type"`
 }
 type CreatePost struct {
 	ChannelID string         `json:"channel_id"`

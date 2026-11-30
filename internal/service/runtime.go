@@ -22,9 +22,10 @@ import (
 )
 
 type retry struct {
-	At        time.Time
-	Failures  int
-	Permanent bool // Stop reconciliation, but keep observing run capacity.
+	At             time.Time
+	Failures       int
+	Permanent      bool // Stop reconciliation, but keep observing run capacity.
+	SnapshotFailed bool
 }
 type scheduled struct {
 	Cancel                       context.CancelFunc
@@ -141,7 +142,7 @@ func candidate(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot 
 }
 func (r *Runtime) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("POST /internal/audience/confirm", withDirectoryProbe(r.Engine.corporateHandler()))
+	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(r.Logger, r.Engine.confirmExternal, r.Engine.confirmReportStage))
 	schedules, err := scheduleHandler(func(source string) *Engine {
 		if r.Engine.SourceID == source {
 			return r.Engine
@@ -298,7 +299,10 @@ func (r *Runtime) Run(ctx context.Context) error {
 		keys := make([]conversation.Key, 0, len(r.jobs))
 		for key, j := range r.jobs {
 			poll := !j.Retry.Permanent || r.active[key] > 0
-			if !j.Working && !time.Now().Before(j.Retry.At) && (j.Dirty || poll && !time.Now().Before(j.Next)) {
+			// A delivery retry can wait while a newly rediscovered session
+			// is observed for capacity. Failed observations keep their own backoff.
+			mayObserve := r.unknown[key] && !j.Retry.SnapshotFailed
+			if !j.Working && (mayObserve || !time.Now().Before(j.Retry.At) && (j.Dirty || poll && !time.Now().Before(j.Next))) {
 				keys = append(keys, key)
 			}
 		}
@@ -365,12 +369,14 @@ func (r *Runtime) reserve(key conversation.Key, w config.Workflow) bool {
 func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key conversation.Key, w config.Workflow, ch mattermost.Channel, inScope bool) {
 	started := time.Now()
 	r.mu.Lock()
-	permanent := r.jobs[key].Retry.Permanent
+	prior := r.jobs[key].Retry
+	observeOnly := r.unknown[key] && !prior.SnapshotFailed && time.Now().Before(prior.At)
 	r.mu.Unlock()
 	snapshot, err := r.Engine.API.Snapshot(ctx, key)
+	snapshotFailed := err != nil
 	if err == nil {
 		r.observe(watchCtx, wg, key, snapshot)
-		if !permanent {
+		if !prior.Permanent && !observeOnly {
 			err = r.Engine.reconcile(ctx, w, key, ch, inScope, snapshot)
 		}
 	}
@@ -385,10 +391,12 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	r.sequence++
 	j.Order = r.sequence
 	j.Next = time.Now().Add(w.PollInterval.Value())
-	if err != nil && ctx.Err() == nil {
+	switch {
+	case err != nil && ctx.Err() == nil:
 		r.failures.Add(1)
 		r.Logger.Error("thread reconciliation failed", "workflow", key.Workflow, "channel", key.Channel, "root", key.Root, "class", errorClass(err))
 		j.Retry.Failures++
+		j.Retry.SnapshotFailed = snapshotFailed
 		delay := min(5*time.Minute, time.Second*time.Duration(1<<min(j.Retry.Failures, 8)))
 		delay += time.Duration(rand.Int64N(int64(delay/2) + 1))
 		if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok {
@@ -398,9 +406,13 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		if errors.Is(err, delivery.ErrConflict) || orpheus.Code(err) == "idempotency_conflict" {
 			j.Retry.Permanent = true
 		}
-		j.Retry.At = time.Now().Add(delay)
+		if next := time.Now().Add(delay); next.After(j.Retry.At) {
+			j.Retry.At = next
+		}
 		j.Dirty = true
-	} else if err == nil {
+	case err == nil && observeOnly:
+		j.Dirty = true // Preserve the pending reconciliation and its original retry time.
+	case err == nil:
 		j.Retry = retry{Permanent: j.Retry.Permanent}
 		r.lastSuccess.Store(time.Now().Unix())
 		r.Engine.mu.Lock()

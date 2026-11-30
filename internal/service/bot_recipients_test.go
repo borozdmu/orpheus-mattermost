@@ -219,6 +219,7 @@ func TestRegisteredBotCardCheckConfirmsOnlyHumanSourceAccounts(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("human cards not confirmed")
 	}
+	t.Setenv("ORPHEUS_LIVE_AUDIENCE", "false")
 	if confirmAccountCards(t.Context(), w.Access, append(roster, strings.Repeat("z", 26))) == nil || calls.Load() != 1 {
 		t.Fatal("unknown recipient reached trusted directory")
 	}
@@ -247,5 +248,31 @@ func TestReceiveOnlyBotsDoNotQueueMentionedRequests(t *testing.T) {
 	post.UserID, post.Message = registeredBotOne, "@orpheus fixed peer"
 	if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}) {
 		t.Fatal("legacy peer queued a request")
+	}
+}
+
+func TestSignedConnectorInputProjectsBeforeSigning(t *testing.T) {
+	corporateDirectory(t)
+	e, a, mm, key, w, _, _, projections := localProviderThread(t, false)
+	actor := mm.posts[0].UserID
+	w.Access = registeredBotAccess(t, mm.bot, actor)
+	w.Access.ConnectorInput = true
+	w.AgentID = w.Access.ScopeContext["agent_id"].(string)
+	e.SourceID = key.Source
+	mm.audience = []string{mm.bot, actor, registeredBotOne}
+	mm.users = map[string]mattermost.User{registeredBotOne: {ID: registeredBotOne, IsBot: true}}
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.attempts) != 1 || *projections != 1 {
+		t.Fatalf("submissions %d, projections %d", len(a.attempts), *projections)
+	}
+	env := a.attempts[0].Envelope
+	if !env.ConnectorInput || env.AccessContext == nil || env.AccessContext.Assignment == nil {
+		t.Fatal("missing participant assignment")
+	}
+	assignment, err := agentcontract.Decode(*env.AccessContext.Assignment)
+	if err != nil || !strings.HasPrefix(assignment.Text, "projected: ") || len(assignment.Readers) != 2 {
+		t.Fatalf("projected text and registered recipient must be covered by the assignment: %v", err)
 	}
 }

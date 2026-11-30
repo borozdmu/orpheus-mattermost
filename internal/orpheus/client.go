@@ -4,30 +4,40 @@ package orpheus
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
+	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
 type Client struct {
-	api     *api.Client
-	stream  *api.Client
-	Config  config.Config
-	mu      sync.Mutex
-	cursors map[string]string
+	api             *api.Client
+	stream          *api.Client
+	Config          config.Config
+	mu              sync.Mutex
+	cursors         map[string]string
+	reportCard      func() (reportjob.Card, error)
+	methodApprovals reportjob.MethodApprovals
+	authoritySubmit func(context.Context, reportjob.Card, reportjob.Stage, reportjob.PublicationEvent) error
+	methodSubmit    func(context.Context, reportjob.Card, reportjob.Stage, string, string) error
 }
 
 var errorCodePattern = regexp.MustCompile(`^[a-z0-9_]{1,128}$`)
@@ -55,7 +65,11 @@ func New(c config.Config, token string) (*Client, error) {
 		return nil, err
 	}
 	stream, err := api.NewClient(c.Orpheus.BaseURL, editor, api.WithHTTPClient(&http.Client{CheckRedirect: h.CheckRedirect}))
-	return &Client{api: a, stream: stream, Config: c, cursors: map[string]string{}}, err
+	return &Client{
+		api: a, stream: stream, Config: c, cursors: map[string]string{},
+		reportCard: reportjob.Load, methodApprovals: reportjob.NativeMethodApprovals(),
+		methodSubmit: reportjob.RecordMethodSubmit, authoritySubmit: reportjob.RecordAuthoritySubmit,
+	}, err
 }
 func decode[T any](res *http.Response, err error) (T, error) {
 	var v T
@@ -106,7 +120,11 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 			if ptr(s.Namespace) != namespace {
 				return nil, errors.New("orpheus namespace mismatch")
 			}
-			result = append(result, conversation.Session{LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(), Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(), AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt, SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState), Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens})
+			var services []string
+			for _, service := range s.Configuration.Sandbox.Services {
+				services = append(services, service.Code)
+			}
+			result = append(result, conversation.Session{Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(), Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(), AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt, SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState), Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens})
 		}
 		if p.NextCursor == nil {
 			break
@@ -147,7 +165,10 @@ func (c *Client) Runs(ctx context.Context, id string) ([]conversation.Run, error
 	return result, nil
 }
 func run(r api.Run) conversation.Run {
-	v := conversation.Run{Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
+	v := conversation.Run{CancelRequested: r.CancelRequestedAt != nil, Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), StopMethod: ptr(r.StopMethod), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
+	if r.Phase != nil {
+		v.Phase = string(*r.Phase)
+	}
 	if r.Error != nil {
 		v.Error = r.Error.Code
 		v.ErrorMessage = r.Error.Message
@@ -156,7 +177,10 @@ func run(r api.Run) conversation.Run {
 		v.FinalMessageID = r.FinalMessage.ID.String()
 	}
 	for _, h := range r.Hooks {
-		item := conversation.Hook{Name: string(h.Name), Status: string(h.Status), Completeness: string(h.OutputCompleteness)}
+		item := conversation.Hook{StartedAt: h.StartedAt, DeadlineAt: h.DeadlineAt, FinishedAt: h.FinishedAt, ExitCode: h.ExitCode, Signal: h.Signal, Name: string(h.Name), Status: string(h.Status), Completeness: string(h.OutputCompleteness)}
+		if h.Error != nil {
+			item.Error = h.Error.Code
+		}
 		if h.Output != nil {
 			data, err := h.Output.AsTextResult()
 			if err == nil {
@@ -352,6 +376,68 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		env = map[string]string{}
 		envFrom = []string{}
 	}
+	connectorInput := w.Access != nil && w.Access.ConnectorInput
+	if e.ConnectorInput != connectorInput {
+		return conversation.Accepted{}, errors.New("connector input mode changed")
+	}
+	if connectorInput {
+		if runID != "" || access == nil || access.Assignment == nil || len(e.Request.Files) != 0 || e.Report != nil || len(w.EnvFrom) != 0 {
+			return conversation.Accepted{}, errors.New("signed connector input required")
+		}
+		env = map[string]string{}
+		envFrom = []string{}
+	}
+	if e.Report == nil && access != nil && access.Assignment != nil {
+		var candidate struct {
+			ReportJob *agentcontract.ReportJob `json:"report_job"`
+		}
+		if err := json.Unmarshal(*access.Assignment, &candidate); err != nil || candidate.ReportJob != nil {
+			return conversation.Accepted{}, errors.New("unexpected report authority on ordinary input")
+		}
+	}
+	var methodCard reportjob.Card
+	var methodAssignment agentcontract.Assignment
+	if stage := e.Report; stage != nil {
+		card, err := c.reportCard()
+		if err != nil || !stage.Valid(card) || sessionID != "" || runID != "" || localPolicy || access == nil || access.Assignment == nil ||
+			w.AgentID == "" || !slices.Contains(w.Services, "kord") || slices.Contains(w.EnvFrom, w.Mattermost.TokenEnv) {
+			return conversation.Accepted{}, errors.New("invalid native report submission")
+		}
+		method, err := e.ApprovedReportMethod(card, c.methodApprovals)
+		if err != nil {
+			return conversation.Accepted{}, err
+		}
+		methodCard = card
+		a, err := agentcontract.Decode(*access.Assignment)
+		if err != nil {
+			return conversation.Accepted{}, err
+		}
+		if a.ReportJob != nil {
+			binding, err := e.ReportBinding(card)
+			if err != nil || len(input) != 1 || input[0].Text != a.Text || a.ReportJob.InputSHA256 != agentcontract.ReportInputSHA256(input[0].Text) || len(e.Request.Files) != 1 || a.ReportJob.JobID.String() != card.Job || a.ReportJob.BindingSHA256 != binding {
+				return conversation.Accepted{}, errors.New("report authority does not match its original command")
+			}
+		}
+		if stage.Method != nil || a.ReportJob != nil {
+			methodAssignment = a
+			f := e.Request.Files[0]
+			if access.InvocationID != stage.Invocation(e.Key().Invocation(e.Anchor)) || a.InvocationID != access.InvocationID ||
+				a.Author.ID != card.Actor || a.Author.ID != access.Subject.ID || a.Author.Namespace != access.Subject.Namespace ||
+				a.Delivery.Connector != "mattermost" || a.Delivery.Source != e.Source || a.Delivery.Chat != card.Channel || a.Delivery.Thread != card.Thread || a.Delivery.Message != e.Anchor ||
+				len(a.Attachments) != 1 || a.Attachments[0].ID != f.FileID || a.Attachments[0].Name != f.Name ||
+				!a.Confirmation.ObservedAt.Equal(access.ContextObservedAt) || a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()) != nil {
+				return conversation.Accepted{}, errors.New("report assignment no longer confirms this method")
+			}
+		}
+		token := stage.Token(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), access.InvocationID.String(), a.Confirmation.Digest, access.ContextObservedAt)
+		if token == "" {
+			return conversation.Accepted{}, errors.New("report capability unavailable")
+		}
+		stageJSON, _ := json.Marshal(stage.Manifest())
+		env = map[string]string{"MM_INPUT_MANIFEST": env["MM_INPUT_MANIFEST"], "MM_REPORT_STAGE": string(stageJSON),
+			"MM_REPORT_URL": card.URL + stage.Job, "MM_REPORT_CAPABILITY": token, "MM_REPORT_METHOD_SHA256": method}
+		envFrom = []string{}
+	}
 	var request any
 	var sessionBody api.CreateSession
 	var runBody api.CreateRun
@@ -374,9 +460,9 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	default:
 		operation = "session"
 		conf := api.ConfigurationInput{Agent: api.AgentInput{Profile: w.Profile, Instructions: new(w.Instructions)}, Sandbox: api.SandboxInput{Template: w.SandboxTemplate}, Limits: &api.LimitsInput{RunTimeoutSeconds: &w.RunTimeoutSeconds, MaxSessionTokens: &w.MaxSessionTokens}, Hooks: &api.HooksInput{BeforeRun: new(sandbox.BeforeRun()), AfterRun: new(sandbox.AfterRun()), TimeoutSeconds: &w.HookTimeoutSeconds}}
-		if localPolicy {
+		if localPolicy || connectorInput {
 			conf.Hooks = nil
-			if w.Access.LocalServices {
+			if w.Access.LocalServices || connectorInput {
 				conf.Hooks = &api.HooksInput{BeforeRun: new(sandbox.LocalBeforeRun(w.LocalBeforeRunPython)), TimeoutSeconds: &w.HookTimeoutSeconds}
 				if w.Access.LocalFiles {
 					conf.Hooks.AfterRun = new(sandbox.LocalAfterRun())
@@ -398,9 +484,24 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		if len(w.Services) > 0 {
 			conf.Sandbox.Services = &w.Services
 		}
+		if e.Report != nil {
+			if methodAssignment.ReportJob != nil && methodCard.Source == "my" {
+				// The operator card and signed job binding identify this single-source
+				// report. Core resolves the full Kord service under the original grant.
+				conf.Sandbox.Services = new([]string{"kord"})
+				conf.Sandbox.EnvFrom = new([]string{})
+			}
+			// The method has already delivered its single receipt in before_run.
+			instructions := "The registered report method runs before this response. Do not call tools or compute anything. Respond with a short completion acknowledgement."
+			conf.Agent.Instructions = &instructions
+			conf.Hooks = &api.HooksInput{BeforeRun: new(sandbox.ReportBeforeRun()), TimeoutSeconds: new(900)}
+		}
 		namespace := e.Key().Namespace()
 		externalKey := e.Key().External()
 		sessionBody = api.CreateSession{AccessContext: access, AllowMultipleRuns: new(w.Access.MultipleRuns()), Messages: input, Namespace: &namespace, ExternalKey: &externalKey, Configuration: conf, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint}
+		if e.Report != nil {
+			sessionBody.AllowMultipleRuns = new(false)
+		}
 		request = sessionBody
 		key = e.Key().Operation(e.Anchor, "session", e.Key().External(), predecessor)
 	}
@@ -414,7 +515,54 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	var result api.Accepted
 	switch operation {
 	case "session":
-		result, err = decode[api.Accepted](c.api.CreateSession(ctx, &api.CreateSessionParams{IdempotencyKey: &key}, sessionBody)) //nolint:bodyclose // decode owns and closes the response body.
+		var editors []api.RequestEditorFn
+		if methodAssignment.ReportJob != nil {
+			editors = append(editors, func(_ context.Context, req *http.Request) error {
+				return agentcontract.SignReportRequest(req, os.Getenv("ORPHEUS_AUDIENCE_SECRET"))
+			})
+		}
+		if e.Report != nil && e.Report.MethodSubmitPredecessor() != "" {
+			if e.Predecessor != e.Report.MethodSubmitPredecessor() || predecessor != e.Predecessor {
+				return conversation.Accepted{}, errors.New("invalid method registration identity")
+			}
+			// The SDK has encoded and constructed the request before this editor
+			// runs. Earlier local errors leave the durable writer eligible to retry.
+			editors = append(editors, func(ctx context.Context, req *http.Request) error {
+				if req.GetBody == nil || req.Header.Get("Idempotency-Key") != key {
+					return errors.New("invalid encoded method request")
+				}
+				copyBody, err := req.GetBody()
+				if err != nil {
+					return err
+				}
+				defer func() { _ = copyBody.Close() }()
+				digest := sha256.New()
+				n, err := io.Copy(digest, io.LimitReader(copyBody, int64(c.Config.MaxRequestBytes)+1))
+				if err != nil || n != int64(len(b)) {
+					return errors.New("method request encoding changed")
+				}
+				material, _ := json.Marshal([]string{"orpheus.report-method-submit.v1", key, hex.EncodeToString(digest.Sum(nil))})
+				if err := methodAssignment.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()); err != nil {
+					return err
+				}
+				return c.methodSubmit(ctx, methodCard, *e.Report, access.InvocationID.String(), attachments.Hash(material))
+			})
+		}
+		if job := methodAssignment.ReportJob; job != nil && job.PreviousInvocationID != nil {
+			if e.Predecessor != predecessor || !reportjob.GUID(predecessor) {
+				return conversation.Accepted{}, errors.New("invalid report authority predecessor")
+			}
+			// Last editor, after request authentication and any method registration.
+			// Persistence precedes HTTP. It proves which request may have reached
+			// Core and cannot serve as a receipt of its acceptance.
+			editors = append(editors, func(ctx context.Context, _ *http.Request) error {
+				return c.authoritySubmit(ctx, methodCard, *e.Report, reportjob.PublicationEvent{
+					Stage: e.Report.Number, Run: predecessor, Former: job.PreviousInvocationID.String(),
+					Invocation: methodAssignment.InvocationID.String(), Digest: job.BindingSHA256, Action: "job-submit", Connector: methodAssignment.Delivery.Connector, Source: methodAssignment.Delivery.Source,
+				})
+			})
+		}
+		result, err = decode[api.Accepted](c.api.CreateSession(ctx, &api.CreateSessionParams{IdempotencyKey: &key}, sessionBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.
 	case "run":
 		sid, parseErr := uuid.Parse(sessionID)
 		if parseErr != nil {
