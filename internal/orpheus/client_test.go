@@ -688,3 +688,29 @@ func TestSignedConnectorInputUsesOnlyRunServices(t *testing.T) {
 		t.Errorf("submitted %d requests", bodySeen)
 	}
 }
+
+func TestSignedConnectorInputWithLocalFilesInstallsLocalExport(t *testing.T) {
+	var hooks *api.HooksInput
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		var body api.CreateSession
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		hooks = body.Configuration.Hooks
+		out.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(out).Encode(map[string]string{"session_id": uuid.NewString(), "run_id": uuid.NewString(), "message_id": uuid.NewString()})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := config.Workflow{AgentID: "example", Access: &config.Access{ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true}, Services: []string{"kord", "local-output"}, Mattermost: config.Endpoint{TokenEnv: "PRIVATE_BOT_TOKEN"}}
+	e := conversation.Envelope{ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(`{"fixture":true}`))}}
+	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "test"}}, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if hooks == nil || hooks.BeforeRun == nil || *hooks.BeforeRun != sandbox.LocalBeforeRun("") || hooks.AfterRun == nil || *hooks.AfterRun != sandbox.LocalAfterRun() {
+		t.Error("connector input with local files must install the pinned prepare and export hooks")
+	}
+}

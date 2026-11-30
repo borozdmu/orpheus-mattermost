@@ -298,10 +298,10 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	stopped := p.NoticeExists("attachments_failed", r.ID)
 	// Export belongs to the accepted run, not today's workflow. Old local-policy
 	// runs without an export hook must not acquire a new failure notice on replay.
-	localFiles := env.LocalFiles || s.LocalFiles
-	if r.Terminal() && !stopped && (!w.Access.LocalPolicy() && !env.ConnectorInput || localFiles) {
+	export, localFiles := outputExport(w, env, s)
+	if r.Terminal() && !stopped && export {
 		if localFiles {
-			output, err = e.localOutput(ctx, p, s, r, env)
+			output, err = e.localOutput(ctx, p, s, r, env, env.LocalFilesOriginal)
 		} else {
 			output, err = hookOutput(s, r, env, e.Bot.ID)
 		}
@@ -1085,4 +1085,12 @@ func (e *Engine) limitPosts(cfg *config.Config) {
 	for i := range cfg.Workflows {
 		cfg.Workflows[i].MaxPostChars = min(cfg.Workflows[i].MaxPostChars, e.MaxPostChars)
 	}
+}
+
+// outputExport decides whether a finished run publishes files and whether they come
+// from the local relay. Local-policy and connector-input runs publish files only
+// through the pinned local export accepted with their input.
+func outputExport(w config.Workflow, env conversation.Envelope, s conversation.Session) (export, local bool) {
+	local = env.LocalFiles || s.LocalFiles
+	return !w.Access.LocalPolicy() && !env.ConnectorInput || local, local
 }
