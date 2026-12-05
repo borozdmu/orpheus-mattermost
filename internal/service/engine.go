@@ -227,6 +227,12 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		}()
 		p.BeforeCreate = func(ctx context.Context) error {
 			if err := validateProtectedContext(env, w); err != nil {
+				// A later workflow revision cannot authorize a missing post from a
+				// retired projection. Leave its receipts intact and reconcile the
+				// remaining runs and new input in this thread.
+				if r.Terminal() && env.Revision != "" && env.Revision != w.EffectiveRevision && errors.Is(err, errProjectionChanged) {
+					return errWithholdOutput
+				}
 				if w.Access.Peer != nil || len(w.Access.BotRecipients) > 0 || w.Access.LocalPolicy() {
 					return err
 				}

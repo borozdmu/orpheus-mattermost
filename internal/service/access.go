@@ -16,6 +16,8 @@ import (
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
+var errProjectionChanged = errors.New("protected projection configuration changed")
+
 type botOwnership struct {
 	BotID config.SubjectID `json:"bot_id"`
 	Owner config.SubjectID `json:"owner_user_id"`
@@ -137,8 +139,11 @@ func validateProtectedContext(env conversation.Envelope, w config.Workflow) erro
 		return errors.New("missing protected authority")
 	}
 	digest, err := w.Access.Digest()
-	if err != nil || digest != proof.ProjectionDigest {
-		return errors.New("protected projection configuration changed")
+	if err != nil {
+		return err
+	}
+	if digest != proof.ProjectionDigest {
+		return errProjectionChanged
 	}
 	scope, allowed, err := projectAccess(*w.Access, proof.AudienceSubjects, a.Subject.ID)
 	if err != nil {
