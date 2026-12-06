@@ -13,6 +13,7 @@ import (
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -465,6 +466,29 @@ func TestProjectionSupportsServiceStringsAndLargeIntegers(t *testing.T) {
 	raw, err := json.Marshal(a.attempts[0].Envelope.AccessContext.ScopeContext)
 	if err != nil || string(raw) != `{"project":{"id":123,"rules":["read"]},"requester_id":9007199254740993,"visible_to":[9007199254740993,"person-77"]}` {
 		t.Fatalf("service projection changed identity: %s, %v", raw, err)
+	}
+}
+
+func TestRetiredProjectionWithholdsMissingPostWithoutBlockingReplay(t *testing.T) {
+	e, a, mm, _, key, w := protectedFixture(t)
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	completeAccessRun(a)
+	session := a.snapshot.Sessions[0]
+	run := session.Runs[0]
+	w.Access.Peer = &config.PeerRecipient{ID: "pppppppppppppppppppppppppp", Field: "peer_id"}
+	p := &delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	before := mm.calls
+	if err := e.publish(t.Context(), p, session, run, w); !errors.Is(err, errProjectionChanged) {
+		t.Fatalf("same revision with inconsistent authority: %v", err)
+	}
+	w.EffectiveRevision += ":new-projection"
+	if err := e.publish(t.Context(), p, session, run, w); err != nil {
+		t.Fatal(err)
+	}
+	if mm.calls != before || e.outputQueue[run.ID] {
+		t.Fatal("obsolete output was published or left queued")
 	}
 }
 

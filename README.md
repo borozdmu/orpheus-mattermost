@@ -17,7 +17,9 @@ agents, and publishes progress, answers, and output files.
 The connector has no local database: Orpheus records accepted inputs and execution
 history, Mattermost stores source posts and delivery receipts, and AgentBox keeps
 workspace files. WebSocket and SSE events accelerate reconciliation; REST replay
-restores work after disconnects and restarts.
+restores work after disconnects and restarts. When a protected workflow changes its access
+projection, replay skips missing posts from completed runs under the retired
+projection and continues processing the thread. Existing delivery receipts stay intact.
 
 The connector sends each rendered Mattermost post as a separate item in `messages`.
 Its [front matter](docs/CONFIGURATION.md#message-context) includes the author's
