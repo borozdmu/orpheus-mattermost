@@ -52,7 +52,13 @@ There are no configured `source_id`, `expected_bot_id`, or mention aliases.
 
 Workflows using the same connection share routing. Different bots or servers can
 have independent generic workflows and DM owners. Use one `token_env` reference
-for workflows sharing a bot. Changing URL or bot identity creates a different
+for workflows sharing a bot. To enable tools in a particular direct message,
+assign its actual Mattermost channel ID to a signed corporate workflow with
+`direct_messages: true`, matching `agent_id` and `scope_context.agent_id`, and
+`verify_account_cards: true`. The connector checks the participants through its
+usual signed assignment. Other DMs keep their ordinary conversation workflow.
+A DM workflow without signed access or ordinary admission requires exclusive
+ownership of DMs on its connection. Changing URL or bot identity creates a different
 source; finish the old source's work before switching. Rename the bot with care:
 mentions are matched against its current username, including REST replay.
 
@@ -146,7 +152,7 @@ semantic setting.
 | `services` | `[]` | Unique catalog codes passed as `configuration.sandbox.services` to the agent session |
 | `env_from` | `[]` | Worker ENV names passed as `configuration.sandbox.env_from` to the agent session |
 | `include_ids`, `exclude_ids` | `[]` | Specialized workflows reserve their channels ahead of a generic workflow; they do not opt in to private or group channels |
-| `direct_messages` | `false` | One DM owner; messages need no mention |
+| `direct_messages` | `false` | Routes direct messages without a mention. A signed agent workflow can own explicit DMs alongside the ordinary conversation fallback. |
 | `private_channels`, `group_messages` | `false` | Explicit opt-in for private/group channels |
 | `start_on_mention` | `true` | Require a mention to start a new channel thread |
 | `trigger_bot_ids` | `[]` | Allow listed external bots/webhooks; the connector's bot is always excluded |

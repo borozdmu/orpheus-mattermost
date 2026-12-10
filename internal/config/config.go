@@ -263,7 +263,6 @@ func (c *Config) validate() error {
 		return errors.New("at least one workflow is required")
 	}
 	ids := map[string]bool{}
-	dm := map[Endpoint]bool{}
 	for i := range c.Workflows {
 		w := &c.Workflows[i]
 		if w.TranscribeVoice && (w.Access.LocalPolicy() || c.Transcription.URL == "") {
@@ -322,12 +321,6 @@ func (c *Config) validate() error {
 			return fmt.Errorf("workflow %s: reconcile_from must be fixed RFC3339 UTC", w.ID)
 		}
 		w.Since = since
-		if w.DirectMessages {
-			if dm[w.Mattermost] {
-				return errors.New("multiple DM workflows")
-			}
-			dm[w.Mattermost] = true
-		}
 		for _, list := range [][]string{w.IncludeIDs, w.ExcludeIDs, w.TriggerBotIDs} {
 			for _, id := range list {
 				if !ValidID(id) {
@@ -470,6 +463,9 @@ func (c *Config) validate() error {
 			if w.Mattermost != other.Mattermost {
 				continue
 			}
+			if w.DirectMessages && other.DirectMessages && (!w.scopedDirectRoute() || !other.scopedDirectRoute()) {
+				return errors.New("direct message workflows must have disjoint signed routes or an ordinary fallback")
+			}
 			if len(w.IncludeIDs) == 0 && len(other.IncludeIDs) == 0 {
 				return errors.New("multiple generic workflows")
 			}
@@ -482,6 +478,28 @@ func (c *Config) validate() error {
 	}
 	return nil
 }
+
+// An ordinary conversation yields to an explicit channel owner in Route.
+// A legacy DM owner ignores channel filters and must remain the only DM owner.
+func (w Workflow) scopedDirectRoute() bool {
+	if w.OrdinaryUse() {
+		return true
+	}
+	if w.AgentID == "" || len(w.IncludeIDs) == 0 {
+		return false
+	}
+	for _, chat := range w.IncludeIDs {
+		if w.ChatAccess[chat].Deny {
+			continue
+		}
+		selected, err := w.ForChat(chat)
+		if err != nil || selected.Access == nil || selected.Access.LocalPolicy() || !selected.Access.VerifyAccountCards || selected.Access.ScopeContext["agent_id"] != w.AgentID {
+			return false
+		}
+	}
+	return true
+}
+
 func (c Config) Route(channelID, kind string) (*Workflow, error) {
 	var selected *Workflow
 	specialized := false
