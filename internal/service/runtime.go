@@ -125,20 +125,21 @@ func (r *Runtime) event(event mattermost.Event) {
 	}
 	key := conversation.Key{Source: r.Engine.SourceID, Workflow: w.ID, Channel: ch.ID, Root: p.Root()}
 	// Passive posts only need immediate work in an already observed thread.
-	if r.jobs[key] == nil && r.active[key] == 0 && !event.Deleted && !candidate(p, ch, *w, r.Engine.Bot) {
+	if r.jobs[key] == nil && r.active[key] == 0 && !event.Deleted && !candidate(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) {
 		return
 	}
 	r.enqueue(key, *w)
 	r.notify()
 }
-func candidate(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User) bool {
+func candidate(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User, autoContinueFrom time.Time) bool {
 	if p.DeleteAt != 0 || p.UserID == bot.ID || w.Access.ReceiveOnly(p.UserID) || strings.HasPrefix(p.Type, "system_") || p.CreateAt < w.Since.UnixMilli() {
 		return false
 	}
 	if strings.TrimSpace(p.Message) == "" && len(p.FileIDs) == 0 {
 		return false
 	}
-	return ch.Type == "D" || !*w.StartOnMention || conversation.Mention(p.Message, []string{bot.Username})
+	return ch.Type == "D" || !*w.StartOnMention || conversation.AddressesBot(p.Message, w, bot.Username) ||
+		conversation.AutoContinueCandidate(p, ch, w, bot, autoContinueFrom)
 }
 func (r *Runtime) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -171,7 +172,7 @@ func (r *Runtime) Handler() http.Handler {
 	return mux
 }
 func reloadCompatible(a, b config.Config) bool {
-	return config.ValidateStateRefs(b.Workflows) == nil && config.SameStateRefs(a.Workflows, b.Workflows) && a.KeepUnroutedPrivateMemberships == b.KeepUnroutedPrivateMemberships && a.Transcription == b.Transcription && a.Orpheus == b.Orpheus && a.AgentBoxAPIURL == b.AgentBoxAPIURL && a.Listen == b.Listen && a.HTTPTimeout == b.HTTPTimeout && a.MaxRequestBytes == b.MaxRequestBytes
+	return config.ValidateStateRefs(b.Workflows) == nil && config.SameStateRefs(a.Workflows, b.Workflows) && a.KeepUnroutedPrivateMemberships == b.KeepUnroutedPrivateMemberships && a.Transcription == b.Transcription && a.Orpheus == b.Orpheus && a.AgentBoxAPIURL == b.AgentBoxAPIURL && a.AutoContinueFrom.Equal(b.AutoContinueFrom) && a.Listen == b.Listen && a.HTTPTimeout == b.HTTPTimeout && a.MaxRequestBytes == b.MaxRequestBytes
 }
 func errorClass(err error) string {
 	switch {
@@ -646,7 +647,7 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 		triggers := map[string]bool{}
 		for _, p := range posts {
 			versions[p.Root()] = append(versions[p.Root()], conversation.PostVersion(p))
-			if candidate(p, ch, *w, r.Engine.Bot) {
+			if candidate(p, ch, *w, r.Engine.Bot, cfg.AutoContinueFrom) {
 				triggers[p.Root()] = true
 			}
 		}

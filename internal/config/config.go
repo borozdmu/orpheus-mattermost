@@ -65,38 +65,40 @@ type Workflow struct {
 
 	AdmissionCheckpoint *AdmissionCheckpoint `yaml:"admission_checkpoint" json:"admission_checkpoint,omitzero"`
 
-	Access                *Access   `yaml:"access_context" json:"access_context,omitzero"`
-	Mattermost            Endpoint  `yaml:"mattermost"`
-	ID                    string    `yaml:"id"`
-	Revision              string    `yaml:"revision"`
-	ReconcileFrom         string    `yaml:"reconcile_from"`
-	Profile               string    `yaml:"profile"`
-	SandboxTemplate       string    `yaml:"sandbox_template"`
-	EnvFrom               []string  `yaml:"env_from" json:"env_from,omitzero"`
-	Services              []string  `yaml:"services" json:"services,omitzero"`
-	StartOnMention        *bool     `yaml:"start_on_mention"`
-	DirectMessages        bool      `yaml:"direct_messages"`
-	PrivateChannels       bool      `yaml:"private_channels"`
-	GroupMessages         bool      `yaml:"group_messages"`
-	SendCommentary        *bool     `yaml:"send_commentary_messages"`
-	Draining              bool      `yaml:"draining"`
-	IncludeIDs            []string  `yaml:"include_ids"`
-	ExcludeIDs            []string  `yaml:"exclude_ids"`
-	TriggerBotIDs         []string  `yaml:"trigger_bot_ids"`
-	MessageBatchWindow    Duration  `yaml:"message_batch_window"`
-	PollInterval          Duration  `yaml:"poll_interval"`
-	FullReconcileInterval Duration  `yaml:"full_reconcile_interval"`
-	MaxConcurrentRuns     int       `yaml:"max_concurrent_runs"`
-	RunTimeoutSeconds     int       `yaml:"run_timeout_seconds"`
-	HookTimeoutSeconds    int       `yaml:"hook_timeout_seconds"`
-	MaxSessionTokens      int64     `yaml:"max_session_tokens"`
-	MaxPostChars          int       `yaml:"max_post_chars"`
-	InitialContextTokens  int       `yaml:"initial_context_token_budget"`
-	Files                 Files     `yaml:"files"`
-	Links                 Links     `yaml:"link_expansion"`
-	Instructions          string    `yaml:"-"`
-	Since                 time.Time `yaml:"-"`
-	EffectiveRevision     string    `yaml:"-"`
+	Access                         *Access   `yaml:"access_context" json:"access_context,omitzero"`
+	Mattermost                     Endpoint  `yaml:"mattermost"`
+	ID                             string    `yaml:"id"`
+	Revision                       string    `yaml:"revision"`
+	ReconcileFrom                  string    `yaml:"reconcile_from"`
+	Profile                        string    `yaml:"profile"`
+	SandboxTemplate                string    `yaml:"sandbox_template"`
+	EnvFrom                        []string  `yaml:"env_from" json:"env_from,omitzero"`
+	Services                       []string  `yaml:"services" json:"services,omitzero"`
+	StartOnMention                 *bool     `yaml:"start_on_mention"`
+	AutoContinueSingleHumanThreads *bool     `yaml:"auto_continue_single_human_threads" json:"-"`
+	DirectMessages                 bool      `yaml:"direct_messages"`
+	PrivateChannels                bool      `yaml:"private_channels"`
+	GroupMessages                  bool      `yaml:"group_messages"`
+	SendCommentary                 *bool     `yaml:"send_commentary_messages"`
+	Draining                       bool      `yaml:"draining"`
+	IncludeIDs                     []string  `yaml:"include_ids"`
+	ExcludeIDs                     []string  `yaml:"exclude_ids"`
+	TriggerBotIDs                  []string  `yaml:"trigger_bot_ids"`
+	MessageBatchWindow             Duration  `yaml:"message_batch_window"`
+	PollInterval                   Duration  `yaml:"poll_interval"`
+	FullReconcileInterval          Duration  `yaml:"full_reconcile_interval"`
+	MaxConcurrentRuns              int       `yaml:"max_concurrent_runs"`
+	RunTimeoutSeconds              int       `yaml:"run_timeout_seconds"`
+	HookTimeoutSeconds             int       `yaml:"hook_timeout_seconds"`
+	MaxSessionTokens               int64     `yaml:"max_session_tokens"`
+	MaxPostChars                   int       `yaml:"max_post_chars"`
+	InitialContextTokens           int       `yaml:"initial_context_token_budget"`
+	Files                          Files     `yaml:"files"`
+	Links                          Links     `yaml:"link_expansion"`
+	Instructions                   string    `yaml:"-"`
+	Since                          time.Time `yaml:"-"`
+	EffectiveRevision              string    `yaml:"-"`
+	triggerNames                   triggerNameMatcher
 }
 
 func (w Workflow) OrdinaryUse() bool { return w.Access != nil && w.Access.OrdinaryAgentUse }
@@ -115,6 +117,7 @@ type Config struct {
 	MaxRequestBytes    int
 	MaxParallelThreads int
 	HTTPTimeout        Duration
+	AutoContinueFrom   time.Time
 }
 
 var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
@@ -176,6 +179,12 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, errors.New("MATTERMOST_ACCESS_NOTICES_FROM must be an RFC3339 timestamp")
 		}
 	}
+	if raw := value("AUTO_CONTINUE_FROM", ""); raw != "" {
+		cfg.AutoContinueFrom, err = time.Parse(time.RFC3339, raw)
+		if err != nil || cfg.AutoContinueFrom.Location() != time.UTC {
+			return Config{}, errors.New("AUTO_CONTINUE_FROM must be fixed RFC3339 UTC")
+		}
+	}
 	cfg.Transcription, err = loadTranscription(func(key string) string { return value(key, "") })
 	if err != nil {
 		return Config{}, err
@@ -218,16 +227,26 @@ func parseWorkflow(raw []byte) (Workflow, error) {
 		if strings.TrimSpace(lines[i]) != "---" {
 			continue
 		}
-		var w Workflow
+		var front struct {
+			Workflow         `yaml:",inline"`
+			TriggerNames     yaml.Node `yaml:"trigger_names"`
+			TriggerNameRegex yaml.Node `yaml:"trigger_name_regex"`
+		}
 		decoder := yaml.NewDecoder(strings.NewReader(strings.Join(lines[1:i], "\n")))
 		decoder.KnownFields(true)
-		if err := decoder.Decode(&w); err != nil {
+		if err := decoder.Decode(&front); err != nil {
 			// Do not include YAML values: malformed deployment files can contain secrets.
 			return Workflow{}, errors.New("invalid YAML front matter (unknown field, duplicate key or invalid type)")
 		}
 		var extra any
 		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 			return Workflow{}, errors.New("front matter must contain exactly one YAML document")
+		}
+		w := front.Workflow
+		var err error
+		w.triggerNames, err = parseTriggerNames(front.TriggerNames, front.TriggerNameRegex)
+		if err != nil {
+			return Workflow{}, err
 		}
 		w.Instructions = strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
 		return w, nil
@@ -330,6 +349,12 @@ func (c *Config) validate() error {
 		}
 		if w.StartOnMention == nil {
 			w.StartOnMention = new(true)
+		}
+		if w.AutoContinueSingleHumanThreads == nil {
+			w.AutoContinueSingleHumanThreads = new(false)
+		}
+		if *w.AutoContinueSingleHumanThreads && c.AutoContinueFrom.IsZero() {
+			return fmt.Errorf("workflow %s: AUTO_CONTINUE_FROM is required when auto_continue_single_human_threads is enabled", w.ID)
 		}
 		if w.SendCommentary == nil {
 			w.SendCommentary = new(true)
@@ -445,6 +470,7 @@ func (c *Config) validate() error {
 		semantic.ExcludeIDs = nil
 		semantic.TriggerBotIDs = nil
 		semantic.StartOnMention = nil
+		semantic.AutoContinueSingleHumanThreads = nil
 		semantic.DirectMessages = false
 		semantic.PrivateChannels = false
 		semantic.GroupMessages = false
