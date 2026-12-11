@@ -650,6 +650,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		return err
 	}
 	builder := conversation.Builder{Source: e.MM, Config: e.Config, Workflow: w, Bot: e.Bot}
+	if w.AutoContinueSingleHumanThreads != nil && *w.AutoContinueSingleHumanThreads {
+		builder.ThreadPosts = p.Posts
+		builder.FirstAnswerAt, err = p.FirstAnswerAt(ctx, snapshot)
+		if err != nil {
+			return err
+		}
+	}
 	var runContract conversation.Envelope
 	if w.Access != nil {
 		if !protectedChannelType(w, channel.Type) || w.Access.BotID != e.Bot.ID {

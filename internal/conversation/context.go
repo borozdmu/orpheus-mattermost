@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -101,12 +102,14 @@ type ContextSource interface {
 	Files(context.Context, string) ([]mattermost.FileInfo, error)
 }
 type Builder struct {
-	TriggerOnly  bool
-	ContextStart *ContextStart
-	Source       ContextSource
-	Config       config.Config
-	Workflow     config.Workflow
-	Bot          mattermost.User
+	TriggerOnly   bool
+	ContextStart  *ContextStart
+	Source        ContextSource
+	Config        config.Config
+	Workflow      config.Workflow
+	Bot           mattermost.User
+	ThreadPosts   []mattermost.Post
+	FirstAnswerAt time.Time
 }
 
 type postAuthor struct {
@@ -146,7 +149,7 @@ func (b Builder) Trigger(p mattermost.Post, channel mattermost.Channel, existing
 	if !existing && !*b.Workflow.StartOnMention {
 		return true
 	}
-	return Mention(p.Message, []string{b.Bot.Username})
+	return AddressesBot(p.Message, b.Workflow, b.Bot.Username)
 }
 
 var linkPattern = regexp.MustCompile(`https?://[^\s<>\[\]"']+`)
@@ -283,25 +286,45 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 	}
 	existing := len(snapshot.Sessions) > 0
 	users := map[string]mattermost.User{}
+	userFor := func(id string) (mattermost.User, error) {
+		if u, ok := users[id]; ok {
+			return u, nil
+		}
+		u, err := b.Source.User(ctx, id)
+		if err == nil {
+			users[id] = u
+		}
+		return u, err
+	}
+	var threadHuman func() (string, error)
+	if existing && !b.FirstAnswerAt.IsZero() {
+		threadHuman = sync.OnceValues(func() (string, error) {
+			return singleHumanAuthor(b.ThreadPosts, b.Bot.ID, userFor)
+		})
+	}
 	var candidates []mattermost.Post
 	pendingTriggers := map[string]bool{}
 	for _, p := range posts {
 		if p.DeleteAt != 0 || p.UserID == b.Bot.ID || strings.HasPrefix(p.Type, "system_") || p.CreateAt < b.Workflow.Since.UnixMilli() || known[p.ID] {
 			continue
 		}
-		u, ok := users[p.UserID]
-		if !ok {
-			var err error
-			u, err = b.Source.User(ctx, p.UserID)
+		u, err := userFor(p.UserID)
+		if err != nil {
+			return Envelope{}, nil, err
+		}
+		if b.Workflow.Access != nil && (u.ID != p.UserID || u.DeleteAt != 0) {
+			return Envelope{}, nil, fmt.Errorf("unconfirmed Mattermost author")
+		}
+		trigger := b.Trigger(p, channel, existing, u)
+		if !trigger && threadHuman != nil && !u.IsBot && p.CreateAt > b.FirstAnswerAt.UnixMilli() &&
+			AutoContinueCandidate(p, channel, b.Workflow, b.Bot, b.Config.AutoContinueFrom) {
+			human, err := threadHuman()
 			if err != nil {
 				return Envelope{}, nil, err
 			}
-			if b.Workflow.Access != nil && (u.ID != p.UserID || u.DeleteAt != 0) {
-				return Envelope{}, nil, fmt.Errorf("unconfirmed Mattermost author")
-			}
-			users[p.UserID] = u
+			trigger = p.UserID == human
 		}
-		if b.Trigger(p, channel, existing, u) {
+		if trigger {
 			if transferred != nil {
 				pendingTriggers[p.ID] = true
 			} else {

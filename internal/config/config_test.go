@@ -96,6 +96,61 @@ func TestMessageBatchWindow(t *testing.T) {
 		})
 	}
 }
+func TestAutoContinueStaysOffUntilAWorkflowEnablesIt(t *testing.T) {
+	cfg, err := example(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseline Workflow
+	for _, w := range cfg.Workflows {
+		if w.AutoContinueSingleHumanThreads == nil || *w.AutoContinueSingleHumanThreads {
+			t.Fatal("continuation enabled without a workflow setting", w.ID)
+		}
+		if w.ID == "assistant" {
+			baseline = w
+		}
+	}
+	dir := t.TempDir()
+	text := strings.Replace(workflowText(t), "revision: \"1\"\n", "revision: \"1\"\nauto_continue_single_human_threads: true\n", 1)
+	writeWorkflow(t, dir, "assistant.md", text)
+	if _, err = example(t, map[string]string{"WORKFLOWS_DIR": dir}); err == nil {
+		t.Fatal("enabled continuation without AUTO_CONTINUE_FROM")
+	}
+	if _, err = example(t, map[string]string{"WORKFLOWS_DIR": dir, "AUTO_CONTINUE_FROM": "2026-12-11T07:00:00+03:00"}); err == nil {
+		t.Fatal("non-UTC cutoff accepted")
+	}
+	enabled, err := example(t, map[string]string{"WORKFLOWS_DIR": dir, "AUTO_CONTINUE_FROM": "2026-12-11T07:00:00Z"})
+	if err != nil || enabled.Workflows[0].AutoContinueSingleHumanThreads == nil || !*enabled.Workflows[0].AutoContinueSingleHumanThreads {
+		t.Fatal("explicit continuation was not accepted", err)
+	}
+	if !enabled.AutoContinueFrom.Equal(time.Date(2026, 12, 11, 7, 0, 0, 0, time.UTC)) {
+		t.Fatal("cutoff was not kept", enabled.AutoContinueFrom)
+	}
+	if baseline.ID != "assistant" || enabled.Workflows[0].EffectiveRevision != baseline.EffectiveRevision {
+		t.Fatal("continuation setting rotated the session")
+	}
+}
+func TestTriggerNamesStayOutOfTheSessionRevision(t *testing.T) {
+	base := workflowText(t)
+	dir := t.TempDir()
+	writeWorkflow(t, dir, "assistant.md", base)
+	plain, err := example(t, map[string]string{"WORKFLOWS_DIR": dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkflow(t, dir, "assistant.md", strings.Replace(base, "profile: default\n", "profile: default\ntrigger_names: [Финн, Финя, Финни, Финсик]\n", 1))
+	named, err := example(t, map[string]string{"WORKFLOWS_DIR": dir})
+	if err != nil || !named.Workflows[0].HasTriggerNames() {
+		t.Fatal("finance names were not accepted", err)
+	}
+	if named.Workflows[0].EffectiveRevision != plain.Workflows[0].EffectiveRevision {
+		t.Fatal("names rotated the session")
+	}
+	writeWorkflow(t, dir, "assistant.md", strings.Replace(base, "profile: default\n", "profile: default\ntrigger_names: [1]\n", 1))
+	if _, err = example(t, map[string]string{"WORKFLOWS_DIR": dir}); err == nil {
+		t.Fatal("non-string name accepted")
+	}
+}
 func TestInvalidEnvironment(t *testing.T) {
 	for _, change := range []map[string]string{
 		{"ORPHEUS_BASE_URL": "https://user:private-token@example.com"},

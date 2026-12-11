@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
@@ -231,22 +232,22 @@ func TestReceiveOnlyBotsDoNotQueueMentionedRequests(t *testing.T) {
 	post := mm.posts[0]
 	for _, id := range []string{registeredBotOne, registeredBotTwo} {
 		post.UserID = id
-		if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}) {
+		if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}, time.Time{}) {
 			t.Fatal("registered receive-only bot queued a request")
 		}
 	}
 	post.UserID = mm.posts[0].UserID
-	if !candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}) {
+	if !candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}, time.Time{}) {
 		t.Fatal("human mention no longer starts work")
 	}
 	post.Message = "ordinary conversation"
-	if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}) {
+	if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}, time.Time{}) {
 		t.Fatal("unmentioned public/private request queued")
 	}
 	w.Access.Peer = &config.PeerRecipient{ID: registeredBotOne, Field: "peer"}
 	w.Access.BotRecipients = nil
 	post.UserID, post.Message = registeredBotOne, "@orpheus fixed peer"
-	if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}) {
+	if candidate(post, mm.channel, w, mattermost.User{ID: mm.bot, Username: "orpheus"}, time.Time{}) {
 		t.Fatal("legacy peer queued a request")
 	}
 }

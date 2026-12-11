@@ -22,6 +22,7 @@ workflow IDs, and overlapping routes are errors.
 | `HTTP_TIMEOUT` | `30s` | API request timeout |
 | `MAX_REQUEST_BYTES` | `1048576` | Orpheus request budget, 4096–1048576 bytes |
 | `MAX_PARALLEL_THREADS` | `8` | Concurrent thread reconciliations per connection, 1–128 |
+| `AUTO_CONTINUE_FROM` | Unset | Fixed UTC RFC3339 time. Required when a workflow enables continuation without a mention. Posts before it do not continue a thread. Changing it requires a process restart. |
 
 API URLs must be absolute HTTP(S) URLs without credentials, query, or fragment.
 Credential-bearing requests do not follow redirects. Helpers receive the
@@ -155,6 +156,9 @@ semantic setting.
 | `direct_messages` | `false` | Routes direct messages without a mention. A signed agent workflow can own explicit DMs alongside the ordinary conversation fallback. |
 | `private_channels`, `group_messages` | `false` | Explicit opt-in for private/group channels |
 | `start_on_mention` | `true` | Require a mention to start a new channel thread |
+| `auto_continue_single_human_threads` | `false` | After a published answer, the sole human author of an open or private thread can continue without a mention. A second human author requires a mention again |
+| `trigger_names` | `[]` | Literal names accepted at the beginning of a post, besides `@username` |
+| `trigger_name_regex` | `""` | Optional case-insensitive expression for a name at the beginning of a post |
 | `trigger_bot_ids` | `[]` | Allow listed external bots/webhooks; the connector's bot is always excluded |
 | `send_commentary_messages` | `true` | Publish completed progress messages before the run finishes |
 | `draining` | `false` | Deliver accepted results without admitting new requests |
@@ -198,7 +202,11 @@ and reload workflows. Rejected input is retried under the new effective revision
 without restarting the connector. Rejection notices are deduplicated by revision,
 reason and input.
 
-Subsequent channel requests require a mention even when `start_on_mention=false`.
+A configured name must start the first line of an opening paragraph, in plain text. It may be followed by a space or by `,`, `:`, `!`, `?` or `…`. A period can follow the name before a space or the end of the line. `finn.example.com` is a hostname, not an address. Names are case-insensitive. `@username` remains an address anywhere the mention rules already allow it.
+
+In an open or private thread, the sole human author can continue without a mention after the bot publishes its first answer, when `auto_continue_single_human_threads` is true. Authors of the root and visible replies count. Bots, webhooks and system posts do not. A progress post does not open this mode. Outside this case, subsequent channel requests require a mention even when `start_on_mention=false`.
+
+Set `AUTO_CONTINUE_FROM` once to the installation time in UTC RFC3339 and keep it stable. Validation requires it whenever a workflow enables continuation.
 Orpheus owns sandbox pauses and expires old paused sandboxes. Budget exhaustion,
 sandbox deletion, lost sandbox/context, and revision changes can replace the
 session on the next request. See [session continuation](CONTINUATION.md).

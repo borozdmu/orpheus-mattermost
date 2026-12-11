@@ -561,3 +561,57 @@ func TestTransferRestoresReferencesAndLaterAnswerWithoutPendingTriggers(t *testi
 		t.Fatal("next trigger lost or context repeated", text.String())
 	}
 }
+
+func TestSingleHumanContinuesOpenAndPrivateThreadsWithoutMention(t *testing.T) {
+	b, key, source := builder(t)
+	enabled := true
+	b.Workflow.AutoContinueSingleHumanThreads = &enabled
+	b.Config.AutoContinueFrom = time.UnixMilli(0).UTC()
+	b.FirstAnswerAt = time.UnixMilli(2000)
+	human, other, botUser := id(3), id(4), id(7)
+	source.users[human] = mattermost.User{ID: human, Username: "nata"}
+	source.users[other] = mattermost.User{ID: other, Username: "other"}
+	source.users[botUser] = mattermost.User{ID: botUser, Username: "helper", IsBot: true}
+	root := mattermost.Post{ID: key.Root, ChannelID: key.Channel, UserID: human, CreateAt: 1000, Message: "@orpheus start"}
+	botPost := mattermost.Post{ID: id(8), RootID: key.Root, ChannelID: key.Channel, UserID: botUser, CreateAt: 1500, Message: "status"}
+	reply := mattermost.Post{ID: id(5), RootID: key.Root, ChannelID: key.Channel, UserID: human, CreateAt: 3000, Message: "продолжи"}
+	snapshot := Snapshot{Sessions: []Session{{ID: "session"}}}
+	for _, kind := range []string{"O", "P"} {
+		b.ThreadPosts = []mattermost.Post{root, botPost, reply}
+		env, _, err := b.BuildMessages(t.Context(), key, mattermost.Channel{ID: key.Channel, Type: kind}, []mattermost.Post{reply}, snapshot, false, time.Unix(10, 0))
+		if err != nil || len(env.TriggerIDs) != 1 || env.TriggerIDs[0] != reply.ID {
+			t.Fatalf("channel %s follow-up was not accepted: %v %v", kind, env.TriggerIDs, err)
+		}
+	}
+	second := mattermost.Post{ID: id(6), RootID: key.Root, ChannelID: key.Channel, UserID: other, CreateAt: 2500, Message: "я тоже"}
+	b.ThreadPosts = []mattermost.Post{root, second, reply}
+	env, _, err := b.BuildMessages(t.Context(), key, mattermost.Channel{ID: key.Channel, Type: "P"}, []mattermost.Post{reply}, snapshot, false, time.Unix(10, 0))
+	if err != nil || len(env.TriggerIDs) != 0 {
+		t.Fatal("second human continued without a mention", env.TriggerIDs, err)
+	}
+	mentioned := reply
+	mentioned.ID = id(9)
+	mentioned.Message = "@orpheus продолжи"
+	mentioned.CreateAt = 3500
+	env, _, err = b.BuildMessages(t.Context(), key, mattermost.Channel{ID: key.Channel, Type: "P"}, []mattermost.Post{mentioned}, snapshot, false, time.Unix(10, 0))
+	if err != nil || len(env.TriggerIDs) != 1 || env.TriggerIDs[0] != mentioned.ID {
+		t.Fatal("explicit mention stopped working", env.TriggerIDs, err)
+	}
+	b.ThreadPosts = []mattermost.Post{root, reply}
+	env, _, err = b.BuildMessages(t.Context(), key, mattermost.Channel{ID: key.Channel, Type: "G"}, []mattermost.Post{reply}, snapshot, false, time.Unix(10, 0))
+	if err != nil || len(env.TriggerIDs) != 0 {
+		t.Fatal("group thread continued without a mention", env.TriggerIDs, err)
+	}
+	b.Config.AutoContinueFrom = time.UnixMilli(4000).UTC()
+	env, _, err = b.BuildMessages(t.Context(), key, mattermost.Channel{ID: key.Channel, Type: "P"}, []mattermost.Post{reply}, snapshot, false, time.Unix(10, 0))
+	if err != nil || len(env.TriggerIDs) != 0 {
+		t.Fatal("reply before the cutoff was accepted", env.TriggerIDs, err)
+	}
+	disabled := false
+	b.Workflow.AutoContinueSingleHumanThreads = &disabled
+	b.Config.AutoContinueFrom = time.UnixMilli(0).UTC()
+	env, _, err = b.BuildMessages(t.Context(), key, mattermost.Channel{ID: key.Channel, Type: "P"}, []mattermost.Post{reply}, snapshot, false, time.Unix(10, 0))
+	if err != nil || len(env.TriggerIDs) != 0 {
+		t.Fatal("disabled workflow continued without a mention", env.TriggerIDs, err)
+	}
+}
