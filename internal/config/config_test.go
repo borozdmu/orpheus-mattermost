@@ -453,3 +453,63 @@ func TestOrdinaryUseRoutesVerifiedKindsAndPreservesSpecificOwner(t *testing.T) {
 		t.Fatal("existing protected route was replaced")
 	}
 }
+
+func TestParticipantRouting(t *testing.T) {
+	c, err := example(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := c.Workflows[0]
+	w.AgentID = "assistant"
+	w.ParticipantRouting = true
+	w.Services = []string{"kord"}
+	w.Links.Enabled = new(false)
+	w.StartOnMention = new(true)
+	w.PrivateChannels, w.DirectMessages = true, true
+	w.Access = &Access{Namespace: "mattermost:assistant", BotID: strings.Repeat("b", 26), VerifyAccountCards: true, ScopeContext: map[string]any{"agent_id": w.AgentID, "policy_space_id": "members"}, IdentityProjection: IdentityProjection{ActorField: "actor_user_id", AudienceField: "reader_user_ids"}}
+	c.Workflows = []Workflow{w}
+	if err = c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	room := strings.Repeat("r", 26)
+	for _, kind := range []string{"P", "D"} {
+		v, err := c.Route(room, kind)
+		if err != nil || v == nil || !slices.Equal(v.IncludeIDs, []string{room}) || v.Access == nil || !v.Access.VerifyAccountCards {
+			t.Fatal("unbound", kind, err)
+		}
+		if _, err = v.ForChat(strings.Repeat("x", 26)); err == nil {
+			t.Fatal("rebound channel")
+		}
+	}
+	if v, _ := c.Route(room, "O"); v != nil {
+		t.Fatal("missing team check")
+	}
+	if len(c.Workflows[0].IncludeIDs) != 0 {
+		t.Fatal("modified shared template")
+	}
+	if c.StateWorkflow(w.ID, room) == nil {
+		t.Fatal("recovery lost dynamic route")
+	}
+	for _, edit := range []func(*Workflow){
+		func(v *Workflow) { v.Access = nil },
+		func(v *Workflow) { v.IncludeIDs = []string{room} },
+		func(v *Workflow) { v.AgentID = "other" },
+		func(v *Workflow) { v.ExcludeIDs = []string{room} },
+	} {
+		bad := c
+		bad.Workflows = slices.Clone(c.Workflows)
+		edit(&bad.Workflows[0])
+		if bad.validate() == nil {
+			t.Fatal("unsafe template")
+		}
+	}
+	pinned := w
+	pinned.ID = "migration"
+	pinned.IncludeIDs = []string{room}
+	pinned.ParticipantRouting = false
+	pinned.ChatAccess = map[string]ChatAccess{room: {Deny: true}}
+	c.Workflows = append(c.Workflows, pinned)
+	if v, _ := c.Route(room, "P"); v != nil || c.StateWorkflow(w.ID, room) != nil {
+		t.Fatal("reopened denied channel")
+	}
+}

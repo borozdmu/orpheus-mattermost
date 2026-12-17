@@ -306,3 +306,26 @@ configuration and image before enabling the workflow. A deployment also needs
 its own provider registration and explicit agent-use entitlements. This mode
 does not authorize disclosures from protected sources or actions on behalf of
 the author.
+
+## Participant routing
+
+Set `participant_routing: true` on a corporate bot workflow without
+`include_ids`, `exclude_ids`, `chat_access` or predefined human mappings.
+The workflow needs verified account cards and the agent's audience policy
+space. Keep the existing channel type settings, mention trigger and disabled
+link expansion. Explicit channel settings and denials retain priority.
+
+The receiver binds each request to the actual conversation. It resolves
+the complete current audience through the directory and signs the assignment.
+A public channel needs team-wide visibility and a matching team revision.
+An incomplete membership, an unconfirmed local channel or a failed directory
+lookup blocks the protected run. Recovery keeps the original channel and
+cannot use the generic workflow to reopen a reserved conversation.
+
+For a workflow with `retry_thread_access: true`, an explicit 403
+`service_access_denied` on a new run in a previously accepted thread
+triggers one fresh admission for the same identities, audience and scope.
+On a second refusal, defer the thread notice until two minutes after the
+refresh. This preserves the Finance receiver's existing delay without
+reserving a run slot. First contact, uncertain outcomes, credential
+conflicts, local policies, reports and active runs do not use this retry.

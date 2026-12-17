@@ -81,6 +81,9 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 		return access, denied
 	}
 	subjects := maps.Clone(access.IdentityProjection.Subjects)
+	if subjects == nil {
+		subjects = make(map[string]config.SubjectID, len(humans))
+	}
 	for _, id := range humans {
 		uid := response.Result[id]
 		if uid <= 0 {

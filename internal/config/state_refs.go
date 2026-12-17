@@ -77,6 +77,16 @@ func (c Config) StateWorkflows() []Workflow {
 func (c Config) StateWorkflow(id, chat string) *Workflow {
 	for _, w := range c.StateWorkflows() {
 		if w.ID == id && (len(w.IncludeIDs) == 0 || slices.Contains(w.IncludeIDs, chat)) && !slices.Contains(w.ExcludeIDs, chat) {
+			if w.ParticipantRouting {
+				if slices.ContainsFunc(c.Workflows, func(other Workflow) bool { return slices.Contains(other.IncludeIDs, chat) }) {
+					return nil
+				}
+				resolved, err := w.ForChat(chat)
+				if err != nil {
+					return nil
+				}
+				return &resolved
+			}
 			return &w
 		}
 	}
