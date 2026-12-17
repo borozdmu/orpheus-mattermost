@@ -14,6 +14,9 @@ import (
 // Access maps confirmed source identities into an integration's service context.
 // The provider owns the meaning of fields and mapped identities.
 type Access struct {
+	// Only a validated corporate participant workflow can start without
+	// account mappings. The directory supplies them for each observed audience.
+	participants         bool
 	OrdinaryAgentUse     bool `yaml:"ordinary_agent_use,omitempty" json:"ordinary_agent_use,omitempty"`
 	VerifyAccountCards   bool `yaml:"verify_account_cards,omitempty" json:"verify_account_cards,omitempty"`
 	LocalProviderContext bool `yaml:"local_provider_context,omitempty" json:"local_provider_context,omitempty"`
@@ -223,7 +226,7 @@ func (a Access) Validate() error {
 	if err != nil || len(raw) > 16<<10 || len(a.ScopeContext) > 64 {
 		return errors.New("invalid static service context")
 	}
-	if len(p.Subjects) == 0 || len(p.Subjects) > 4096 {
+	if !a.participants && len(p.Subjects) == 0 || len(p.Subjects) > 4096 {
 		return errors.New("invalid identity mapping size")
 	}
 	seen := make(map[string]bool, len(p.Subjects))

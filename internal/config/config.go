@@ -51,6 +51,7 @@ type Links struct {
 }
 
 type Workflow struct {
+	ParticipantRouting   bool                  `yaml:"participant_routing" json:"participant_routing,omitzero"`
 	Memory               bool                  `yaml:"memory" json:"memory,omitzero"`
 	MemorySharedServices []string              `yaml:"memory_shared_services" json:"memory_shared_services,omitzero"`
 	MemorySharedRevision string                `yaml:"memory_shared_revision" json:"memory_shared_revision,omitzero"`
@@ -297,6 +298,22 @@ func (c *Config) validate() error {
 			return fmt.Errorf("workflow %d: invalid identity, revision, profile or template", i)
 		}
 		ids[w.ID] = true
+		if w.ParticipantRouting {
+			a := w.Access
+			if len(w.IncludeIDs)+len(w.ExcludeIDs)+len(w.ChatAccess)+len(w.Modes) != 0 ||
+				!namePattern.MatchString(w.AgentID) || a == nil || !a.VerifyAccountCards || a.LocalPolicy() || a.Peer != nil ||
+				a.ScopeContext["agent_id"] != w.AgentID || len(a.ScopeContext) != 2 || len(a.IdentityProjection.Subjects) != 0 ||
+				w.AdmissionCheckpoint != nil || len(w.EnvFrom) != 0 {
+				return errors.New("participant routing requires a verified corporate agent without fixed channels or identities")
+			}
+			if space, ok := a.ScopeContext["policy_space_id"].(string); !ok || space == "" {
+				return errors.New("participant policy space required")
+			}
+			template := *a
+			template.IdentityProjection.Subjects = map[string]SubjectID{}
+			template.participants = true
+			w.Access = &template
+		}
 		if len(w.ChatAccess) > 0 {
 			if w.AgentID == "" || w.Access != nil || len(w.ChatAccess) != len(w.IncludeIDs) {
 				return errors.New("invalid corporate chat registry")
@@ -449,8 +466,9 @@ func (c *Config) validate() error {
 			if a.LocalServices && (a.ChannelOnly || a.Peer == nil || len(w.Services) == 0 || len(w.EnvFrom) != 0 || len(w.TriggerBotIDs) != 0) {
 				return errors.New("local-service workflows require a fixed peer and selected services, without channel-only mode, harness secrets or bot triggers")
 			}
-			if !a.OrdinaryAgentUse && ((!a.ChannelOnly && len(w.Services) == 0) || len(w.IncludeIDs) == 0 || (!w.PrivateChannels && !w.PublicTeamAudience) || w.DirectMessages && w.AgentID == "" || w.GroupMessages || !*w.StartOnMention || *w.Links.Enabled) {
-				return errors.New("protected workflows require services, explicit private channels, mentions and disabled link expansion")
+			hasDestination := w.PrivateChannels || w.PublicTeamAudience || w.ParticipantRouting && w.DirectMessages
+			if !a.OrdinaryAgentUse && ((!a.ChannelOnly && len(w.Services) == 0) || !w.ParticipantRouting && len(w.IncludeIDs) == 0 || !hasDestination || w.DirectMessages && w.AgentID == "" || w.GroupMessages || !*w.StartOnMention || *w.Links.Enabled) {
+				return errors.New("protected workflows require services, a verified audience, mentions and disabled link expansion")
 			}
 		}
 		if err := w.ValidateCheckpoint(); err != nil {
@@ -508,7 +526,7 @@ func (c *Config) validate() error {
 // An ordinary conversation yields to an explicit channel owner in Route.
 // A legacy DM owner ignores channel filters and must remain the only DM owner.
 func (w Workflow) scopedDirectRoute() bool {
-	if w.OrdinaryUse() {
+	if w.OrdinaryUse() || w.ParticipantRouting {
 		return true
 	}
 	if w.AgentID == "" || len(w.IncludeIDs) == 0 {
@@ -550,7 +568,7 @@ func (c Config) Route(channelID, kind string) (*Workflow, error) {
 			w = &resolved
 		}
 		allowed := kind == "O" || kind == "P" && w.PrivateChannels || kind == "G" && w.GroupMessages || kind == "D" && w.DirectMessages
-		if !allowed || w.OrdinaryUse() && kind == "O" && !w.PublicTeamAudience {
+		if !allowed || (w.OrdinaryUse() || w.ParticipantRouting) && kind == "O" && !w.PublicTeamAudience {
 			continue
 		}
 		if (kind != "D" || w.AgentID != "" || w.OrdinaryUse()) && (slices.Contains(w.ExcludeIDs, channelID) || len(w.IncludeIDs) > 0 && !slices.Contains(w.IncludeIDs, channelID) || len(w.IncludeIDs) == 0 && specialized) {
@@ -605,6 +623,13 @@ type ChatAccess struct {
 }
 
 func (w Workflow) ForChat(chat string) (Workflow, error) {
+	if w.ParticipantRouting {
+		if !ValidID(chat) || len(w.IncludeIDs) > 0 && !slices.Contains(w.IncludeIDs, chat) {
+			return Workflow{}, errors.New("invalid participant channel")
+		}
+		w.IncludeIDs = []string{chat}
+		return w, nil
+	}
 	if len(w.ChatAccess) == 0 {
 		return w, nil
 	}

@@ -263,6 +263,9 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	if w.ParticipantRouting && (ch.Shared == nil || ch.Type == "D" && len(audience) != 2) {
+		return nil, time.Time{}, errors.New("unconfirmed participant channel")
+	}
 	if len(audience) == 0 || !slices.Contains(audience, e.Bot.ID) {
 		return nil, time.Time{}, errors.New("bot missing from audience")
 	}
@@ -382,7 +385,7 @@ func (e *Engine) describeAudience(ctx context.Context, w config.Workflow, key co
 }
 
 func protectedChannelType(w config.Workflow, kind string) bool {
-	if w.OrdinaryUse() {
+	if w.OrdinaryUse() || w.ParticipantRouting {
 		return kind == "P" && w.PrivateChannels || kind == "D" && w.DirectMessages || kind == "G" && w.GroupMessages || kind == "O" && w.PublicTeamAudience
 	}
 	return kind == "P" || w.AgentID != "" && (kind == "D" || kind == "O" && w.PublicTeamAudience)
