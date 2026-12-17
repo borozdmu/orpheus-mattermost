@@ -76,6 +76,7 @@ type Workflow struct {
 	EnvFrom                        []string  `yaml:"env_from" json:"env_from,omitzero"`
 	Services                       []string  `yaml:"services" json:"services,omitzero"`
 	StartOnMention                 *bool     `yaml:"start_on_mention"`
+	RetryThreadAccess              bool      `yaml:"retry_thread_access" json:"-"`
 	AutoContinueSingleHumanThreads *bool     `yaml:"auto_continue_single_human_threads" json:"-"`
 	DirectMessages                 bool      `yaml:"direct_messages"`
 	PrivateChannels                bool      `yaml:"private_channels"`

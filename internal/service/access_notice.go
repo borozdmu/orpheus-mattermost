@@ -184,3 +184,16 @@ func (e *Engine) noticeDue(w config.Workflow, p *delivery.Publisher, env convers
 		return post.ChannelID == p.Key.Channel && post.Root() == p.Key.Root && post.DeleteAt == 0 && slices.Contains(env.TriggerIDs, post.ID) && !time.UnixMilli(post.CreateAt).Before(e.noticeStart(w))
 	})
 }
+
+func (e *Engine) finalAccessRefusal(ctx context.Context, key conversation.Key, p pending) error {
+	publisher := &delivery.Publisher{MM: e.MM, Key: key, BotID: e.Bot.ID}
+	if err := publisher.Refresh(ctx); err != nil {
+		return err
+	}
+	actor, authors := triggerAuthors(p)
+	if err := e.accessNotice(ctx, p.Workflow, publisher, p.Envelope, actor, authors, &audienceDenial{code: "service_access_denied"}, ""); err != nil {
+		return err
+	}
+	e.clear(key)
+	return nil
+}

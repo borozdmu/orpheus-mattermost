@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -54,8 +55,11 @@ type Sandbox interface {
 }
 
 type pending struct {
-	reportParent  *acceptedReport
-	VoicePrepared bool
+	priorThreadInput bool
+	accessRetryUntil time.Time
+	accessRefused    bool
+	reportParent     *acceptedReport
+	VoicePrepared    bool
 
 	Channel                   mattermost.Channel
 	TriggerPosts              []mattermost.Post
@@ -614,7 +618,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if frozen.Run != "" && run.Status != "running" {
 					return nil
 				}
-				if frozen.Run == "" && e.Reserve != nil && !e.Reserve(key, w) {
+				if !frozen.accessRefused && frozen.Run == "" && e.Reserve != nil && !e.Reserve(key, w) {
 					return nil
 				}
 				return e.submit(ctx, key, frozen, current, run)
@@ -895,6 +899,10 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			return err
 		}
 	}
+	if w.RetryThreadAccess {
+		triggers, _ := snapshot.Known()
+		frozen.priorThreadInput = len(triggers) > 0
+	}
 	e.set(key, frozen)
 	return e.submit(ctx, key, frozen, current, run)
 }
@@ -903,6 +911,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 const maxAttachmentClarifications = 32
 
 func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, current *conversation.Session, run *conversation.Run) error {
+	if p.accessRefused {
+		if time.Now().Before(p.accessRetryUntil) {
+			return nil
+		}
+		return e.finalAccessRefusal(ctx, key, p)
+	}
 	if a := p.Workflow.Access; a.LocalPolicy() {
 		if err := validateProtectedContext(p.Envelope, p.Workflow); err != nil {
 			return err
@@ -1024,6 +1038,29 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	}
 	if p.Workflow.OrdinaryUse() && err != nil {
 		return err
+	}
+	// Only a definitive refusal of a new run may refresh the admission.
+	// Never change an uncertain submission, a report or an active run.
+	if failure, ok := errors.AsType[*orpheus.Error](err); ok && failure.Status == 403 && failure.Code == "service_access_denied" &&
+		p.Workflow.RetryThreadAccess && p.Workflow.Access != nil && !p.Workflow.Access.LocalPolicy() && p.Run == "" && p.Envelope.Report == nil && p.priorThreadInput {
+		p.accessRefused = true
+		e.set(key, p)
+		if !p.accessRetryUntil.IsZero() {
+			return nil
+		}
+		access, proof, checkErr := e.admission(ctx, p.Workflow, key, p.Envelope, p.TriggerPosts)
+		if prior := p.Envelope.AccessContext; checkErr == nil && prior != nil && prior.Subject == access.Subject && prior.InvocationID == access.InvocationID &&
+			reflect.DeepEqual(prior.ScopeContext, access.ScopeContext) && reflect.DeepEqual(prior.AllowedInputSubjects, access.AllowedInputSubjects) &&
+			reflect.DeepEqual(p.Envelope.AccessProof, proof) {
+			p.accessRefused = false
+			p.Envelope.AccessContext, p.Envelope.AccessProof = access, proof
+			if signErr := corporateAssignment(&p); signErr != nil {
+				return signErr
+			}
+			p.accessRetryUntil = time.Now().Add(2 * time.Minute)
+			e.set(key, p)
+			return e.submit(ctx, key, p, current, run)
+		}
 	}
 	switch code := orpheus.Code(err); code {
 	case "service_access_denied", "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "input_subject_denied", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "unknown_template", "unknown_service":

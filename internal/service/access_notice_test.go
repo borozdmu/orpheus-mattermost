@@ -153,6 +153,7 @@ func TestBlockedResultPostsControlNoticeOnly(t *testing.T) {
 
 func TestCoreRefusalDoesNotIdentifyParticipants(t *testing.T) {
 	e, a, mm, _, key, w := protectedFixture(t)
+	w.RetryThreadAccess = true
 	a.failure = &orpheus.Error{Status: 403, Code: "service_access_denied"}
 	for range 2 {
 		if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
@@ -210,5 +211,44 @@ func TestNoticeResumesAfterLostFirstPart(t *testing.T) {
 	}
 	if count < 2 || len(parts) != count || len(a.attempts) != 0 {
 		t.Fatal("notice was not recovered in full")
+	}
+}
+
+type refuseThread struct{ *accessAPI }
+
+func (a refuseThread) Submit(ctx context.Context, w config.Workflow, env conversation.Envelope, msg []conversation.InputMessage, sid, rid, pred string) (conversation.Accepted, error) {
+	a.failure = &orpheus.Error{Status: 403, Code: "service_access_denied"}
+	return a.accessAPI.Submit(ctx, w, env, msg, sid, rid, pred)
+}
+func TestAcceptedThreadRefreshesOnce(t *testing.T) {
+	e, a, mm, _, key, w := protectedFixture(t)
+	w.RetryThreadAccess = true
+	step := func() {
+		t.Helper()
+		if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step()
+	completeAccessRun(a)
+	appendAccessPost(mm, key, "ssssssssssssssssssssssssss", mm.audience[1], "@orpheus follow-up", 4000)
+	e.API = refuseThread{a}
+	step()
+	e.Reserve = func(conversation.Key, config.Workflow) bool {
+		t.Fatal("refusal reserved execution capacity")
+		return false
+	}
+	step()
+	p, ok := e.get(key)
+	if !ok || !p.accessRefused || len(a.attempts) != 3 || mm.calls != 1 || a.attempts[1].Envelope.Anchor != a.attempts[2].Envelope.Anchor {
+		t.Fatal("expected one refresh without immediate notice", ok, len(a.attempts), mm.calls)
+	}
+	p.accessRetryUntil = time.Now().Add(-time.Second)
+	e.set(key, p)
+	step()
+	e.Reserve = nil
+	step()
+	if len(a.attempts) != 3 || mm.calls != 2 {
+		t.Fatal("expected one delayed refusal", len(a.attempts), mm.calls)
 	}
 }
