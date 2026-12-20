@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -50,15 +51,31 @@ func selectedChatModel(settings map[string]mattermost.ModelSetting, base string,
 	return profile
 }
 
+const unavailableSelection = "Не удалось подтвердить права участников. Настройка модели не изменена."
+
 func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Workflow, channel mattermost.Channel, post mattermost.Post, args []string) (string, error) {
 	user, err := e.MM.User(ctx, post.UserID)
+	if w.ParticipantModels && err != nil {
+		return unavailableSelection, nil //nolint:nilerr // A rejected command is terminal and must not block later posts.
+	}
 	if err != nil {
 		return "", err
 	}
 	if user.ID != post.UserID || user.IsBot || post.EditAt != 0 {
-		return "Команду нужно отправить новым сообщением от администратора чата.", nil
+		return "Отправьте команду новым сообщением.", nil
 	}
-	admin, err := store.ChatAdmin(ctx, channel, user)
+	admin := w.ParticipantModels
+	if admin {
+		if !w.ParticipantRouting || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.ReceiveOnly(post.UserID) || user.DeleteAt != 0 || w.Draining {
+			return unavailableSelection, nil
+		}
+		roster, _, checkErr := e.confirmAudience(ctx, w, conversation.Key{Source: e.SourceID, Workflow: w.ID, Channel: channel.ID, Root: post.Root()})
+		if checkErr != nil || !slices.Contains(roster, post.UserID) {
+			return unavailableSelection, nil //nolint:nilerr // A rejected command is terminal and must not block later posts.
+		}
+	} else {
+		admin, err = store.ChatAdmin(ctx, channel, user)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -83,7 +100,12 @@ func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Work
 		return "Не удалось получить каталог моделей. Повторите команду позже.", nil //nolint:nilerr // Report the catalog outage as a service reply.
 	}
 	current := selectedChatModel(settings, w.Profile, post.CreateAt, post.ID)
-	profile, reply := modelcommand.Select(items, w.Profile, current, args)
+	var profile, reply string
+	if w.ParticipantModels {
+		profile, reply = modelcommand.SelectGPT(items, w.Profile, current, args, 6)
+	} else {
+		profile, reply = modelcommand.Select(items, w.Profile, current, args)
+	}
 	if profile != "" {
 		err = store.SaveModelSetting(ctx, e.Bot.ID, channel.ID, post.ID, mattermost.ModelSetting{Profile: profile, Base: w.Profile, At: post.CreateAt, Reply: reply})
 	}

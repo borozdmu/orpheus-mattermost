@@ -662,3 +662,30 @@ func TestLocalProviderProjectionPinsPeerWithoutProviderField(t *testing.T) {
 		})
 	}
 }
+
+func TestParticipantMigrationDoesNotRepublishRetiredOutput(t *testing.T) {
+	e, a, mm, _, key, w := protectedFixture(t)
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	completeAccessRun(a)
+	s := a.snapshot.Sessions[0]
+	run := s.Runs[0]
+	run.FinalMessageID = "answer"
+	s.Messages = append(s.Messages, conversation.Message{ID: "answer", RunID: run.ID, Role: "assistant", Kind: "answer", Position: 1, Text: "retired answer"})
+	env, err := contract(s, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.EffectiveRevision += ":new"
+	w.ParticipantRouting = true
+	w.HistoryNamespaces = []string{w.ID}
+	w.Since = time.UnixMilli(env.WindowEnd + 1)
+	p := &delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	if err = e.publish(t.Context(), p, s, run, w); err != nil {
+		t.Fatal(err)
+	}
+	if mm.calls != 0 || e.outputQueue[run.ID] {
+		t.Fatal("old answer posted without a receipt")
+	}
+}

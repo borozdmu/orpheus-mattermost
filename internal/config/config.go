@@ -51,7 +51,10 @@ type Links struct {
 }
 
 type Workflow struct {
+	ParticipantTools     []string              `yaml:"participant_tools" json:"participant_tools,omitzero"`
+	ParticipantModels    bool                  `yaml:"participant_models" json:"participant_models,omitzero"`
 	ParticipantRouting   bool                  `yaml:"participant_routing" json:"participant_routing,omitzero"`
+	HistoryNamespaces    []string              `yaml:"history_namespaces" json:"history_namespaces,omitzero"`
 	Memory               bool                  `yaml:"memory" json:"memory,omitzero"`
 	MemorySharedServices []string              `yaml:"memory_shared_services" json:"memory_shared_services,omitzero"`
 	MemorySharedRevision string                `yaml:"memory_shared_revision" json:"memory_shared_revision,omitzero"`
@@ -299,6 +302,14 @@ func (c *Config) validate() error {
 			return fmt.Errorf("workflow %d: invalid identity, revision, profile or template", i)
 		}
 		ids[w.ID] = true
+		for i, tool := range w.ParticipantTools {
+			if !w.ParticipantRouting || !namePattern.MatchString(tool) || slices.Contains(w.Services, tool) || slices.Contains(w.ParticipantTools[:i], tool) {
+				return errors.New("participant tools require a disjoint verified service catalog")
+			}
+		}
+		if w.ParticipantModels && !w.ParticipantRouting {
+			return errors.New("participant models require verified participant routing")
+		}
 		if w.ParticipantRouting {
 			a := w.Access
 			if len(w.IncludeIDs)+len(w.ExcludeIDs)+len(w.ChatAccess)+len(w.Modes) != 0 ||
@@ -479,9 +490,11 @@ func (c *Config) validate() error {
 		semantic := *w
 		semantic.Mattermost = Endpoint{}
 		semantic.EffectiveRevision = ""
+		semantic.HistoryNamespaces = nil
 		semantic.Since = time.Time{}
 		semantic.ReconcileFrom = ""
 		semantic.Draining = false
+		semantic.ParticipantModels = false
 		semantic.PollInterval = 0
 		semantic.FullReconcileInterval = 0
 		semantic.MaxConcurrentRuns = 0

@@ -16,6 +16,12 @@ func ValidateStateRefs(workflows []Workflow) error {
 	}
 	owners := map[string]bool{}
 	for _, w := range workflows {
+		for _, ref := range w.HistoryNamespaces {
+			if !w.ParticipantRouting || !namePattern.MatchString(ref) || roots[ref] || owners[ref] {
+				return errors.New("history_namespaces must identify retired partitions of one participant route")
+			}
+			owners[ref] = true
+		}
 		explicit := false
 		for _, route := range w.ChatAccess {
 			explicit = explicit || route.StateRef != ""
@@ -40,6 +46,9 @@ func SameStateRefs(a, b []Workflow) bool {
 	refs := func(workflows []Workflow) map[[3]string]string {
 		result := map[[3]string]string{}
 		for _, w := range workflows {
+			for _, ref := range w.HistoryNamespaces {
+				result[[3]string{w.ID, w.AgentID, "history:" + ref}] = ref
+			}
 			for chat, route := range w.ChatAccess {
 				if route.StateRef != "" {
 					result[[3]string{w.ID, w.AgentID, chat}] = route.StateRef
@@ -76,7 +85,7 @@ func (c Config) StateWorkflows() []Workflow {
 // StateWorkflow resolves an old namespace only for its configured channel.
 func (c Config) StateWorkflow(id, chat string) *Workflow {
 	for _, w := range c.StateWorkflows() {
-		if w.ID == id && (len(w.IncludeIDs) == 0 || slices.Contains(w.IncludeIDs, chat)) && !slices.Contains(w.ExcludeIDs, chat) {
+		if (w.ID == id || slices.Contains(w.HistoryNamespaces, id)) && (len(w.IncludeIDs) == 0 || slices.Contains(w.IncludeIDs, chat)) && !slices.Contains(w.ExcludeIDs, chat) {
 			if w.ParticipantRouting {
 				if slices.ContainsFunc(c.Workflows, func(other Workflow) bool { return slices.Contains(other.IncludeIDs, chat) }) {
 					return nil
@@ -85,6 +94,7 @@ func (c Config) StateWorkflow(id, chat string) *Workflow {
 				if err != nil {
 					return nil
 				}
+				resolved.ID = id
 				return &resolved
 			}
 			return &w
@@ -106,7 +116,7 @@ func (w Workflow) CapacityKey() string {
 // This lookup returns no route, authority or permission to use old state.
 func (c Config) StateCapacityKey(id, chat string) string {
 	for _, w := range c.Workflows {
-		if w.ID == id {
+		if w.ID == id || slices.Contains(w.HistoryNamespaces, id) {
 			return w.CapacityKey()
 		}
 		if route, ok := w.ChatAccess[chat]; ok && route.StateRef == id {

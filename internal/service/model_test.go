@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	api "github.com/orpheus-agents/orpheus/client"
@@ -93,5 +94,42 @@ func TestAdminCommandReceiptsAndNextThread(t *testing.T) {
 		if len(core.submitted) != 1 || core.submitted[0].Workflow.Profile != want {
 			t.Fatalf("wanted %q, received %+v", want, core.submitted)
 		}
+	}
+}
+
+type verifiedCatalog struct {
+	*accessAPI
+	base string
+}
+
+func (a verifiedCatalog) Profiles(context.Context) ([]api.Profile, error) {
+	return []api.Profile{{Name: a.base + "--five", Model: new("gpt-5.9")}, {Name: a.base + "--six", Model: new("gpt-6.0")}, {Name: a.base + "--new", Model: new("gpt-6.2")}}, nil
+}
+
+func TestParticipantModelsRequireConfirmedAudience(t *testing.T) {
+	corporateDirectory(t)
+	e, core, mm, _, key, w := protectedFixture(t)
+	e.SourceID = key.Source
+	w.ParticipantRouting = true
+	w.ParticipantModels = true
+	w.PrivateChannels = true
+	w.AgentID = "assistant"
+	w.Access.VerifyAccountCards = true
+	w.Access.ScopeContext = map[string]any{"agent_id": "assistant", "policy_space_id": "assistant-test"}
+	mm.channel.Shared = new(false)
+	e.API = verifiedCatalog{core, w.Profile}
+	store := &modelSource{fakeSource: mm.fakeSource, settings: map[string]mattermost.ModelSetting{}}
+	post := mm.posts[0]
+	reply, err := e.modelReply(t.Context(), store, w, mm.channel, post, []string{"gpt-5.9", "default"})
+	if err != nil || store.writes != 0 || strings.Contains(reply, "gpt-5.9") || !strings.Contains(reply, "gpt-6.0") {
+		t.Fatal(reply, err)
+	}
+	_, err = e.modelReply(t.Context(), store, w, mm.channel, post, []string{"gpt-6.0", "default"})
+	if err != nil || store.writes != 1 {
+		t.Fatal(store.writes, err)
+	}
+	mm.fail = true
+	if reply, err = e.modelReply(t.Context(), store, w, mm.channel, post, nil); err != nil || reply != unavailableSelection || store.writes != 1 {
+		t.Fatal("accepted after failed roster check")
 	}
 }

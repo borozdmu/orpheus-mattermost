@@ -193,3 +193,45 @@ func TestDeniedLegacyPartitionStillHoldsAgentCapacity(t *testing.T) {
 		}
 	}
 }
+
+type retiredSessions struct {
+	API
+	retired  string
+	external string
+	conflict bool
+}
+
+func (a *retiredSessions) Sessions(_ context.Context, ns, _ string) ([]conversation.Session, error) {
+	if ns != a.retired && !a.conflict {
+		return nil, nil
+	}
+	return []conversation.Session{{ExternalKey: a.external}, {ExternalKey: "other:channel:x"}}, nil
+}
+func TestParticipantThreadHistoryUsesSourceChannelRoot(t *testing.T) {
+	e, _, _, _, key, w := protectedFixture(t)
+	api := &retiredSessions{retired: key.Namespace(), external: key.External()}
+	e.API = api
+	e.SourceID = key.Source
+	w.ID = "current"
+	w.ParticipantRouting = true
+	w.HistoryNamespaces = []string{key.Workflow}
+	r := &Runtime{Engine: e, cfg: config.Config{Workflows: []config.Workflow{w}}}
+	if err := r.indexHistory(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	current := key
+	current.Workflow = w.ID
+	got, selected := r.historical(current, w)
+	if got != key || selected.ID != key.Workflow || selected.Access != w.Access {
+		t.Fatal("old identity or current permissions lost")
+	}
+	for _, other := range []conversation.Key{{Source: "other", Channel: key.Channel, Root: key.Root, Workflow: w.ID}, {Source: key.Source, Channel: "other", Root: key.Root, Workflow: w.ID}, {Source: key.Source, Channel: key.Channel, Root: "other", Workflow: w.ID}} {
+		if got, _ := r.historical(other, w); got != other {
+			t.Fatal("history crossed thread boundary")
+		}
+	}
+	api.conflict = true
+	if r.indexHistory(t.Context()) == nil {
+		t.Fatal("ambiguous history")
+	}
+}

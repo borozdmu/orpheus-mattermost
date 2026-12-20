@@ -329,3 +329,12 @@ On a second refusal, defer the thread notice until two minutes after the
 refresh. This preserves the Finance receiver's existing delay without
 reserving a run slot. First contact, uncertain outcomes, credential
 conflicts, local policies, reports and active runs do not use this retry.
+
+With `participant_models: true` on a participant route, a verified member
+may use `@bot /model` or send `/model` in a direct message. The receiver
+checks the entire current audience before showing or changing a selection.
+The GPT catalog starts at version 6.0. Existing threads retain their profiles.
+
+### История при объединении сценариев
+
+В `history_namespaces` общего сценария с `participant_routing` можно перечислить прежние имена сценариев этого бота. Приёмник ищет сохранённые диалоги по идентификатору источника и чата. В Mattermost он учитывает и корень ветки. Новые разговоры получают текущее имя. Прежнее имя сохраняет связь с историей. Состав участников и доступ к инструментам определяются заново. Изменение набора имён требует перезапуска после завершения активных задач и сверки очередей.
