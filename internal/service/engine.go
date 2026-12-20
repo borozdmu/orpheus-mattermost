@@ -188,7 +188,14 @@ func hookOutput(s conversation.Session, r conversation.Run, env conversation.Env
 	return attachments.Output{}, errors.New("export result unknown")
 }
 func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversation.Session, r conversation.Run, w config.Workflow) (result error) {
-	if env, err := contract(s, r); err == nil && env.Report != nil {
+	env, err := contract(s, r)
+	if err == nil && env.Report != nil {
+		return nil
+	}
+	// The retired receiver was drained through Since. Its terminal outputs
+	// remain history even if somebody deleted the original post or receipt.
+	if err == nil && w.ParticipantRouting && len(w.HistoryNamespaces) > 0 && r.Terminal() &&
+		env.Key() == p.Key && env.Revision != w.EffectiveRevision && env.WindowEnd < w.Since.UnixMilli() {
 		return nil
 	}
 	defer func() {
@@ -203,7 +210,6 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			delete(e.outputQueue, r.ID)
 		}
 	}()
-	env, err := contract(s, r)
 	if err != nil {
 		return err
 	}
