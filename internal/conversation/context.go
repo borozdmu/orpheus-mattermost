@@ -625,15 +625,11 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			if transferred != nil {
 				messages = append(messages, transferred.messages...)
 			}
-			encoded, err := json.Marshal(struct {
-				Messages []InputMessage `json:"messages"`
-				Metadata Envelope       `json:"metadata"`
-			}{Messages: messages, Metadata: e})
+			fits, err := FitsInput(messages, e, b.Config.MaxRequestBytes)
 			if err != nil {
 				return Envelope{}, nil, err
 			}
-			request, _ := json.Marshal(e.Request)
-			if len(messages) <= maxInputMessages && len(encoded) < b.Config.MaxRequestBytes*3/4 && len(request) < 60<<10 {
+			if fits {
 				return e, messages, nil
 			}
 			if budget > 0 {
@@ -690,4 +686,18 @@ func PostVersion(p mattermost.Post) Version {
 		Attachments json.RawMessage
 	}{p.Message, p.FileIDs, p.Props["attachments"]}
 	return Version{p.ID, p.EditAt, attachments.ObjectHash(content)}
+}
+
+// FitsInput applies the same request and environment budgets during initial
+// construction and when the connector adds a historical file reference.
+func FitsInput(messages []InputMessage, e Envelope, maxBytes int) (bool, error) {
+	encoded, err := json.Marshal(struct {
+		Messages []InputMessage `json:"messages"`
+		Metadata Envelope       `json:"metadata"`
+	}{Messages: messages, Metadata: e})
+	if err != nil {
+		return false, err
+	}
+	request, _ := json.Marshal(e.Request)
+	return len(messages) <= maxInputMessages && len(encoded) < maxBytes*3/4 && len(request) < 60<<10, nil
 }

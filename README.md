@@ -338,3 +338,5 @@ The GPT catalog starts at version 6.0. Existing threads retain their profiles.
 ### История при объединении сценариев
 
 В `history_namespaces` общего сценария с `participant_routing` можно перечислить прежние имена сценариев этого бота. Приёмник ищет сохранённые диалоги по идентификатору источника и чата. В Mattermost он учитывает и корень ветки. Новые разговоры получают текущее имя. Прежнее имя сохраняет связь с историей. Состав участников и доступ к инструментам определяются заново. Изменение набора имён требует перезапуска после завершения активных задач и сверки очередей.
+
+`history_file_policy` identifies the retired policy space and its card verification flag. In a private channel, a fresh participant session can recover delivered trigger files from the same thread before the cutover. The connector matches the old identity digest against current directory bindings, checks the audience, tools and original post version, and uses the normal file download path. It never imports an old sandbox index or replays the old request.

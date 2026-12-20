@@ -50,7 +50,13 @@ type Links struct {
 	MaxPosts int   `yaml:"max_posts"`
 }
 
+type HistoryFilePolicy struct {
+	PolicySpace   string `yaml:"policy_space_id" json:"policy_space_id"`
+	VerifiedCards bool   `yaml:"verify_account_cards" json:"verify_account_cards"`
+}
+
 type Workflow struct {
+	HistoryFilePolicy    *HistoryFilePolicy    `yaml:"history_file_policy" json:"history_file_policy,omitzero"`
 	ParticipantTools     []string              `yaml:"participant_tools" json:"participant_tools,omitzero"`
 	ParticipantModels    bool                  `yaml:"participant_models" json:"participant_models,omitzero"`
 	ParticipantRouting   bool                  `yaml:"participant_routing" json:"participant_routing,omitzero"`
