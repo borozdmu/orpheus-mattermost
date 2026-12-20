@@ -142,10 +142,22 @@ func validateProtectedContext(env conversation.Envelope, w config.Workflow) erro
 	if err != nil {
 		return err
 	}
+	binding := *w.Access
 	if digest != proof.ProjectionDigest {
-		return errProjectionChanged
+		// Only accept a retired static projection if the live directory can
+		// reproduce its exact digest. Never trust a historical subject mapping.
+		if !w.ParticipantRouting || !binding.VerifyAccountCards || !slices.Contains(w.HistoryNamespaces, w.ID) || len(binding.IdentityProjection.Subjects) != 0 {
+			return errProjectionChanged
+		}
+		binding, err = resolveLiveHumans(context.Background(), binding, proof.AudienceSubjects)
+		if err != nil {
+			return err
+		}
+		if !matchesPriorProjection(binding, proof.AudienceSubjects, proof.ProjectionDigest) {
+			return errProjectionChanged
+		}
 	}
-	scope, allowed, err := projectAccess(*w.Access, proof.AudienceSubjects, a.Subject.ID)
+	scope, allowed, err := projectAccess(binding, proof.AudienceSubjects, a.Subject.ID)
 	if err != nil {
 		return err
 	}

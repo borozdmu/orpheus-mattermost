@@ -39,6 +39,18 @@ func TestLiveDirectoryProjectsCurrentMembers(t *testing.T) {
 	t.Setenv("ORPHEUS_ACCOUNT_DIRECTORY_URL", srv.URL)
 	t.Setenv("ORPHEUS_ACCOUNT_DIRECTORY_TOKEN", strings.Repeat("k", 32))
 	roster := []string{first, bot, entrant}
+	certified, err := resolveLiveHumans(t.Context(), binding, roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := certified.Digest()
+	if err != nil || !matchesPriorProjection(certified, roster, prior) {
+		t.Fatal("matching historical mapping lost", err)
+	}
+	certified.IdentityProjection.Subjects[entrant] = config.SubjectID("88")
+	if matchesPriorProjection(certified, roster, prior) {
+		t.Fatal("changed user inherited file access")
+	}
 	projected, _, err := projectAccess(binding, roster, entrant)
 	if err != nil || string(projected["readers"]) != "[42,55]" {
 		t.Fatal(projected, err)

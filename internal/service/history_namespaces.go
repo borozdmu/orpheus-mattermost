@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
@@ -46,4 +47,31 @@ func (r *Runtime) historical(key conversation.Key, w config.Workflow) (conversat
 		w.ID = id
 	}
 	return key, w
+}
+
+// An absent registered bot used to be omitted from private bindings. It is
+// never removed from the current access check or from a proof that names it.
+func matchesPriorProjection(binding config.Access, readers []string, want string) bool {
+	if len(binding.IdentityProjection.Subjects) == 0 {
+		return false
+	}
+	digest, err := binding.Digest()
+	if err != nil {
+		return false
+	}
+	if digest == want {
+		return true
+	}
+	if len(binding.BotRecipients) == 0 {
+		return false
+	}
+	for _, b := range binding.BotRecipients {
+		if slices.Contains(readers, b.ID) {
+			return false
+		}
+	}
+	binding.BotRecipients = nil
+	binding.IdentityProjection.BotOwnersField = ""
+	digest, err = binding.Digest()
+	return err == nil && digest == want
 }
