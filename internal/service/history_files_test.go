@@ -1,0 +1,166 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
+
+	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
+
+	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	agentcontract "github.com/orpheus-agents/orpheus/agentcontract"
+)
+
+func TestHistoryFilePolicy(t *testing.T) {
+	for _, tc := range []string{"same", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "other agent", "wrong namespace", "public", "new input first"} {
+		t.Run(tc, func(t *testing.T) {
+			e, a, mm, _, key, w := protectedFixture(t)
+			mm.posts[0].FileIDs = []string{"ffffffffffffffffffffffffff"}
+			w.Access.ScopeContext = map[string]any{"agent_id": "finance", "policy_space_id": "prior"}
+			delete(w.Access.IdentityProjection.Subjects, "nnnnnnnnnnnnnnnnnnnnnnnnnn")
+			if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+				t.Fatal(err)
+			}
+			completeAccessRun(a)
+			old := &a.snapshot.Sessions[0]
+			old.ExternalKey = key.External()
+			old.Services = []string{"kord", "google"}
+			orig := a.attempts[0]
+			if len(orig.Envelope.Request.Files) != 1 {
+				t.Fatal("missing test file")
+			}
+			live := *w.Access
+			live.ScopeContext = map[string]any{"agent_id": "finance", "policy_space_id": "current"}
+			live.VerifyAccountCards = true
+			w.Access = &live
+			w.HistoryFilePolicy = &config.HistoryFilePolicy{PolicySpace: "prior"}
+			w.Services = []string{"kord", "google", "extra"}
+			w.AgentID = "finance"
+			w.EffectiveRevision = "participants"
+			w.ParticipantRouting = true
+			w.HistoryNamespaces = []string{w.ID}
+			w.Since = time.Now().Add(time.Hour)
+			next := pending{Workflow: w, Envelope: conversation.Envelope{Source: key.Source, Workflow: key.Workflow, Channel: key.Channel, Root: key.Root, AccessProof: &conversation.AccessProof{AudienceSubjects: mm.audience, Audience: &agentcontract.Audience{Kind: "exact", Complete: true, ChannelID: key.Channel, ChannelType: "P"}}}}
+			next.Envelope.Request = orig.Envelope.Request
+			next.Envelope.Request.Files = nil
+			next.Envelope.Request.AnchorID = "ssssssssssssssssssssssssss"
+			maxBytes := e.Config.MaxRequestBytes
+			switch tc {
+			case "request budget":
+				maxBytes = 1
+			case "manifest budget":
+				next.Envelope.Request.PreviousIndex = ""
+				next.Envelope.Request.DeliveredBatches = []string{strings.Repeat("x", 60<<10)}
+			case "full":
+				for i := range 128 {
+					next.Envelope.Request.Files = append(next.Envelope.Request.Files, attachments.InputFile{FileID: fmt.Sprintf("%026d", i)})
+				}
+			case "unrelated receipt":
+				other := old.Messages[0]
+				old.Messages[0].Delivery = "pending"
+				env := orig.Envelope
+				env.Kind = "clarification"
+				other.Metadata = testMetadata(env)
+				old.Messages = append(old.Messages, other)
+			case "edited":
+				mm.posts[0].EditAt = 99
+			case "deleted":
+				mm.posts[0].DeleteAt = 99
+			case "different root":
+				mm.posts[0].RootID = "another"
+			case "different audience":
+				next.Envelope.AccessProof.AudienceSubjects = mm.audience[:1]
+			case "reassigned":
+				live.IdentityProjection.Subjects[mm.posts[0].UserID] = config.SubjectID("43")
+			case "removed service":
+				next.Workflow.Services = []string{"kord"}
+			case "undelivered":
+				old.Messages[0].Delivery = "pending"
+			case "before cutover":
+				next.Workflow.Since = time.UnixMilli(orig.Envelope.WindowEnd)
+			case "other policy":
+				next.Workflow.HistoryFilePolicy.PolicySpace = "unrelated"
+			case "not verified":
+				live.VerifyAccountCards = false
+			case "same session":
+				next.Session = old.ID
+			case "other agent":
+				next.Workflow.AgentID = "mark"
+			case "wrong namespace":
+				next.Workflow.HistoryNamespaces = nil
+			case "public":
+				next.Envelope.AccessProof.Audience.ChannelType = "O"
+			case "new input first":
+				next.Envelope.Request.Files = orig.Envelope.Request.Files
+			}
+			for range 2 {
+				restoreThreadFiles(&next, live, a.snapshot, mm.posts, maxBytes)
+			}
+			if tc == "same" && len(next.Envelope.Request.Files) == 1 {
+				checkRestoredDownload(t, next.Envelope.Request)
+			}
+			want := 0
+			if tc == "full" {
+				want = 128
+			}
+			if tc == "same" || tc == "new input first" {
+				want = 1
+			}
+			if len(next.Envelope.Request.Files) != want || next.Envelope.Request.PreviousIndex != "" || len(next.Messages) != 0 || live.ScopeContext["policy_space_id"] != "current" {
+				t.Fatalf("restored %d, want %d", len(next.Envelope.Request.Files), want)
+			}
+		})
+	}
+}
+
+func checkRestoredDownload(t *testing.T, req attachments.Request) {
+	t.Helper()
+	dir := t.TempDir()
+	file := req.Files[0]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer test" {
+			t.Error("unexpected request")
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v4/users/me":
+			_, _ = fmt.Fprintf(w, `{"id":%q}`, req.BotID)
+		case "/api/v4/posts/" + file.PostID:
+			_, _ = fmt.Fprintf(w, `{"id":%q,"channel_id":%q,"file_ids":[%q]}`, file.PostID, req.ChannelID, file.FileID)
+		case "/api/v4/posts/" + file.PostID + "/files/info":
+			_, _ = fmt.Fprintf(w, `[{"id":%q,"post_id":%q,"size":3,"mime_type":"image/png"}]`, file.FileID, file.PostID)
+		case "/api/v4/files/" + file.FileID:
+			_, _ = w.Write([]byte("png"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"ORPHEUS_WORKSPACE_PATH": dir, "ORPHEUS_RUN_ID": uuid.NewString(), "ORPHEUS_SESSION_ID": uuid.NewString(), "MM_INPUT_MANIFEST": string(raw), "MM_BASE_URL": server.URL, "MM_TOKEN_ENV": "MM_TEST_TOKEN", "MM_TEST_TOKEN": "test", "MM_EXPECTED_BOT_ID": req.BotID, "MM_SOURCE_ID": req.SourceID, "MM_CHANNEL_ID": req.ChannelID} {
+		t.Setenv(k, v)
+	}
+	if out, err := exec.CommandContext(t.Context(), "sh", "-c", sandbox.BeforeRun()).CombinedOutput(); err != nil {
+		t.Fatalf("before_run: %v %s", err, out)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, file.Path))
+	if err != nil || string(data) != "png" {
+		t.Fatalf("attachment not restored: %v", err)
+	}
+}

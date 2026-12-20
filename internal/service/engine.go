@@ -153,6 +153,10 @@ func (e *Engine) queued(key conversation.Key, count int) {
 	}
 }
 func contract(s conversation.Session, r conversation.Run) (conversation.Envelope, error) {
+	env, _, err := initialInput(s, r)
+	return env, err
+}
+func initialInput(s conversation.Session, r conversation.Run) (conversation.Envelope, conversation.Message, error) {
 	for _, m := range s.Messages {
 		if m.RunID == r.ID && m.Role == "user" {
 			if !conversation.HasMetadata(m.Metadata) {
@@ -160,14 +164,14 @@ func contract(s conversation.Session, r conversation.Run) (conversation.Envelope
 			}
 			env, err := conversation.Decode(m.Metadata)
 			if err != nil {
-				return env, err
+				return env, m, err
 			}
 			if env.Kind == "initial" {
-				return env, nil
+				return env, m, nil
 			}
 		}
 	}
-	return conversation.Envelope{}, errors.New("run lacks initial input contract")
+	return conversation.Envelope{}, conversation.Message{}, errors.New("run lacks initial input contract")
 }
 func hookOutput(s conversation.Session, r conversation.Run, env conversation.Envelope, bot string) (attachments.Output, error) {
 	if r.AgentStatus == "" {
@@ -840,6 +844,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}
 	}
+	var liveFileAccess config.Access
 	frozen := pending{Workflow: w, Envelope: env, Messages: messages, Predecessor: predecessor}
 	if run != nil {
 		frozen.Session = current.ID
@@ -911,6 +916,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if checkErr != nil {
 					return checkErr
 				}
+				liveFileAccess = resolved
 				proof.ParticipantTools = chosen
 				frozen.Workflow.Services = append(slices.Clone(w.Services), chosen...)
 				if frozen.Session != "" {
@@ -944,6 +950,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if run == nil {
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
+		}
+		if initial && w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
+			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes)
 		}
 		if w.Access != nil && w.Access.ConnectorInput {
 			if frozen.Envelope.Report != nil {
