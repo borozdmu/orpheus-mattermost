@@ -43,6 +43,7 @@ func statePartition(w config.Workflow) string {
 }
 
 type Runtime struct {
+	history                                        map[conversation.Key]string
 	Engine                                         *Engine
 	Logger                                         *slog.Logger
 	Reload                                         <-chan config.Config
@@ -94,8 +95,18 @@ func (r *Runtime) hint(key conversation.Key) {
 	if j := r.jobs[key]; j != nil {
 		j.Dirty = true
 	} else {
-		if w := r.cfg.StateWorkflow(key.Workflow, key.Channel); w != nil {
-			r.enqueue(key, *w)
+		if w := r.cfg.StateWorkflow(key.Workflow, key.Channel); w != nil && !slices.Contains(w.HistoryNamespaces, key.Workflow) {
+			target, selected := r.historical(key, *w)
+			r.enqueue(target, selected)
+		} else if ch, ok := r.channels[key.Channel]; ok {
+			if w, err := r.cfg.Route(ch.ID, ch.Type); err == nil && w != nil {
+				candidate := key
+				candidate.Workflow = w.ID
+				target, selected := r.historical(candidate, *w)
+				if target == key {
+					r.enqueue(key, selected)
+				}
+			}
 		}
 	}
 	r.mu.Unlock()
@@ -124,6 +135,8 @@ func (r *Runtime) event(event mattermost.Event) {
 		return
 	}
 	key := conversation.Key{Source: r.Engine.SourceID, Workflow: w.ID, Channel: ch.ID, Root: p.Root()}
+	key, selected := r.historical(key, *w)
+	w = &selected
 	// Passive posts only need immediate work in an already observed thread.
 	if r.jobs[key] == nil && r.active[key] == 0 && !event.Deleted && !candidate(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) {
 		return
@@ -204,6 +217,9 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 	}
 	r.cfg = r.Engine.Config
+	if err := r.indexHistory(ctx); err != nil {
+		return err
+	}
 	r.Engine.setCorporateConfig(r.cfg)
 	r.wake = make(chan struct{}, 1)
 	r.jobs = map[conversation.Key]*scheduled{}
@@ -324,6 +340,12 @@ func (r *Runtime) Run(ctx context.Context) error {
 			r.running++
 			ch, member := r.channels[key.Channel]
 			owner, _ := r.cfg.Route(ch.ID, ch.Type)
+			if owner != nil {
+				routed := key
+				routed.Workflow = owner.ID
+				_, selected := r.historical(routed, *owner)
+				owner = &selected
+			}
 			inScope := member && owner != nil && owner.ID == key.Workflow
 			w := j.Workflow
 			if inScope {
@@ -571,6 +593,13 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 	r.mu.Unlock()
 	// Register existing sessions before admitting new runs.
 	workflows := append(cfg.StateWorkflows(), retired...)
+	for _, w := range cfg.StateWorkflows() {
+		for _, id := range w.HistoryNamespaces {
+			old := w
+			old.ID = id
+			workflows = append(workflows, old)
+		}
+	}
 	for _, w := range workflows {
 		r.mu.Lock()
 		due := time.Since(r.discovered[statePartition(w)]) >= w.FullReconcileInterval.Value()
@@ -595,6 +624,23 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 			// One old namespace can contain other channels; never attach them to
 			// the current channel's role or authority during migration.
 			if len(w.IncludeIDs) > 0 && !slices.Contains(w.IncludeIDs, key.Channel) || slices.Contains(w.ExcludeIDs, key.Channel) {
+				continue
+			}
+			if slices.Contains(w.HistoryNamespaces, w.ID) {
+				ch := channelMap[key.Channel]
+				current, routeErr := cfg.Route(key.Channel, ch.Type)
+				if routeErr != nil || current == nil {
+					continue
+				}
+				currentKey := key
+				currentKey.Workflow = current.ID
+				target, selected := r.historical(currentKey, *current)
+				if target != key {
+					continue
+				}
+				if !r.discoveredJob(ctx, epoch, key, selected, true) {
+					return
+				}
 				continue
 			}
 			if !r.discoveredJob(ctx, epoch, key, w, true) {
@@ -653,6 +699,7 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 		}
 		for root, v := range versions {
 			key := conversation.Key{Source: r.Engine.SourceID, Workflow: w.ID, Channel: ch.ID, Root: root}
+			key, selected := r.historical(key, *w)
 			digest := attachments.ObjectHash(v)
 			r.mu.Lock()
 			changed := r.digests[key] != digest
@@ -661,7 +708,7 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 			if !changed || !relevant {
 				continue
 			}
-			if !r.discoveredJob(ctx, epoch, key, *w, false) {
+			if !r.discoveredJob(ctx, epoch, key, selected, false) {
 				return
 			}
 			r.mu.Lock()

@@ -55,6 +55,7 @@ type Sandbox interface {
 }
 
 type pending struct {
+	toolAttempted    bool
 	priorThreadInput bool
 	accessRetryUntil time.Time
 	accessRefused    bool
@@ -590,9 +591,18 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if w.AdmissionCheckpoint != nil && frozen.Workflow.EffectiveRevision != w.EffectiveRevision {
 			return errors.New("pending admission belongs to a previous ownership period")
 		}
-		if accepted(frozen, snapshot) {
+		switch {
+		case accepted(frozen, snapshot):
 			e.clear(key)
-		} else {
+		case (len(frozen.Workflow.ParticipantTools) > 0 || len(w.ParticipantTools) > 0) &&
+			(frozen.Workflow.EffectiveRevision != w.EffectiveRevision || !slices.Equal(frozen.Workflow.ParticipantTools, w.ParticipantTools)):
+			// A missing receipt cannot settle an uncertain request. Never send
+			// an unattempted old service selection after a configuration change.
+			if !frozen.toolAttempted {
+				e.clear(key)
+			}
+			return nil
+		default:
 			targetLost := false
 			if frozen.Run == "" && frozen.Session != "" {
 				for _, session := range snapshot.Sessions {
@@ -880,6 +890,49 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 			frozen.Envelope.AccessContext = access
 			frozen.Envelope.AccessProof = proof
+			if len(w.ParticipantTools) > 0 {
+				resolved, resolveErr := resolveLiveHumans(ctx, *w.Access, proof.AudienceSubjects)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				bound := w
+				bound.Access = &resolved
+				scope, _, resolveErr := projectAccess(resolved, proof.AudienceSubjects, access.Subject.ID)
+				if resolveErr != nil || !reflect.DeepEqual(scope, access.ScopeContext) {
+					return errors.New("tool audience changed during admission")
+				}
+				chosen, checkErr := participantTools(ctx, bound, proof.AudienceSubjects)
+				if checkErr != nil {
+					return checkErr
+				}
+				proof.ParticipantTools = chosen
+				frozen.Workflow.Services = append(slices.Clone(w.Services), chosen...)
+				if frozen.Session != "" {
+					var previous *conversation.AccessProof
+					if latest != nil && latest.Latest() != nil {
+						prior, readErr := contract(*latest, *latest.Latest())
+						if readErr != nil {
+							return readErr
+						}
+						previous = prior.AccessProof
+					}
+					actual := slices.Clone(latest.Services)
+					desired := slices.Clone(frozen.Workflow.Services)
+					slices.Sort(actual)
+					slices.Sort(desired)
+					if previous == nil || !slices.Equal(actual, desired) || !slices.Equal(previous.AudienceSubjects, proof.AudienceSubjects) {
+						if modelcommand.InFamily(w.Profile, latest.Profile) {
+							frozen.Workflow.Profile = latest.Profile
+						}
+						fresh, buildErr := e.cleanPending(ctx, frozen)
+						if buildErr != nil {
+							return buildErr
+						}
+						frozen = fresh
+					}
+				}
+			}
+
 		}
 	}
 	if run == nil {
@@ -1011,6 +1064,50 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return err
 		}
 	}
+	if len(p.Workflow.ParticipantTools) > 0 && p.Run == "" {
+		proof := p.Envelope.AccessProof
+		if proof == nil {
+			return errors.New("missing tool proof")
+		}
+		roster, _, observeErr := e.confirmAudience(ctx, p.Workflow, key)
+		if observeErr != nil {
+			return observeErr
+		}
+		if !slices.Equal(roster, proof.AudienceSubjects) {
+			if !p.toolAttempted {
+				e.clear(key)
+			}
+			return nil
+		}
+		bound := p.Workflow
+		resolved, resolveErr := resolveLiveHumans(ctx, *bound.Access, roster)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		bound.Access = &resolved
+		if p.Envelope.AccessContext == nil {
+			return errors.New("missing tool access context")
+		}
+		scope, _, resolveErr := projectAccess(resolved, roster, p.Envelope.AccessContext.Subject.ID)
+		if resolveErr != nil || !reflect.DeepEqual(scope, p.Envelope.AccessContext.ScopeContext) {
+			if !p.toolAttempted {
+				e.clear(key)
+			}
+			return nil
+		}
+		chosen, checkErr := participantTools(ctx, bound, roster)
+		if checkErr != nil {
+			return checkErr
+		}
+		if !slices.Equal(chosen, proof.ParticipantTools) {
+			if !p.toolAttempted {
+				e.clear(key)
+			}
+			return nil
+		}
+	}
+	p.toolAttempted = true
+	e.set(key, p)
 	var err error
 	if p.Envelope.Report != nil {
 		_, err = e.submitReport(ctx, p)

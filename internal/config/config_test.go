@@ -471,6 +471,12 @@ func TestParticipantRouting(t *testing.T) {
 	if err = c.validate(); err != nil {
 		t.Fatal(err)
 	}
+	originalRevision := c.Workflows[0].EffectiveRevision
+	c.Workflows[0].ParticipantModels = true
+	if err := c.validate(); err != nil || c.Workflows[0].EffectiveRevision != originalRevision {
+		t.Fatal("model command changed the conversation revision", err)
+	}
+	c.Workflows[0].ParticipantModels = false
 	room := strings.Repeat("r", 26)
 	for _, kind := range []string{"P", "D"} {
 		v, err := c.Route(room, kind)
