@@ -157,7 +157,11 @@ func deliveryKind(r delivery.Receipt) string {
 	switch {
 	case strings.HasPrefix(r.MessageID, "attachment_repair:"):
 		return "attachment_repair"
-	case r.ReportJob != "" || strings.HasPrefix(r.MessageID, "report-stop:"):
+	case strings.HasPrefix(r.MessageID, "report-stop:"):
+		return "run_notice"
+	case r.ReportJob != "" && r.ReportPosition > 0:
+		return "progress"
+	case r.ReportJob != "":
 		return "report"
 	case r.Temporary:
 		return "progress"

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 )
@@ -290,5 +291,29 @@ func TestMessageTraceClarificationLink(t *testing.T) {
 		if answer["run_id"] != id {
 			t.Fatal("clarification lost its run")
 		}
+	}
+}
+
+func TestMessageTraceStoppedReportIsOnlyANotice(t *testing.T) {
+	e, _, _, _, key := fixture(t)
+	log := captureTrace(t, e)
+	trace := e.trace(key, traceReply)
+	trace.run = uuid.NewString()
+	reply := strings.Repeat("s", 26)
+	trace.observe(delivery.Receipt{MessageID: "report-stop:" + trace.run}, reply, true, nil)
+	m := log.one(t, traceReply, "delivery", "sent", "run_notice")
+	if m["reply_id"] != reply || m["run_id"] != trace.run || strings.Count(log.String(), "\n") != 1 {
+		t.Fatal("stop notice confused with report")
+	}
+}
+
+func TestMessageTraceReportCheckpointsAreProgress(t *testing.T) {
+	r := delivery.Receipt{MessageID: "report:job:1", ReportJob: "job", ReportPosition: 10}
+	if deliveryKind(r) != "progress" {
+		t.Fatal("checkpoint counted as final report")
+	}
+	r.ReportPosition = 0
+	if deliveryKind(r) != "report" {
+		t.Fatal("final report not recognized")
 	}
 }
