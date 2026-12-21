@@ -63,14 +63,23 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	trace := traceFrom(ctx)
 	res, err := accountDirectoryHTTP.Do(req)
 	if err != nil {
+		trace.providerFailure(0)
 		return access, denied
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
+		trace.providerFailure(res.StatusCode)
 		return access, denied
 	}
+	valid := false
+	defer func() {
+		if !valid {
+			trace.providerFailure(res.StatusCode)
+		}
+	}()
 	var response struct {
 		RequestID string           `json:"request_id"`
 		OK        bool             `json:"ok"`
@@ -96,5 +105,10 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 		subjects[id] = config.SubjectID(value)
 	}
 	access.IdentityProjection.Subjects = subjects
-	return access, access.Validate()
+	err = access.Validate()
+	valid = err == nil
+	if valid {
+		trace.log("provider", "seen", "identities_resolved")
+	}
+	return access, err
 }

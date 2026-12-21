@@ -30,6 +30,30 @@ object in message history and events but sends only each item's `text` to the ag
 External keys identify the thread
 and anchor post; they do not replace the accepted input snapshot.
 
+## Trace a Mattermost message
+
+Take the post ID after `/pl/` in its link. In the connector's structured logs,
+filter for `msg=message_trace`, `transport=mattermost` and that exact
+`message_id` or `reply_id`. Follow events by bot, channel, input and run ID.
+A thread root alone is not a request ID. Each mention in a batch has its own
+record. Context-only posts do not inherit an answer. Ordinary WebSocket events
+and changed thread scans produce separate observations. A replay observation
+does not mean a new run or a repeat delivery.
+
+Read `stage`, `result` and `reason` together. A directory grant does not
+imply that Core accepted the run. A completed run does not establish delivery.
+Only `delivery/sent` confirms a new post. Check the reason to distinguish a
+substantive answer from progress, a model command, an access notice or a
+failure notice. Each part of a split response has a separate reply ID.
+An uncertain result leaves delivery unconfirmed. Never retry a real request
+just to diagnose it.
+
+The trace uses the existing JSON logger and its retention. It records only
+identifiers, timestamps and fixed codes. It does not record conversation
+content, attachment metadata, credential values or remote error messages.
+If no matching event is available, the outcome is unknown. The trace cannot
+reconstruct what happened before it was enabled.
+
 ## Chat model settings
 
 Channel administrators and system administrators can post `@bot /model` to list the current selection and the available model and effort pairs. Post `@bot /model <model> <effort>` to select one for new threads in that channel. In direct messages, a system administrator can use `/model`. The bot stores the selection in its own Mattermost preferences. Configure the workflow's base profile and any named variants (`<base>--<variant>`) in Orpheus. Existing conversations retain their selected profile.
