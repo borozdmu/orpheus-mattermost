@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
@@ -134,6 +135,16 @@ func (t messageTrace) finished(r conversation.Run) {
 			}
 		}
 		t.log("run", "failed", reason)
+	}
+}
+
+// A historical report may be visited repeatedly without a publication.
+// Only observe a terminal state alongside a new report publication attempt.
+func (t messageTrace) observeReport(run conversation.Run) func(delivery.Receipt, string, bool, error) {
+	finished := sync.OnceFunc(func() { t.finished(run) })
+	return func(r delivery.Receipt, reply string, attempted bool, err error) {
+		finished()
+		t.observe(r, reply, attempted, err)
 	}
 }
 

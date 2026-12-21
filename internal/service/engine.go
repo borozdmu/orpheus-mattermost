@@ -196,7 +196,6 @@ func hookOutput(s conversation.Session, r conversation.Run, env conversation.Env
 func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversation.Session, r conversation.Run, w config.Workflow) (result error) {
 	env, err := contract(s, r)
 	if err == nil && env.Report != nil {
-		e.outputTrace(env, s, r.ID).finished(r)
 		return nil
 	}
 	// The retired receiver was drained through Since. Its terminal outputs

@@ -18,6 +18,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 )
 
 const traceReply = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -315,5 +316,45 @@ func TestMessageTraceReportCheckpointsAreProgress(t *testing.T) {
 	r.ReportPosition = 0
 	if deliveryKind(r) != "report" {
 		t.Fatal("final report not recognized")
+	}
+}
+
+func TestMessageTraceReportHistoryDoesNotAnnounceCompletion(t *testing.T) {
+	e, _, mm, _, key := fixture(t)
+	log := captureTrace(t, e)
+	env := input("initial")
+	env.Root, env.Channel, env.Source, env.Workflow = key.Root, key.Channel, key.Source, key.Workflow
+	env.Anchor, env.TriggerIDs = traceReply, []string{traceReply}
+	env.Report = &reportjob.Stage{Job: uuid.NewString(), Number: 1}
+	run := conversation.Run{ID: uuid.NewString(), SessionID: uuid.NewString(), Status: "completed"}
+	session := conversation.Session{ID: run.SessionID, Messages: []conversation.Message{
+		{Role: "user", RunID: run.ID, Metadata: testMetadata(env), Delivery: "delivered"},
+	}}
+	p := &delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID}
+	replay := func() {
+		t.Helper()
+		if err := e.publish(t.Context(), p, session, run, e.Config.Workflows[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replay()
+	replay()
+	if log.Len() != 0 || mm.calls != 0 {
+		t.Fatal("history emitted a fresh report event")
+	}
+	part := delivery.Parts(key, run.SessionID, run.ID, "report-stop:"+run.ID, traceSecret, env.Render, nil)[0]
+	tr := e.trace(key, traceReply)
+	tr.run = run.ID
+	p.Observe = tr.observeReport(run)
+	for range 2 {
+		if err := p.PublishOnce(t.Context(), part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replay()
+	log.one(t, traceReply, "run", "completed", "run_completed")
+	log.one(t, traceReply, "delivery", "sent", "run_notice")
+	if mm.calls != 1 || strings.Count(log.String(), "\n") != 2 {
+		t.Fatal("replayed a report completion or a delivery")
 	}
 }

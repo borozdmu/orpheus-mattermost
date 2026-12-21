@@ -417,7 +417,7 @@ func (x *reportRequest) finish(ctx context.Context, name string, data []byte, sh
 	}
 	trace := x.e.trace(p.Key, x.env.TriggerIDs...)
 	trace.run = x.run.ID
-	p.Observe = trace.observe
+	p.Observe = trace.observeReport(x.run)
 	if err = p.PublishOnce(ctx, part); err != nil {
 		return x.lookupFailure(ctx, sha, "native-publish", err)
 	}

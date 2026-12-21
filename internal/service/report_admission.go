@@ -589,7 +589,7 @@ func (e *Engine) reportStop(ctx context.Context, w config.Workflow, env conversa
 	defer func() { p.BeforeCreate = nil }()
 	trace := e.trace(p.Key, env.TriggerIDs...)
 	trace.run = r.ID
-	p.Observe = trace.observe
+	p.Observe = trace.observeReport(r)
 	defer func() { p.Observe = nil }()
 	for _, part := range parts {
 		if err := p.PublishOnce(ctx, part); err != nil {
