@@ -260,7 +260,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			if _, _, err = projectAccess(*w.Access, audience, env.AccessContext.Subject.ID); err != nil {
 				return err
 			}
-			if w.OrdinaryUse() && !slices.Equal(audience, env.AccessProof.AudienceSubjects) {
+			if (w.OrdinaryUse() || w.Access.ServiceRecipient != "") && !slices.Equal(audience, env.AccessProof.AudienceSubjects) {
 				return errWithholdOutput
 			}
 			for _, id := range audience {
@@ -276,8 +276,8 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				return err
 			}
 			wasPublic := env.AccessProof.Audience != nil && env.AccessProof.Audience.Kind == "team-current"
-			if w.AgentID != "" && len(w.Access.BotRecipients) > 0 && (w.PublicTeamAudience || wasPublic) {
-				return e.confirmPublicBotOutput(ctx, env, p.Key, audience, observed)
+			if w.AgentID != "" && (w.Access.ServiceRecipient != "" || len(w.Access.BotRecipients) > 0 && (w.PublicTeamAudience || wasPublic)) {
+				return e.confirmBotOutput(ctx, env, p.Key, audience, observed, w.Access.ServiceRecipient != "")
 			}
 			return nil
 		}

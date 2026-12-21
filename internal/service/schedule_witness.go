@@ -114,7 +114,7 @@ func scheduleAssignment(w config.Workflow, a *api.AccessContext, audience agentc
 			author = r
 		}
 	}
-	task := agentcontract.Assignment{Audience: audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: text, Delivery: route, Confirmation: agentcontract.Confirmation{Revision: w.EffectiveRevision, ObservedAt: a.ContextObservedAt}}
+	task := agentcontract.Assignment{Audience: audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: text, Delivery: route, Confirmation: agentcontract.Confirmation{Revision: audienceRevision(w, roster), ObservedAt: a.ContextObservedAt}}
 	if err = task.Seal(os.Getenv("ORPHEUS_AUDIENCE_SECRET")); err != nil {
 		return err
 	}

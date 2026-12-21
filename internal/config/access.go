@@ -28,10 +28,13 @@ type Access struct {
 	// LocalFilesOriginal accepts the relay's verified original documents under the
 	// agent's file names instead of text derivatives. Choose it only for a relay
 	// that validates formats itself and for audiences entitled to the full files.
-	LocalFilesOriginal bool               `yaml:"local_files_original,omitempty" json:"local_files_original,omitempty"`
-	ChannelOnly        bool               `yaml:"channel_only,omitempty" json:"channel_only,omitempty"`
-	ConnectorInput     bool               `yaml:"connector_input,omitempty" json:"connector_input,omitempty"`
-	LocalServices      bool               `yaml:"local_services,omitempty" json:"local_services,omitempty"`
+	LocalFilesOriginal bool `yaml:"local_files_original,omitempty" json:"local_files_original,omitempty"`
+	ChannelOnly        bool `yaml:"channel_only,omitempty" json:"channel_only,omitempty"`
+	ConnectorInput     bool `yaml:"connector_input,omitempty" json:"connector_input,omitempty"`
+	LocalServices      bool `yaml:"local_services,omitempty" json:"local_services,omitempty"`
+	// ServiceRecipient is a second trusted bot of this service. It has no
+	// employee identity and cannot supply input or grant a tool.
+	ServiceRecipient   string             `yaml:"service_recipient,omitempty" json:"service_recipient,omitempty"`
 	Peer               *PeerRecipient     `yaml:"peer_recipient,omitempty" json:"peer_recipient,omitempty"`
 	BotRecipients      []BotRecipient     `yaml:"bot_recipients,omitempty" json:"bot_recipients,omitempty"`
 	Namespace          string             `yaml:"namespace" json:"namespace"`
@@ -79,8 +82,12 @@ func (a *Access) RegisteredBot(id string) *BotRecipient {
 	return nil
 }
 
+func (a *Access) IsServiceRecipient(id string) bool {
+	return a != nil && a.ServiceRecipient != "" && a.ServiceRecipient == id
+}
+
 func (a *Access) ReceiveOnly(id string) bool {
-	return a != nil && (a.Peer != nil && a.Peer.ID == id || a.RegisteredBot(id) != nil)
+	return a != nil && (a.IsServiceRecipient(id) || a.Peer != nil && a.Peer.ID == id || a.RegisteredBot(id) != nil)
 }
 
 type IdentityProjection struct {
@@ -138,6 +145,13 @@ func (id *SubjectID) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func (a Access) Validate() error {
+	if id := a.ServiceRecipient; id != "" {
+		_, mapped := a.IdentityProjection.Subjects[id]
+		if !a.participants || !a.ConnectorInput || !a.VerifyAccountCards || !a.LocalFiles || a.LocalPolicy() ||
+			!ValidID(id) || a.BotID == id || mapped || a.Peer != nil || len(a.BotRecipients) > 0 {
+			return errors.New("service recipient requires separate verified participant input")
+		}
+	}
 	if a.OrdinaryAgentUse {
 		if !a.ChannelOnly || !accessNamePattern.MatchString(a.Namespace) || !ValidID(a.BotID) ||
 			a.Peer != nil || a.LocalFiles || a.LocalFilesOriginal || a.LocalServices || a.LocalProviderContext || a.ContinueThreadSessions || a.VerifyAccountCards ||
