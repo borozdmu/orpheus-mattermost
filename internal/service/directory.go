@@ -96,29 +96,37 @@ func confirmDirectory(ctx context.Context, method string, params any) error {
 		req.Header.Set(directoryProbeHeader, trace)
 		directoryEvent(trace, id, "rpc", "")
 	}
+	request := traceFrom(ctx)
 	response, err := accountDirectoryHTTP.Do(req)
 	if err != nil {
+		request.providerFailure(0)
 		return denied
 	}
 	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode == 429 || response.StatusCode >= 500 {
-		return denied
-	}
 	if response.StatusCode != http.StatusOK {
+		request.providerFailure(response.StatusCode)
 		return denied
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
 	if err != nil || len(body) > 4096 {
+		request.providerFailure(response.StatusCode)
 		return denied
 	}
 	confirmed, valid := directoryDecision(body, id)
 	if !valid {
+		request.providerFailure(response.StatusCode)
 		return denied
 	}
+	kind := "audience"
+	if method == "external.confirm_bot_audience" {
+		kind = "bot_audience"
+	}
 	if !confirmed {
+		request.log("provider", "denied", kind)
 		directoryEvent(trace, id, "decision", "deny")
 		return denied
 	}
+	request.log("provider", "allowed", kind)
 	directoryEvent(trace, id, "decision", "allow")
 	return nil
 }

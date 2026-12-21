@@ -257,10 +257,19 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 	observed := time.Now().UTC()
 	ch, err := e.MM.Channel(ctx, key.Channel)
 	if err != nil {
+		traceFrom(ctx).log("route", "failed", "channel_read_failed")
 		return nil, time.Time{}, err
 	}
 
 	if !ch.ActiveLocal(key.Channel) || !protectedChannelType(w, ch.Type) || w.Access.BotID != e.Bot.ID || !slices.Contains(w.IncludeIDs, key.Channel) {
+		reason := "channel_binding_mismatch"
+		switch ch.Shared {
+		case mattermost.SharedChannel:
+			reason = "shared_channel"
+		case "":
+			reason = "sharing_unknown"
+		}
+		traceFrom(ctx).log("route", "failed", reason)
 		return nil, time.Time{}, errors.New("protected channel binding mismatch")
 	}
 	var audience []string
@@ -276,12 +285,15 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		audience, err = e.MM.Audience(ctx, key.Channel)
 	}
 	if err != nil {
+		traceFrom(ctx).log("route", "failed", "roster_unavailable")
 		return nil, time.Time{}, err
 	}
 	if w.ParticipantRouting && ch.Type == "D" && len(audience) != 2 {
+		traceFrom(ctx).log("route", "failed", "direct_roster_mismatch")
 		return nil, time.Time{}, errors.New("unconfirmed participant channel")
 	}
 	if len(audience) == 0 || !slices.Contains(audience, e.Bot.ID) {
+		traceFrom(ctx).log("route", "failed", "bot_missing")
 		return nil, time.Time{}, errors.New("bot missing from audience")
 	}
 	// Confirm every recipient other than the authenticated execution bot.
@@ -291,10 +303,12 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		}
 		user, err := e.MM.User(ctx, id)
 		if err != nil {
+			traceFrom(ctx).log("route", "failed", "member_read_failed")
 			return nil, time.Time{}, err
 		}
 		expectBot := w.Access.ReceiveOnly(id)
 		if user.ID != id || user.DeleteAt != 0 || user.IsBot != expectBot {
+			traceFrom(ctx).log("route", "failed", "member_unconfirmed")
 			return nil, time.Time{}, errors.New("unconfirmed audience identity")
 		}
 		if _, wanted := usernames[id]; wanted && !user.IsBot {
@@ -302,6 +316,7 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		}
 	}
 	if time.Since(observed) >= time.Minute {
+		traceFrom(ctx).log("route", "failed", "roster_expired")
 		return nil, time.Time{}, errors.New("audience observation expired")
 	}
 	if err := confirmAccountCards(ctx, w.Access, audience); err != nil {
@@ -311,6 +326,7 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		return nil, time.Time{}, err
 	}
 	if time.Since(observed) >= time.Minute {
+		traceFrom(ctx).log("route", "failed", "roster_expired")
 		return nil, time.Time{}, errors.New("audience observation expired")
 	}
 	return audience, observed, nil

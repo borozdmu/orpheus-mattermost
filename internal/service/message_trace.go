@@ -1,0 +1,207 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+)
+
+// Keep diagnostics outside the durable conversation. Never pass posts, receipt
+// blobs, service responses, workflow names or error strings to the logger.
+type messageTrace struct {
+	logger               *slog.Logger
+	bot, chat, root, run string
+	ids                  []string
+}
+
+func (e *Engine) trace(key conversation.Key, ids ...string) messageTrace {
+	return messageTrace{logger: e.logger, bot: e.Bot.ID, chat: key.Channel, root: key.Root, ids: ids}
+}
+
+func (t messageTrace) log(stage, result, reason string) {
+	t.record(stage, result, reason, "")
+}
+
+func (t messageTrace) record(stage, result, reason, reply string) {
+	if t.logger == nil || !config.ValidID(t.bot) || !config.ValidID(t.chat) || !config.ValidID(t.root) {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String("transport", "mattermost"), slog.String("bot_id", t.bot),
+		slog.String("chat_id", t.chat), slog.String("root_id", t.root),
+		slog.String("stage", stage), slog.String("result", result), slog.String("reason", reason),
+	}
+	if config.ValidID(reply) {
+		attrs = append(attrs, slog.String("reply_id", reply))
+	}
+	if id, err := uuid.Parse(t.run); err == nil && id.String() == t.run && id != uuid.Nil {
+		attrs = append(attrs, slog.String("run_id", t.run))
+	}
+	for _, id := range t.ids {
+		if config.ValidID(id) {
+			t.logger.LogAttrs(context.Background(), slog.LevelInfo, "message_trace", append(attrs, slog.String("message_id", id))...)
+		}
+	}
+}
+
+type messageTraceKey struct{}
+
+func (t messageTrace) bind(ctx context.Context) context.Context {
+	return context.WithValue(ctx, messageTraceKey{}, t)
+}
+func traceFrom(ctx context.Context) messageTrace {
+	t, _ := ctx.Value(messageTraceKey{}).(messageTrace)
+	return t
+}
+
+// Only the authenticated directory's explicit negative decision means denial.
+// Network, authentication and malformed responses cannot establish user rights.
+func (t messageTrace) providerFailure(status int) {
+	reason := "provider_unavailable"
+	switch status {
+	case http.StatusOK:
+		reason = "provider_invalid_response"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		reason = "provider_request_rejected"
+	case http.StatusTooManyRequests:
+		reason = "provider_busy"
+	}
+	t.log("provider", "failed", reason)
+}
+
+func submissionResult(code string) (string, string, string) {
+	switch code {
+	case "service_access_denied", "input_subject_denied":
+		return "run", "denied", code
+	case "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "unknown_template", "unknown_service":
+		return "run", "failed", code
+	case "service_scope_changed", "run_not_accepting_messages", "capacity_exceeded":
+		return "queue", "waiting", code
+	default:
+		return "run", "uncertain", "submission_unconfirmed"
+	}
+}
+
+// A run can contain multiple accepted user batches. A quoted or deferred post
+// is context only and must never be reported as having started this run.
+func (e *Engine) outputTrace(env conversation.Envelope, s conversation.Session, run string) messageTrace {
+	t := e.trace(env.Key(), env.TriggerIDs...)
+	t.run = run
+	if t.logger == nil {
+		return t
+	}
+	t.ids = slices.Clone(t.ids)
+	for _, m := range s.Messages {
+		if m.RunID != run || m.Role != "user" || m.Delivery != "delivered" || !conversation.HasMetadata(m.Metadata) {
+			continue
+		}
+		input, err := conversation.Decode(m.Metadata)
+		if err == nil && input.Kind == "clarification" && input.Key() == env.Key() {
+			t.ids = append(t.ids, input.TriggerIDs...)
+		}
+	}
+	return t
+}
+
+func (t messageTrace) finished(r conversation.Run) {
+	switch r.Status {
+	case "completed":
+		t.log("run", "completed", "run_completed")
+	case "cancelled":
+		t.log("run", "cancelled", "run_cancelled")
+	case "failed":
+		reason := "run_failed"
+		if r.StopReason == "run_timeout" {
+			reason = "run_timeout"
+		}
+		for _, hook := range r.Hooks {
+			if hook.Status == "failed" {
+				if hook.Name == "before_run" {
+					reason = "input_hook_failed"
+				}
+				if hook.Name == "after_run" {
+					reason = "output_hook_failed"
+				}
+			}
+		}
+		t.log("run", "failed", reason)
+	}
+}
+
+// A historical report may be visited repeatedly without a publication.
+// Only observe a terminal state alongside a new report publication attempt.
+func (t messageTrace) observeReport(run conversation.Run) func(delivery.Receipt, string, bool, error) {
+	finished := sync.OnceFunc(func() { t.finished(run) })
+	return func(r delivery.Receipt, reply string, attempted bool, err error) {
+		finished()
+		t.observe(r, reply, attempted, err)
+	}
+}
+
+func deliveryKind(r delivery.Receipt) string {
+	switch r.MessageID {
+	case "input_unmapped", "output_access_notice":
+		return "access_notice"
+	case "input_rejected":
+		return "input_rejected"
+	case "run_status":
+		return "run_notice"
+	case "empty_result":
+		return "empty_result"
+	case "attachments_failed":
+		return "attachment_notice"
+	case "attachments_only":
+		return "attachments"
+	case "feedback_started":
+		return "progress"
+	}
+	switch {
+	case strings.HasPrefix(r.MessageID, "attachment_repair:"):
+		return "attachment_repair"
+	case strings.HasPrefix(r.MessageID, "report-stop:"):
+		return "run_notice"
+	case r.ReportJob != "" && r.ReportPosition > 0:
+		return "progress"
+	case r.ReportJob != "":
+		return "report"
+	case r.Temporary:
+		return "progress"
+	default:
+		return "answer"
+	}
+}
+
+func (t messageTrace) delivered(kind, reply string, attempted bool, err error) {
+	switch {
+	case err == nil && config.ValidID(reply):
+		t.record("delivery", "sent", kind, reply)
+	case errors.Is(err, errWithholdOutput):
+		t.log("delivery", "denied", "audience_changed")
+	case errors.Is(err, delivery.ErrUpload):
+		t.record("delivery", "failed", "attachment_missing", reply)
+	case errors.Is(err, delivery.ErrConflict):
+		t.log("delivery", "failed", "receipt_conflict")
+	case !attempted:
+		t.log("delivery", "failed", "pre_send_check")
+	case mattermost.Status(err) >= 400 && mattermost.Status(err) < 500:
+		t.log("delivery", "failed", "send_rejected")
+	default:
+		t.log("delivery", "uncertain", "send_unconfirmed")
+	}
+}
+
+// Called only for a newly attempted publication, never for a replay of an
+// already verified receipt. A multipart answer has a distinct ID per part.
+func (t messageTrace) observe(r delivery.Receipt, reply string, attempted bool, err error) {
+	t.delivered(deliveryKind(r), reply, attempted, err)
+}

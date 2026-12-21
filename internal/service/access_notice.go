@@ -76,7 +76,17 @@ func (e *Engine) accessNotice(ctx context.Context, w config.Workflow, p *deliver
 	if !ok || w.OrdinaryUse() && denied.code != "channel_policy_denied" {
 		return failure
 	}
+	request := e.trace(p.Key, env.TriggerIDs...)
+	request.run = outputRun
+	switch denied.code {
+	case "identity_unmapped", "identity_unconfirmed", "participant_access_unconfirmed", "channel_policy_denied":
+		request.log("route", "denied", denied.code)
+	case "channel_policy_unavailable":
+		request.log("route", "failed", "channel_policy_unavailable")
+	}
+	ctx = request.bind(ctx)
 	if !e.noticeDue(w, p, env) {
+		request.log("delivery", "skipped", "notice_not_due")
 		return nil
 	}
 	observe := func(ctx context.Context) ([]string, string, error) {
@@ -114,6 +124,7 @@ func (e *Engine) accessNotice(ctx context.Context, w config.Workflow, p *deliver
 		return err
 	}
 	safe := *p
+	safe.Observe = request.observe
 	safe.BeforeCreate = func(ctx context.Context) error {
 		current, msg, err := observe(ctx)
 		if err != nil {

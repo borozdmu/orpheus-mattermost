@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -74,6 +75,7 @@ type VoiceTranscriber interface {
 }
 
 type Engine struct {
+	logger           *slog.Logger
 	submittingReport *pending
 	currentReport    acceptedReport
 	reportMu         sync.Mutex
@@ -217,6 +219,19 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	if err != nil {
 		return err
 	}
+	trace := e.outputTrace(env, s, r.ID)
+	ctx = trace.bind(ctx)
+	traceStatus := sync.OnceFunc(func() { trace.finished(r) })
+	progressID := ""
+	p.Observe = func(receipt delivery.Receipt, reply string, attempted bool, err error) {
+		traceStatus()
+		if progressID != "" && progressID == receipt.MessageID {
+			trace.delivered("progress", reply, attempted, err)
+			return
+		}
+		trace.observe(receipt, reply, attempted, err)
+	}
+	defer func() { p.Observe = nil }()
 	if w.OrdinaryUse() && (env.Key() != p.Key || s.AllowMultipleRuns || env.LocalFiles || s.LocalFiles || len(r.Hooks) != 0) {
 		return errors.New("ordinary output does not belong to the isolated text session")
 	}
@@ -370,9 +385,11 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		if m.Kind == "progress" {
 			if (env.Render.Commentary && !enabled || enabled && !r.Terminal()) && m.Text != "" {
 				temporary = enabled
+				progressID = m.ID
 				if err = send(m.ID, m.Text, nil); err != nil {
 					return err
 				}
+				progressID = ""
 			}
 			temporary = false
 			continue
@@ -524,6 +541,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	if !inScope {
+		traceFrom(ctx).log("route", "skipped", "out_of_scope")
 		// Even without access to the native thread, Core's recorded cancellation
 		// closes the latest accepted stage. A lost admission is never guessed.
 		if run == nil {
@@ -549,6 +567,14 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	p := &delivery.Publisher{MM: e.MM, Key: key, BotID: e.Bot.ID}
 	readAt := time.Now()
 	if err = p.Refresh(ctx); err != nil {
+		reason := "thread_read_failed"
+		if mattermost.Status(err) == 404 {
+			reason = "thread_not_found"
+		}
+		if mattermost.Status(err) == 403 {
+			reason = "thread_read_denied"
+		}
+		traceFrom(ctx).log("route", "failed", reason)
 		if run != nil && (mattermost.Status(err) == 403 || mattermost.Status(err) == 404) {
 			cancelErr := e.API.Cancel(ctx, current.ID, run.ID)
 			if cancelErr != nil && orpheus.Code(cancelErr) != "run_not_cancellable" {
@@ -582,6 +608,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		_ = e.MM.Typing(ctx, key.Channel, key.Root)
 	}
 	if w.Draining {
+		traceFrom(ctx).log("queue", "waiting", "draining")
 		return nil
 	}
 	if frozen, ok := e.get(key); ok {
@@ -640,6 +667,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					return nil
 				}
 				if !frozen.accessRefused && frozen.Run == "" && e.Reserve != nil && !e.Reserve(key, w) {
+					e.trace(key, frozen.Envelope.TriggerIDs...).log("queue", "waiting", "capacity")
 					return nil
 				}
 				return e.submit(ctx, key, frozen, current, run)
@@ -658,6 +686,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	}
 	initial := w.OrdinaryUse() || latest == nil || !latest.Reusable(w.EffectiveRevision)
 	if run != nil && (w.AgentID != "" || w.OrdinaryUse()) {
+		traceFrom(ctx).log("queue", "waiting", "active_run")
 		return nil
 	}
 	if run != nil {
@@ -741,12 +770,20 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			predecessor = pred
 		}
 	}
+	trace := e.trace(key, env.TriggerIDs...)
+	if env.Anchor != "" {
+		ctx = trace.bind(ctx)
+	}
 	e.queued(key, len(env.TriggerIDs))
 	if env.Anchor == "" {
+		if buildErr != nil {
+			traceFrom(ctx).log("route", "failed", "input_build_failed")
+		}
 		if buildErr == nil && e.Notify != nil {
 			for _, post := range posts {
 				delay := time.Until(time.UnixMilli(post.CreateAt).Add(w.MessageBatchWindow.Value()))
 				if delay > 0 && delay <= w.MessageBatchWindow.Value() {
+					e.trace(key, post.ID).log("queue", "waiting", "batch_window")
 					time.AfterFunc(delay, func() { e.Notify(key) })
 					break
 				}
@@ -853,7 +890,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	} else if !initial {
 		frozen.Session = latest.ID
 	}
+	trace.log("route", "allowed", "trigger_selected")
 	if run == nil && e.Reserve != nil && !e.Reserve(key, w) {
+		trace.log("queue", "waiting", "capacity")
 		return nil
 	}
 	if w.Access != nil {
@@ -875,6 +914,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		} else {
 			access, proof, err := e.admission(ctx, w, key, env, posts)
 			if err != nil {
+				if _, denied := errors.AsType[*audienceDenial](err); denied {
+					trace.log("route", "denied", "audience_denied")
+				} else {
+					trace.log("route", "failed", "audience_unconfirmed")
+				}
 				// An older, unaccepted mention can own the first batch in this thread.
 				// Select the first new eligible mention for its own notice, without dispatching either batch.
 				if _, denied := errors.AsType[*audienceDenial](err); denied && !e.noticeDue(w, p, env) {
@@ -884,7 +928,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					if buildErr != nil || fresh.Anchor == "" {
 						return buildErr
 					}
-					_, _, freshErr := e.admission(ctx, w, key, fresh, posts)
+					_, _, freshErr := e.admission(e.trace(key, fresh.TriggerIDs...).bind(ctx), w, key, fresh, posts)
 					if freshErr == nil {
 						return nil
 					}
@@ -980,8 +1024,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 const maxAttachmentClarifications = 32
 
 func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, current *conversation.Session, run *conversation.Run) error {
+	trace := e.trace(key, p.Envelope.TriggerIDs...)
+	trace.run = p.Run
+	ctx = trace.bind(ctx)
 	if p.accessRefused {
 		if time.Now().Before(p.accessRetryUntil) {
+			trace.log("queue", "waiting", "access_retry")
 			return nil
 		}
 		return e.finalAccessRefusal(ctx, key, p)
@@ -1024,6 +1072,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	}
 	if p.Workflow.TranscribeVoice && !p.VoicePrepared {
 		if err := projectVoiceInput(ctx, &p, e.MM, e.Voice, e.Config.MaxRequestBytes); err != nil {
+			trace.log("route", "failed", "transcription_failed")
 			if !errors.Is(err, transcription.ErrAudio) {
 				return err
 			}
@@ -1042,6 +1091,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	}
 	if p.Run != "" && len(p.Envelope.Request.Files) > 0 {
 		if e.Sandbox == nil {
+			trace.log("queue", "waiting", "file_preparation_unavailable")
 			return nil
 		}
 		if current == nil || run == nil {
@@ -1090,6 +1140,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return observeErr
 		}
 		if !slices.Equal(roster, proof.AudienceSubjects) {
+			trace.log("queue", "waiting", "audience_changed")
 			if !p.toolAttempted {
 				e.clear(key)
 			}
@@ -1106,6 +1157,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		}
 		scope, _, resolveErr := projectAccess(resolved, roster, p.Envelope.AccessContext.Subject.ID)
 		if resolveErr != nil || !reflect.DeepEqual(scope, p.Envelope.AccessContext.ScopeContext) {
+			trace.log("queue", "waiting", "scope_changed")
 			if !p.toolAttempted {
 				e.clear(key)
 			}
@@ -1116,6 +1168,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return checkErr
 		}
 		if !slices.Equal(chosen, proof.ParticipantTools) {
+			trace.log("queue", "waiting", "tools_changed")
 			if !p.toolAttempted {
 				e.clear(key)
 			}
@@ -1125,18 +1178,22 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	p.toolAttempted = true
 	e.set(key, p)
 	var err error
+	var got conversation.Accepted
 	if p.Envelope.Report != nil {
-		_, err = e.submitReport(ctx, p)
+		got, err = e.submitReport(ctx, p)
 	} else {
-		_, err = e.API.Submit(ctx, p.Workflow, p.Envelope, p.Messages, p.Session, p.Run, p.Predecessor)
+		got, err = e.API.Submit(ctx, p.Workflow, p.Envelope, p.Messages, p.Session, p.Run, p.Predecessor)
 	}
 	if err == nil {
+		trace.run = got.RunID
+		trace.log("run", "started", "core_accepted")
 		e.clear(key)
 		if e.Notify != nil {
 			e.Notify(key)
 		}
 		return nil
 	}
+	trace.log(submissionResult(orpheus.Code(err)))
 	if orpheus.Code(err) == "run_not_accepting_messages" || errors.Is(err, agentbox.ErrRunEnded) {
 		// Keep the frozen input until history proves whether it was accepted.
 		return nil
@@ -1195,6 +1252,11 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	return err
 }
 func (e *Engine) reject(ctx context.Context, p *delivery.Publisher, env conversation.Envelope, messages []conversation.InputMessage, reason string) error {
+	trace := e.trace(p.Key, env.TriggerIDs...)
+	trace.log("route", "denied", "input_rejected")
+	prior := p.Observe
+	p.Observe = trace.observe
+	defer func() { p.Observe = prior }()
 	text := joinedInput(messages)
 	inputHash := attachments.Hash([]byte(text))
 	// Each configuration attempt owns its receipt, including a different rejection.

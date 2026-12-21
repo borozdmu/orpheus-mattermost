@@ -28,6 +28,7 @@ type retry struct {
 	SnapshotFailed bool
 }
 type scheduled struct {
+	traceIDs                     []string
 	Cancel                       context.CancelFunc
 	Workflow                     config.Workflow
 	Working, Dirty, CapacityWait bool
@@ -121,38 +122,86 @@ func (r *Runtime) event(event mattermost.Event) {
 		r.notify()
 		return
 	}
+	trace := r.Engine.trace(conversation.Key{Channel: p.ChannelID, Root: p.Root()}, p.ID)
 	if p.UserID == r.Engine.Bot.ID && !event.Deleted {
 		return
 	}
+	if event.Deleted {
+		trace.log("received", "seen", "deleted")
+	} else {
+		trace.log("received", "seen", "websocket")
+	}
 	ch, ok := r.channels[p.ChannelID]
 	if !ok {
+		trace.log("route", "waiting", "channel_discovery")
 		r.scanAt = time.Time{}
 		r.notify()
 		return
 	}
 	w, err := r.cfg.Route(ch.ID, ch.Type)
-	if err != nil || w == nil {
+	if err != nil {
+		trace.log("route", "failed", "routing_error")
+		return
+	}
+	if w == nil {
+		trace.log("route", "skipped", "channel_not_routed")
 		return
 	}
 	key := conversation.Key{Source: r.Engine.SourceID, Workflow: w.ID, Channel: ch.ID, Root: p.Root()}
 	key, selected := r.historical(key, *w)
 	w = &selected
 	// Passive posts only need immediate work in an already observed thread.
-	if r.jobs[key] == nil && r.active[key] == 0 && !event.Deleted && !candidate(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) {
-		return
+	if r.jobs[key] == nil && r.active[key] == 0 && !event.Deleted {
+		if reason := candidateSkip(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom); reason != "" {
+			trace.log("route", "skipped", reason)
+			return
+		}
 	}
-	r.enqueue(key, *w)
+	if r.enqueue(key, *w) {
+		j := r.jobs[key]
+		j.note(p.ID)
+		switch {
+		case w.Draining:
+			trace.log("queue", "waiting", "draining")
+		case j.Retry.Permanent:
+			trace.log("queue", "waiting", "thread_suspended")
+		default:
+			trace.log("queue", "waiting", "queued")
+		}
+	} else {
+		trace.log("queue", "waiting", "queue_full")
+	}
 	r.notify()
 }
 func candidate(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User, autoContinueFrom time.Time) bool {
-	if p.DeleteAt != 0 || p.UserID == bot.ID || w.Access.ReceiveOnly(p.UserID) || strings.HasPrefix(p.Type, "system_") || p.CreateAt < w.Since.UnixMilli() {
-		return false
+	return candidateSkip(p, ch, w, bot, autoContinueFrom) == ""
+}
+
+func candidateSkip(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User, autoContinueFrom time.Time) string {
+	switch {
+	case p.DeleteAt != 0:
+		return "deleted"
+	case p.UserID == bot.ID:
+		return "own_post"
+	case w.Access.ReceiveOnly(p.UserID):
+		return "receive_only"
+	case strings.HasPrefix(p.Type, "system_"):
+		return "system_post"
+	case p.CreateAt < w.Since.UnixMilli():
+		return "before_cutover"
+	case strings.TrimSpace(p.Message) == "" && len(p.FileIDs) == 0:
+		return "empty_post"
+	case ch.Type == "D" || !*w.StartOnMention || conversation.AddressesBot(p.Message, w, bot.Username) || conversation.AutoContinueCandidate(p, ch, w, bot, autoContinueFrom):
+		return ""
+	default:
+		return "no_trigger"
 	}
-	if strings.TrimSpace(p.Message) == "" && len(p.FileIDs) == 0 {
-		return false
+}
+
+func (j *scheduled) note(id string) {
+	if !slices.Contains(j.traceIDs, id) {
+		j.traceIDs = append(j.traceIDs, id)
 	}
-	return ch.Type == "D" || !*w.StartOnMention || conversation.AddressesBot(p.Message, w, bot.Username) ||
-		conversation.AutoContinueCandidate(p, ch, w, bot, autoContinueFrom)
 }
 func (r *Runtime) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -196,7 +245,11 @@ func errorClass(err error) string {
 
 	}
 	if code := orpheus.Code(err); code != "" {
-		return "orpheus_" + code
+		_, _, safe := submissionResult(code)
+		if safe != code {
+			return "orpheus_error"
+		}
+		return "orpheus_" + safe
 	}
 
 	if e, ok := errors.AsType[*mattermost.HTTPError](err); ok {
@@ -392,15 +445,26 @@ func (r *Runtime) reserve(key conversation.Key, w config.Workflow) bool {
 func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key conversation.Key, w config.Workflow, ch mattermost.Channel, inScope bool) {
 	started := time.Now()
 	r.mu.Lock()
-	prior := r.jobs[key].Retry
+	j0 := r.jobs[key]
+	trace := r.Engine.trace(key, j0.traceIDs...)
+	j0.traceIDs = nil
+	prior := j0.Retry
 	observeOnly := r.unknown[key] && !prior.SnapshotFailed && time.Now().Before(prior.At)
 	r.mu.Unlock()
 	snapshot, err := r.Engine.API.Snapshot(ctx, key)
 	snapshotFailed := err != nil
+	if snapshotFailed {
+		trace.log("queue", "failed", "snapshot_failed")
+	}
 	if err == nil {
 		r.observe(watchCtx, wg, key, snapshot)
 		if !prior.Permanent && !observeOnly {
-			err = r.Engine.reconcile(ctx, w, key, ch, inScope, snapshot)
+			if len(trace.ids) > 0 {
+				known, _ := snapshot.Known()
+				trace.ids = slices.DeleteFunc(trace.ids, func(id string) bool { return known[id] })
+			}
+			err = r.Engine.reconcile(trace.bind(ctx), w, key, ch, inScope, snapshot)
+
 		}
 	}
 	r.cycleNanos.Add(int64(time.Since(started)))
@@ -428,6 +492,11 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		}
 		if errors.Is(err, delivery.ErrConflict) || orpheus.Code(err) == "idempotency_conflict" {
 			j.Retry.Permanent = true
+		}
+		if j.Retry.Permanent {
+			trace.log("queue", "failed", "thread_suspended")
+		} else {
+			trace.log("queue", "waiting", "reconcile_retry")
 		}
 		if next := time.Now().Add(delay); next.After(j.Retry.At) {
 			j.Retry.At = next
@@ -509,7 +578,7 @@ func (r *Runtime) observe(ctx context.Context, wg *sync.WaitGroup, key conversat
 
 // A single discovery goroutine runs independently of thread workers. Its bounded
 // queue can apply backpressure without blocking unrelated thread notifications.
-func (r *Runtime) discoveredJob(ctx context.Context, epoch uint64, key conversation.Key, w config.Workflow, unknown bool) bool {
+func (r *Runtime) discoveredJob(ctx context.Context, epoch uint64, key conversation.Key, w config.Workflow, unknown bool, ids ...string) bool {
 	for ctx.Err() == nil {
 		r.mu.Lock()
 		if epoch != r.epoch {
@@ -517,6 +586,11 @@ func (r *Runtime) discoveredJob(ctx context.Context, epoch uint64, key conversat
 			return false
 		}
 		ok := r.enqueue(key, w)
+		if ok {
+			for _, id := range ids {
+				r.jobs[key].note(id)
+			}
+		}
 		if ok && unknown {
 			r.unknown[key] = true
 		}
@@ -690,11 +764,11 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 			return
 		}
 		versions := map[string][]conversation.Version{}
-		triggers := map[string]bool{}
+		triggers := map[string][]string{}
 		for _, p := range posts {
 			versions[p.Root()] = append(versions[p.Root()], conversation.PostVersion(p))
 			if candidate(p, ch, *w, r.Engine.Bot, cfg.AutoContinueFrom) {
-				triggers[p.Root()] = true
+				triggers[p.Root()] = append(triggers[p.Root()], p.ID)
 			}
 		}
 		for root, v := range versions {
@@ -703,12 +777,13 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 			digest := attachments.ObjectHash(v)
 			r.mu.Lock()
 			changed := r.digests[key] != digest
-			relevant := triggers[root] || r.active[key] > 0 || r.jobs[key] != nil
+			relevant := len(triggers[root]) > 0 || r.active[key] > 0 || r.jobs[key] != nil
 			r.mu.Unlock()
 			if !changed || !relevant {
 				continue
 			}
-			if !r.discoveredJob(ctx, epoch, key, selected, false) {
+			r.Engine.trace(key, triggers[root]...).log("received", "seen", "replay")
+			if !r.discoveredJob(ctx, epoch, key, selected, false, triggers[root]...) {
 				return
 			}
 			r.mu.Lock()

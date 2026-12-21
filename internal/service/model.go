@@ -134,11 +134,13 @@ func (e *Engine) modelCommands(ctx context.Context, w config.Workflow, ch matter
 		if !ok {
 			return nil, errors.New("chat preferences unavailable")
 		}
-		reply, err := e.modelReply(ctx, store, w, ch, post, args)
+		trace := e.trace(p.Key, post.ID)
+		reply, err := e.modelReply(trace.bind(ctx), store, w, ch, post, args)
 		if err != nil {
 			return nil, err
 		}
-		_, err = e.MM.Create(ctx, mattermost.CreatePost{ChannelID: ch.ID, RootID: p.Key.Root, Message: reply, PendingID: "model-" + post.ID, Props: map[string]any{"orpheus_model_command": post.ID}})
+		created, err := e.MM.Create(ctx, mattermost.CreatePost{ChannelID: ch.ID, RootID: p.Key.Root, Message: reply, PendingID: "model-" + post.ID, Props: map[string]any{"orpheus_model_command": post.ID}})
+		trace.delivered("model_command", created.ID, true, err)
 		if err != nil {
 			return nil, err
 		}

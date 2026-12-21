@@ -59,6 +59,7 @@ type Publisher struct {
 	Posts           []mattermost.Post
 	SkipAttachments bool
 	BeforeCreate    func(context.Context) error
+	Observe         func(Receipt, string, bool, error)
 }
 
 func (p *Publisher) Refresh(ctx context.Context) error {
@@ -218,7 +219,7 @@ func (p *Publisher) Publish(ctx context.Context, part Part) error {
 // PublishOnce reconciles one attachment and never creates a separate repair post.
 func (p *Publisher) PublishOnce(ctx context.Context, part Part) error { return p.publishOne(ctx, part) }
 
-func (p *Publisher) publishOne(ctx context.Context, part Part) error {
+func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	post, r, found, e := p.find(part)
 	if e != nil {
 		return e
@@ -237,6 +238,11 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) error {
 			}
 		}
 		return nil
+	}
+	attempted := false
+	var reply string
+	if p.Observe != nil {
+		defer func() { p.Observe(part.Receipt, reply, attempted, result) }()
 	}
 	part.Receipt.Attachments = slices.Clone(part.Receipt.Attachments)
 	if p.SkipAttachments {
@@ -281,6 +287,7 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) error {
 			return err
 		}
 	}
+	attempted = true
 	created, e := p.MM.Create(ctx, mattermost.CreatePost{ChannelID: p.Key.Channel, RootID: p.Key.Root, Message: part.Text, FileIDs: ids, PendingID: key[:26], Props: map[string]any{Property: part.Receipt}})
 	if e != nil {
 		return e
@@ -293,6 +300,7 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) error {
 	if !exists {
 		return errors.New("created post lacks valid receipt")
 	}
+	reply = actual.ID
 	for _, a := range rec.Attachments {
 		ok, e := p.verified(ctx, actual, a)
 		if e != nil {
