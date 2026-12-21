@@ -347,8 +347,8 @@ and that the queue is idle. Stop the rollout on any discrepancy.
 
 For a verified private participant workflow, `deferred_root_sha256` can
 identify unanswered original posts. Each entry is the lowercase SHA-256 of
-`bot_id:channel_id:post_id:author_id:create_at` with the original timestamp in
-milliseconds. These receipts cannot route messages or grant permissions.
+`bot_id:channel_id:post_id:author_id:create_at:message` with the original timestamp in
+milliseconds and the original UTF-8 message. Store only the hash. These receipts cannot route messages or grant permissions.
 A root before the boundary can supply attributed context for the first new
 explicit request in its own thread. The new message determines the author
 and the invocation ID. An edited, deleted, automated or file-bearing root

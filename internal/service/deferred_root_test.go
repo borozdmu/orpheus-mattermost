@@ -2,7 +2,9 @@ package service
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"github.com/orpheus-agents/orpheus/agentcontract"
 	"slices"
 	"strings"
 	"testing"
@@ -10,16 +12,24 @@ import (
 )
 
 func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
-	for _, mode := range []string{"resume", "other author", "unbound", "edited", "deleted", "wrong channel", "file added", "bot post", "missing card", "unknown locality"} {
+	for _, mode := range []string{"resume", "other author", "unbound", "changed text", "structured content", "edited", "deleted", "wrong channel", "file added", "bot post", "missing card", "unknown locality"} {
 		t.Run(mode, func(t *testing.T) {
 			e, a, mm, _, key, w := protectedFixture(t)
 			root := mm.posts[0]
+			corporateDirectory(t)
+			e.SourceID = key.Source
+			w.AgentID = "finance"
+			w.Access.VerifyAccountCards = true
+			w.Access.ScopeContext = map[string]any{"agent_id": "finance", "policy_space_id": "finance-test"}
+			w.Access.IdentityProjection.ActorField = "actor_user_id"
+			w.Access.IdentityProjection.AudienceField = "reader_user_ids"
+
 			w.ParticipantRouting = true
 			w.PrivateChannels = true
 			w.Since = time.UnixMilli(root.CreateAt + 1)
 			w.MessageBatchWindow = 0
 			w.StartOnMention = new(true)
-			w.DeferredRoots = []string{fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s:%d", mm.bot, key.Channel, key.Root, root.UserID, root.CreateAt))))}
+			w.DeferredRoots = []string{fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s:%d:%s", mm.bot, key.Channel, key.Root, root.UserID, root.CreateAt, root.Message))))}
 			for range 2 {
 				if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
 					t.Fatal(err)
@@ -45,6 +55,10 @@ func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
 				}
 			case "unbound":
 				w.DeferredRoots = []string{strings.Repeat("0", 64)}
+			case "changed text":
+				mm.posts[0].Message += " changed"
+			case "structured content":
+				mm.posts[0].Props = map[string]json.RawMessage{"attachments": json.RawMessage(`[{}]`)}
 			case "edited":
 				mm.posts[0].EditAt = 2000
 			case "deleted":
@@ -78,6 +92,14 @@ func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
 			want := mode == "resume" || mode == "other author"
 			if slices.Contains(env.ContextIDs, root.ID) != want || strings.Contains(attempt.Messages[0].Text, "ORIGINAL_REQUEST_BODY") != want {
 				t.Fatal("wrong retained context", env.ContextIDs)
+			}
+			if env.AccessContext.Assignment == nil {
+				t.Fatal("missing assignment")
+			}
+			task, err := agentcontract.Decode(*env.AccessContext.Assignment)
+			if err != nil || task.Author.ID != author || task.Agent != "finance" || task.Delivery.Message != fresh ||
+				strings.Contains(task.Text, "ORIGINAL_REQUEST_BODY") != want || task.Verify(strings.Repeat("a", 32), task.Confirmation.ObservedAt) != nil {
+				t.Fatal("bad signed assignment", err)
 			}
 			completeAccessRun(a)
 			e.pending = nil

@@ -241,12 +241,12 @@ const maxInputMessages = 256
 func (b Builder) deferredRoot(key Key, ch mattermost.Channel, p, anchor mattermost.Post) bool {
 	if len(b.Workflow.DeferredRoots) == 0 || !b.Workflow.ParticipantRouting || !b.TriggerOnly || ch.Type != "P" ||
 		ch.ID != key.Channel || p.ChannelID != key.Channel || p.ID != key.Root || p.RootID != "" ||
-		p.UserID == b.Bot.ID || p.EditAt != 0 || p.DeleteAt != 0 || p.Type != "" || len(p.FileIDs) != 0 || p.Props["from_webhook"] != nil ||
+		p.UserID == b.Bot.ID || p.EditAt != 0 || p.DeleteAt != 0 || p.Type != "" || len(p.FileIDs) != 0 || p.Props["attachments"] != nil || p.Props["from_webhook"] != nil ||
 		p.CreateAt >= b.Workflow.Since.UnixMilli() || anchor.CreateAt < b.Workflow.Since.UnixMilli() ||
 		anchor.ChannelID != key.Channel || anchor.RootID != key.Root || !AddressesBot(anchor.Message, b.Workflow, b.Bot.Username) {
 		return false
 	}
-	hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s:%d", b.Bot.ID, p.ChannelID, p.ID, p.UserID, p.CreateAt)))
+	hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s:%d:%s", b.Bot.ID, p.ChannelID, p.ID, p.UserID, p.CreateAt, p.Message)))
 	return slices.Contains(b.Workflow.DeferredRoots, fmt.Sprintf("%x", hash))
 }
 
