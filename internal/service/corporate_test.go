@@ -23,7 +23,11 @@ func corporateDirectory(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
-		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": in["request_id"], "ok": true, "result": true})
+		var result any = true
+		if params, ok := in["params"].(map[string]any); ok && params["tool_recipients"] != nil {
+			result = map[string]any{"services": []string{}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": in["request_id"], "ok": true, "result": result})
 	}))
 	original := accountDirectoryHTTP
 	accountDirectoryHTTP = server.Client()

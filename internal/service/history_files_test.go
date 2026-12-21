@@ -23,7 +23,7 @@ import (
 )
 
 func TestHistoryFilePolicy(t *testing.T) {
-	for _, tc := range []string{"same", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "other agent", "wrong namespace", "public", "new input first"} {
+	for _, tc := range []string{"same", "current workflow", "direct", "group", "changed type", "open", "changed team", "new recipient", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "other agent", "wrong namespace", "public", "new input first"} {
 		t.Run(tc, func(t *testing.T) {
 			e, a, mm, _, key, w := protectedFixture(t)
 			mm.posts[0].FileIDs = []string{"ffffffffffffffffffffffffff"}
@@ -40,6 +40,7 @@ func TestHistoryFilePolicy(t *testing.T) {
 			if len(orig.Envelope.Request.Files) != 1 {
 				t.Fatal("missing test file")
 			}
+			oldAccess := *w.Access
 			live := *w.Access
 			live.ScopeContext = map[string]any{"agent_id": "finance", "policy_space_id": "current"}
 			live.VerifyAccountCards = true
@@ -57,6 +58,43 @@ func TestHistoryFilePolicy(t *testing.T) {
 			next.Envelope.Request.AnchorID = "ssssssssssssssssssssssssss"
 			maxBytes := e.Config.MaxRequestBytes
 			switch tc {
+			case "current workflow", "direct", "group", "changed type", "open", "changed team", "new recipient":
+				next.Workflow.HistoryNamespaces = nil
+				next.Workflow.EffectiveRevision = orig.Envelope.Revision
+				next.Workflow.Since = time.UnixMilli(1)
+				next.Workflow.Access = &oldAccess
+				next.Workflow.Services = []string{"kord"}
+				receipt := orig.Envelope
+				cur := next.Envelope.AccessProof.Audience
+				cur.Instance = "https://chat.example.com"
+				switch tc {
+				case "direct":
+					next.Workflow.DirectMessages = true
+					cur.ChannelType = "D"
+				case "group", "changed type":
+					next.Workflow.GroupMessages = true
+					cur.ChannelType = "G"
+				case "open", "changed team":
+					next.Workflow.PublicTeamAudience = true
+					cur.ChannelType = "O"
+					cur.Kind = "team-current"
+					cur.Groups = []agentcontract.AudienceGroup{{Instance: cur.Instance, TeamID: "team", Revision: "new"}}
+				}
+				source := *cur
+				if tc == "changed type" {
+					source.ChannelType = "P"
+				}
+				if cur.ChannelType == "O" {
+					source.Groups = []agentcontract.AudienceGroup{{Instance: cur.Instance, TeamID: "team", Revision: "old"}}
+					if tc == "changed team" {
+						source.Groups[0].TeamID = "other"
+					}
+				}
+				receipt.AccessProof.Audience = &source
+				old.Messages[0].Metadata = testMetadata(receipt)
+				if tc == "new recipient" {
+					next.Envelope.AccessProof.AudienceSubjects = append(next.Envelope.AccessProof.AudienceSubjects, strings.Repeat("z", 26))
+				}
 			case "request budget":
 				maxBytes = 1
 			case "manifest budget":
@@ -114,7 +152,7 @@ func TestHistoryFilePolicy(t *testing.T) {
 			if tc == "full" {
 				want = 128
 			}
-			if tc == "same" || tc == "new input first" {
+			if tc == "same" || tc == "current workflow" || tc == "direct" || tc == "group" || tc == "open" || tc == "removed service" || tc == "new input first" {
 				want = 1
 			}
 			if len(next.Envelope.Request.Files) != want || next.Envelope.Request.PreviousIndex != "" || len(next.Messages) != 0 || live.ScopeContext["policy_space_id"] != "current" {

@@ -120,7 +120,7 @@ func (e *Engine) projectLocalOutput(ctx context.Context, p *delivery.Publisher, 
 		if err != nil || int64(len(data)) != artifact.Size || attachments.Hash(data) != artifact.SHA256 {
 			return output, errors.New("local artifact integrity failed")
 		}
-		// Uploading is a disclosure too. Recheck the exact audience before both the
+		// Uploading is a disclosure too. Verify the destination before both the
 		// file upload and the subsequent post creation.
 		if err = p.BeforeCreate(ctx); err != nil {
 			return output, err

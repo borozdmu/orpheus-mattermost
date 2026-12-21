@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 )
 
@@ -110,6 +111,12 @@ func signCorporateAssignment(p *pending, predecessor *agentcontract.Assignment) 
 		text = append(text, m.Text)
 	}
 	task := agentcontract.Assignment{Audience: *proof.Audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: strings.Join(text, "\n\n"), Delivery: agentcontract.Route{Connector: "mattermost", Source: p.Envelope.Source, Chat: p.Envelope.Channel, Thread: p.Envelope.Root, Message: p.Envelope.Anchor}, Confirmation: agentcontract.Confirmation{Revision: audienceRevision(w, proof.AudienceSubjects), ObservedAt: a.ContextObservedAt}}
+	if w.ParticipantRouting && p.Envelope.Report == nil {
+		task.ContinuousRun = true
+		if !task.RetainsPermissions() {
+			task.ContinuousRun = false
+		}
+	}
 	if stage := p.Envelope.Report; stage != nil {
 		card, err := loadReportCard()
 		if err != nil {
@@ -187,6 +194,40 @@ func (e *Engine) confirmCorporate(ctx context.Context, a agentcontract.Assignmen
 	copy.Audience = descriptor
 	if copy.Digest() != a.Digest() {
 		return denied
+	}
+	return nil
+}
+
+// A completed participant run owns its original signed scope. Verify the
+// immutable assignment and native destination without contacting the account
+// directory or reading today's members. Admission handles the next request.
+func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
+	access, proof := env.AccessContext, env.AccessProof
+	if access == nil || access.Assignment == nil || proof == nil || env.Report != nil ||
+		env.Key() != key || env.Workflow != w.ID || env.Source != e.SourceID ||
+		w.Access == nil || w.Access.BotID != e.Bot.ID || w.Mattermost.Source(e.Bot.ID) != e.SourceID ||
+		access.InvocationID != key.Invocation(env.Anchor) || env.Revision == "" {
+		return delivery.ErrBinding
+	}
+	a, err := agentcontract.Decode(*access.Assignment)
+	bound := w
+	bound.EffectiveRevision = env.Revision
+	if err != nil || !a.ContinuousRun || a.ReportJob != nil || a.Confirmation.ObservedAt.After(time.Now()) ||
+		a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), a.Confirmation.ObservedAt) != nil ||
+		!a.Confirmation.ObservedAt.Equal(access.ContextObservedAt) || a.InvocationID != access.InvocationID ||
+		a.Confirmation.Revision != audienceRevision(bound, proof.AudienceSubjects) ||
+		a.Author.Namespace != access.Subject.Namespace || a.Audience.ChannelID != key.Channel ||
+		a.Delivery != (agentcontract.Route{Connector: "mattermost", Source: key.Source, Chat: key.Channel, Thread: key.Root, Message: env.Anchor}) ||
+		frozenAssignmentContext(env, w, a) != nil {
+		return delivery.ErrBinding
+	}
+	ch, err := e.MM.Channel(ctx, key.Channel)
+	if err != nil {
+		return err
+	}
+	if !ch.ActiveLocal(key.Channel) || ch.Type != a.Audience.ChannelType ||
+		(ch.Type == "O" && (len(a.Audience.Groups) != 1 || ch.TeamID != a.Audience.Groups[0].TeamID)) {
+		return delivery.ErrBinding
 	}
 	return nil
 }

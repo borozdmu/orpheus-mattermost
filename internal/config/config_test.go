@@ -533,6 +533,46 @@ func TestDisjointOrdinaryGroupRoute(t *testing.T) {
 	w.StartOnMention = new(true)
 	w.PrivateChannels, w.DirectMessages, w.PublicTeamAudience = true, true, true
 	w.Access = &Access{Namespace: "mattermost:assistant", BotID: strings.Repeat("b", 26), VerifyAccountCards: true, ConnectorInput: true, LocalFiles: true, ServiceRecipient: strings.Repeat("x", 26), ScopeContext: map[string]any{"agent_id": w.AgentID, "policy_space_id": "members"}, IdentityProjection: IdentityProjection{ActorField: "actor_user_id", AudienceField: "reader_user_ids"}}
+	// Both previously enabled and previously disabled public routes retain
+	// private history. Other workflow policy changes still invalidate it.
+	first := w
+	first.PublicTeamAudience = false
+	first.MaxConcurrentRuns = 1
+	c.Workflows = []Workflow{first}
+	if err = c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	private := c.Workflows[0]
+	c.Workflows = []Workflow{w}
+	if err = c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	public := c.Workflows[0]
+	c.Workflows[0].GroupMessages = true
+	c.Workflows[0].MaxConcurrentRuns = 10
+	if err = c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	combined := c.Workflows[0]
+	c.Workflows[0].AdmitFrom = combined.Since.Add(time.Hour)
+	if err = c.validate(); err != nil || c.Workflows[0].EffectiveRevision != combined.EffectiveRevision ||
+		!c.Workflows[0].AdmissionFrom().Equal(combined.Since.Add(time.Hour)) || !c.Workflows[0].Since.Equal(combined.Since) {
+		t.Fatal("admission window reset history", err)
+	}
+	for _, bad := range []time.Time{combined.Since.Add(-time.Millisecond), combined.Since.Add(time.Nanosecond), combined.Since.In(time.FixedZone("x", 3600))} {
+		c.Workflows[0].AdmitFrom = bad
+		if c.validate() == nil {
+			t.Fatal("invalid activation time", bad)
+		}
+	}
+	c.Workflows[0].AdmitFrom = time.Time{}
+	if combined.EffectiveRevision != public.EffectiveRevision || !combined.RetainsRevision(private.EffectiveRevision) || !combined.RetainsRevision(public.EffectiveRevision) || !private.RetainsRevision(combined.EffectiveRevision) || private.EffectiveRevision == public.EffectiveRevision {
+		t.Fatal("delivery route reset accepted history")
+	}
+	c.Workflows[0].Revision += "2"
+	if err = c.validate(); err != nil || c.Workflows[0].RetainsRevision(public.EffectiveRevision) || c.Workflows[0].RetainsRevision(private.EffectiveRevision) {
+		t.Fatal("unrelated revision treated as same", err)
+	}
 	group := w
 	group.ID = "ordinary"
 	group.AgentID = ""

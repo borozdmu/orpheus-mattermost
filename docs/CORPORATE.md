@@ -17,7 +17,10 @@ allows 60 seconds. The listener retains its usual deadline on other paths.
 Failures and confirmations taking at least five seconds log a fixed result,
 elapsed milliseconds and, after signature verification, the invocation ID.
 
-Private channels and direct messages use their complete current membership.
+Private channels, direct messages and group messages with
+`group_messages: true` use their complete current membership. Group messages
+require a signed continuous participant assignment for protected tools.
+Retired ordinary text-only contexts do not confer access to files or services.
 Public channels require explicit `public_team_audience: true` and all current
 users of their team, including guests and restricted accounts. Before scanning,
 the connector proves effective global `view_members` using the observer's
@@ -130,7 +133,7 @@ agent's capacity limit. Its terminal state must be confirmed first.
 
 ### Joining and leaving a protected channel
 
-The receiver reads current channel membership for each protected operation.
+The receiver reads current channel membership for each new protected task. A continuous task retains its verified assignment through delivery.
 For a human missing from the initial mapping, it asks the account directory
 to resolve every observed human and verify their existing agent access.
 The directory credential for `<agent>-mattermost-audience` must allow both

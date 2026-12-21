@@ -28,6 +28,7 @@ func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
 			w.ParticipantRouting = true
 			w.PrivateChannels = true
 			w.Since = time.UnixMilli(root.CreateAt + 1)
+			w.AdmitFrom = time.UnixMilli(3000).UTC()
 			w.MessageBatchWindow = 0
 			w.StartOnMention = new(true)
 			w.DeferredRoots = []string{fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s:%d:%s", mm.bot, key.Channel, key.Root, root.UserID, root.CreateAt, root.Message))))}
@@ -108,6 +109,34 @@ func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
 				t.Fatal("duplicate after recovery", err)
 			}
 
+		})
+	}
+}
+
+func TestTypeCutoverRetainsDeferredSourceAndRejectsLegacyInvocations(t *testing.T) {
+	for _, kind := range []string{"D", "G", "P", "O"} {
+		t.Run(kind, func(t *testing.T) {
+			e, a, mm, _, key, w := protectedFixture(t)
+			w.StartOnMention = new(true)
+			w.ParticipantRouting = true
+			w.DirectMessages, w.PrivateChannels, w.GroupMessages, w.PublicTeamAudience = true, true, true, true
+			w.AdmitFrom = time.UnixMilli(3000).UTC()
+			mm.channel.Type = kind
+			root := mm.posts[0]
+			root.Message = "@orpheus earlier"
+			mm.posts[0] = root
+			appendAccessPost(mm, key, strings.Repeat("x", 26), root.UserID, "@orpheus /model", 2999)
+			if candidate(mm.posts[1], mm.channel, w, e.Bot, time.Time{}) {
+				t.Fatal("old model command selected")
+			}
+			fresh := root
+			fresh.CreateAt = 3000
+			if !candidate(fresh, mm.channel, w, e.Bot, time.Time{}) {
+				t.Fatal("input received during restart was skipped")
+			}
+			if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil || len(mm.posts) != 2 || len(a.attempts) > 0 {
+				t.Fatal("old post or command dispatched", err)
+			}
 		})
 	}
 }

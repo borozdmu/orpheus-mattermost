@@ -120,11 +120,14 @@ func TestParticipantModelsRequireConfirmedAudience(t *testing.T) {
 	e.API = verifiedCatalog{core, w.Profile}
 	store := &modelSource{fakeSource: mm.fakeSource, settings: map[string]mattermost.ModelSetting{}}
 	post := mm.posts[0]
-	reply, err := e.modelReply(t.Context(), store, w, mm.channel, post, []string{"gpt-5.9", "default"})
+	reply, err := e.modelReply(t.Context(), store, w, mm.channel, post, nil)
 	if err != nil || store.writes != 0 || strings.Contains(reply, "gpt-5.9") || !strings.Contains(reply, "gpt-6.0") {
 		t.Fatal(reply, err)
 	}
-	_, err = e.modelReply(t.Context(), store, w, mm.channel, post, []string{"gpt-6.0", "default"})
+	reply, err = e.modelReply(t.Context(), store, w, mm.channel, post, []string{"gpt-5.9", "default"})
+	if strings.Contains(reply, "gpt-5.9") {
+		t.Fatal(reply)
+	}
 	if err != nil || store.writes != 1 {
 		t.Fatal(store.writes, err)
 	}

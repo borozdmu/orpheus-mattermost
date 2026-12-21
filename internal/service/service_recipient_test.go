@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,13 +10,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 )
 
 func TestVerifiedServiceRecipient(t *testing.T) {
@@ -26,11 +28,13 @@ func TestVerifiedServiceRecipient(t *testing.T) {
 id: assistant
 revision: "1"
 reconcile_from: "2026-09-23T00:00:00Z"
+admit_from: "2026-09-23T00:00:01.001Z"
 profile: default
 sandbox_template: test
-agent_id: assistant
+agent_id: counsel
 participant_routing: true
 direct_messages: true
+group_messages: true
 private_channels: true
 start_on_mention: true
 link_expansion:
@@ -48,7 +52,7 @@ access_context:
   local_files: true
   connector_input: true
   scope_context:
-    agent_id: assistant
+    agent_id: counsel
     policy_space_id: participants
   identity_projection:
     actor_field: actor_user_id
@@ -77,6 +81,7 @@ Assistant.
 	}
 	mm.audience = append(mm.audience, peer)
 	mm.users = map[string]mattermost.User{peer: {ID: peer, IsBot: true}}
+	former := strings.Repeat("q", 26)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		var in struct {
 			ID     string `json:"request_id"`
@@ -93,12 +98,23 @@ Assistant.
 		}
 		var result any = true
 		if in.Method == "external.resolve_audience_accounts" {
-			if !slices.Equal(in.Params.IDs, []string{human}) {
+			accounts := map[string]int{human: 42}
+			if slices.Contains(in.Params.IDs, former) {
+				accounts[former] = 83
+			}
+			if slices.Contains(in.Params.IDs, strings.Repeat("z", 26)) {
+				accounts[strings.Repeat("z", 26)] = 84
+			}
+			if !slices.Contains(in.Params.IDs, human) || len(in.Params.IDs) != len(accounts) {
 				t.Error("incorrect people")
 			}
-			result = map[string]int{human: 42}
+			result = accounts
 		} else {
-			if len(in.Params.People) != 1 || in.Params.People[human] != 42 || len(in.Params.Bots) != 0 {
+			count := 1
+			if in.Params.People[former] == 83 {
+				count++
+			}
+			if len(in.Params.People) != count || in.Params.People[human] != 42 || len(in.Params.Bots) != 0 {
 				t.Error("recipient became a principal")
 			}
 			if in.Params.Bots != nil {
@@ -127,9 +143,52 @@ Assistant.
 	if _, _, err := projectAccess(*w.Access, roster, peer); err == nil {
 		t.Fatal("bot authored input")
 	}
-	tools, err := participantTools(t.Context(), w, roster)
+	legacy := w
+	legacy.ParticipantTools = []string{"unrelated-legacy-service"}
+	tools, err := participantTools(t.Context(), legacy, roster)
 	if err != nil || !slices.Equal(tools, []string{"agent-memory"}) {
 		t.Fatal(tools, err)
+	}
+	for _, status := range []int{200, 403, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/services" {
+					t.Error("unexpected Core request")
+					out.WriteHeader(404)
+					return
+				}
+				out.WriteHeader(status)
+				if status == http.StatusOK {
+					_ = json.NewEncoder(out).Encode(map[string]any{"items": []map[string]any{{"code": "unrelated-service"}}})
+				} else {
+					_ = json.NewEncoder(out).Encode(map[string]any{"error": map[string]string{"code": "service_access_denied", "message": traceSecret}})
+				}
+			}))
+			defer srv.Close()
+			c, err := orpheus.New(config.Config{Orpheus: config.Endpoint{BaseURL: srv.URL}}, "synthetic")
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := &Engine{API: c, Bot: e.Bot}
+			log := captureTrace(t, check)
+			ctx := check.trace(key, traceReply).bind(t.Context())
+			chosen, err := check.installedTools(ctx, legacy, roster)
+			log.one(t, traceReply, "provider", "seen", "tools_resolved")
+			if len(chosen) > 0 || strings.Contains(log.String(), "denied") {
+				t.Fatal("catalog became an authority")
+			}
+			if status == http.StatusOK {
+				if err != nil {
+					t.Fatal(err)
+				}
+				log.one(t, traceReply, "route", "skipped", "tool_not_installed")
+				return
+			}
+			if _, denied := errors.AsType[*audienceDenial](err); err == nil || denied || orpheus.Code(err) != "" || strings.Contains(err.Error(), traceSecret) {
+				t.Fatal("catalog response confused with participant denial")
+			}
+			log.one(t, traceReply, "route", "failed", "service_catalog_unavailable")
+		})
 	}
 	noPeer := []string{mm.bot, human}
 	if audienceRevision(w, roster) == audienceRevision(w, noPeer) {
@@ -138,10 +197,12 @@ Assistant.
 	if _, _, err = projectAccess(*w.Access, noPeer, human); err != nil {
 		t.Fatal(err)
 	}
+	key.Source, key.Workflow = w.Mattermost.Source(e.Bot.ID), w.ID
 	e.SourceID = key.Source
 	e.Config = cfg
 	t.Setenv("ORPHEUS_AUDIENCE_SECRET", strings.Repeat("a", 32))
 	env := conversation.Envelope{Source: key.Source, Workflow: w.ID, Channel: key.Channel, Root: key.Root, Anchor: mm.posts[0].ID, TriggerIDs: []string{mm.posts[0].ID}}
+	env.Revision, env.Request.BotID = w.EffectiveRevision, e.Bot.ID
 	access, proof, err := e.admission(t.Context(), w, key, env, mm.posts)
 	if err != nil {
 		t.Fatal(err)
@@ -155,27 +216,163 @@ Assistant.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !task.ContinuousRun {
+		t.Fatal("missing signed continuity")
+	}
 	if err = e.confirmCorporate(t.Context(), task); err != nil {
 		t.Fatal(err)
 	}
-	output := func(ids []string) error { return e.confirmBotOutput(t.Context(), env, key, ids, time.Now(), true) }
-	if err = output(roster); err != nil {
+	// Group DMs use the same signed assignment and include every observed human.
+	g, err := cfg.Route(key.Channel, "G")
+	if err != nil || g == nil || !g.ParticipantRouting || g.OrdinaryUse() {
+		t.Fatal("group route", err)
+	}
+	mm.channel.Type = "G"
+	groupEnv := env
+	groupEnv.AccessContext, groupEnv.AccessProof, err = e.admission(t.Context(), *g, key, groupEnv, mm.posts)
+	if err != nil {
 		t.Fatal(err)
 	}
+	groupPending := pending{Workflow: *g, Envelope: groupEnv}
+	if err = corporateAssignment(&groupPending); err != nil {
+		t.Fatal(err)
+	}
+	groupTask, err := agentcontract.Decode(*groupEnv.AccessContext.Assignment)
+	if err != nil || !groupTask.ContinuousRun || groupTask.Audience.ChannelType != "G" || groupTask.Audience.Kind != "exact" || len(groupTask.Readers) != 1 {
+		t.Fatal("group witness", err)
+	}
+	if err = e.confirmCorporate(t.Context(), groupTask); err != nil {
+		t.Fatal(err)
+	}
+	mm.fail = true
+	if err = e.participantOutput(t.Context(), *g, key, groupEnv); err != nil {
+		t.Fatal("group delivery", err)
+	}
+	if _, _, err = e.admission(t.Context(), *g, key, groupEnv, mm.posts); err == nil {
+		t.Fatal("new run without current members")
+	}
+	mm.fail = false
+	mm.channel.Type = "P"
+	output := func() error { return e.participantOutput(t.Context(), w, key, env) }
+	if err = output(); err != nil {
+		t.Fatal(err)
+	}
+	// Create an assignment with two actual directory identities, then
+	// remove one before the simulated Mattermost publish.
+	before := slices.Clone(roster)
+	mm.audience = append(slices.Clone(roster), former)
+	slices.Sort(mm.audience)
+	current := env
+	current.Schema = 1
+	current.Kind = "initial"
+	current.Render = conversation.Render{Version: 1, MaxChars: 4000}
+	current.AccessContext, current.AccessProof, err = e.admission(t.Context(), w, key, current, mm.posts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := pending{Workflow: w, Envelope: current}
+	if err = corporateAssignment(&original); err != nil {
+		t.Fatal(err)
+	}
+	mm.audience = before
+	reads := mm.reads
+	mm.fail = true
+	t.Setenv("ORPHEUS_ACCOUNT_DIRECTORY_URL", "")
+	if err = e.participantOutput(t.Context(), w, key, current); err != nil {
+		t.Fatal("remaining reader and service recipient", err)
+	}
+	r := conversation.Run{ID: "prior", Status: "completed", SessionID: "previous", FinalMessageID: "answer"}
+	session := conversation.Session{ID: r.SessionID, Messages: []conversation.Message{
+		{ID: "input", RunID: r.ID, Role: "user", Metadata: testMetadata(current)},
+		{ID: "answer", RunID: r.ID, Role: "assistant", Kind: "answer", Text: "test output", Position: 1},
+	}}
+	pub := &delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	// Even when a receipt has disappeared, a signed assignment issued to a
+	// pre-journal receiver must never generate a fresh post after cutover.
+	historical, err := conversation.Decode(testMetadata(current))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := agentcontract.Decode(*historical.AccessContext.Assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.ContinuousRun = false
+	if err = old.Seal(os.Getenv("ORPHEUS_AUDIENCE_SECRET")); err != nil {
+		t.Fatal(err)
+	}
+	oldRaw, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*historical.AccessContext.Assignment = oldRaw
+	if e.participantOutput(t.Context(), w, key, historical) == nil {
+		t.Fatal("pre-journal binding accepted")
+	}
+	oldSession := session
+	oldSession.Messages = slices.Clone(session.Messages)
+	oldSession.Messages[0].Metadata = testMetadata(historical)
+	for range 2 {
+		if err = e.publish(t.Context(), pub, oldSession, r, w); err != nil || mm.calls != 0 {
+			t.Fatal("historical answer replay", err, mm.calls)
+		}
+	}
+	busy := r
+	busy.Status = "running"
+	if err = e.publish(t.Context(), pub, oldSession, busy, w); err == nil || mm.calls != 0 {
+		t.Fatal("missing drain guard", err, mm.calls)
+	}
+	if err = e.publish(t.Context(), pub, session, r, w); err != nil || mm.calls != 1 {
+		t.Fatal("private subset publish", err, mm.calls)
+	}
+	mm.audience = append(slices.Clone(before), strings.Repeat("z", 26))
+	if err = e.participantOutput(t.Context(), w, key, current); err != nil || mm.reads != reads {
+		t.Fatal("new members must not reopen an admitted run", err)
+	}
+	for _, change := range []string{"channel", "source", "thread", "assignment", "service", "scope", "bot", "revision"} {
+		bad, err := conversation.Decode(testMetadata(current))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch change {
+		case "channel":
+			bad.Channel = former
+		case "source":
+			bad.Source = "other"
+		case "thread":
+			bad.Root = former
+		case "assignment":
+			bad.AccessContext.Assignment = nil
+		case "service":
+			bad.AccessProof.AudienceSubjects = slices.DeleteFunc(bad.AccessProof.AudienceSubjects, func(id string) bool { return id == peer })
+		case "scope":
+			bad.AccessContext.ScopeContext["actor_user_id"] = json.RawMessage("99")
+		case "bot":
+			bad.Request.BotID = peer
+		case "revision":
+			bad.Revision += "-changed"
+		}
+		if err = e.participantOutput(t.Context(), w, key, bad); err == nil {
+			t.Fatal("accepted changed " + change)
+		}
+	}
+	mm.fail = false
+	mm.audience = roster
+	t.Setenv("ORPHEUS_ACCOUNT_DIRECTORY_URL", srv.URL)
 	for _, shared := range []mattermost.ChannelSharing{"", mattermost.SharedChannel} {
 		mm.channel.Shared = shared
-		if e.confirmCorporate(t.Context(), task) == nil || output(roster) == nil {
+		if e.confirmCorporate(t.Context(), task) == nil || output() == nil {
 			t.Fatal("unconfirmed or shared channel retained access")
 		}
 	}
 	mm.channel.Shared = mattermost.LocalChannel
 	mm.audience = noPeer
-	if e.confirmCorporate(t.Context(), task) == nil || output(noPeer) == nil {
-		t.Fatal("service bot left but assignment or output still accepted")
+	if e.confirmCorporate(t.Context(), task) == nil || output() != nil {
+		t.Fatal("a new admission must recheck the bot while the accepted run keeps its scope")
 	}
 	mm.audience = roster
 	mm.channel.Type = "O"
-	if output(roster) == nil {
+	if output() == nil {
 		t.Fatal("output accepted after conversion to public")
 	}
 	mm.channel.Type = "P"

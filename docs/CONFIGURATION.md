@@ -161,6 +161,7 @@ semantic setting.
 | `trigger_name_regex` | `""` | Optional case-insensitive expression for a name at the beginning of a post |
 | `trigger_bot_ids` | `[]` | Allow listed external bots/webhooks; the connector's bot is always excluded |
 | `send_commentary_messages` | `true` | Publish completed progress messages before the run finishes |
+| `admit_from` | `reconcile_from` | Optional UTC millisecond boundary for new participant inputs and model commands. Keep the original replay boundary for file and history checks. |
 | `draining` | `false` | Deliver accepted results without admitting new requests |
 | `message_batch_window` | `0` | Window from the first unaccepted trigger; `0` starts it immediately, so later posts are outside that batch |
 | `poll_interval` | `30s` | Channel REST replay and known-thread reconciliation |
@@ -553,3 +554,12 @@ The receiver waits for the current worker to finish. The first new ZIP must have
 The source-error classifier has its own reviewed program and transport digests. A handover card authorizes execution of its attached program. Register an independently reviewed package digest before relying on package-specific diagnostic phases or automatic retries for typed catalog errors.
 
 On the first stage of a v4 handover, a complete signed pre-upload calculation failure may retry the selected method and checkpoint with fresh authorization up to three times. The receiver verifies the preceding native receipt, the recorded Core dispatch and the opened writer before fencing that writer under the journal lock. Each replacement writer records its own request fingerprint before Core dispatch. A possibly submitted file, an unmatched failure, or an inconclusive Core dispatch with no exact frozen request stops the retry.
+
+### Verify a participant activation without posting
+
+Read `orpheus_mattermost_draining_workflows` and
+`orpheus_mattermost_admit_from_milliseconds` from the receiver's metrics.
+A single participant workflow exposes its configured UTC millisecond boundary
+throughout the transition. A multi-workflow receiver or an unset boundary
+reports zero. Confirm the expected boundary and one draining workflow before
+activation. After SIGHUP, require the same boundary and zero draining workflows.

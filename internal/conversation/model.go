@@ -139,6 +139,7 @@ type Hook struct {
 	Output       string
 }
 type Run struct {
+	Deliveries      []api.DeliveryAttempt
 	Phase           string
 	CancelRequested bool
 	Usage           api.Usage

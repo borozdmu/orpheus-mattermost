@@ -18,7 +18,7 @@ import (
 
 // The signed original scope and recipients are part of the accepted job. Check
 // the stored projection without asking the identity directory to issue it again.
-func frozenReportContext(env conversation.Envelope, w config.Workflow, a agentcontract.Assignment) error {
+func frozenAssignmentContext(env conversation.Envelope, w config.Workflow, a agentcontract.Assignment) error {
 	proof, access := env.AccessProof, env.AccessContext
 	if w.Access == nil || proof == nil || proof.Audience == nil || access == nil || access.AllowedInputSubjects == nil ||
 		a.Agent != w.AgentID || a.Author.BotID != "" || a.Author.Namespace != w.Access.Namespace || a.Author.ID != access.Subject.ID ||
@@ -42,6 +42,12 @@ func frozenReportContext(env conversation.Envelope, w config.Workflow, a agentco
 			allowed[api.AccessSubject{ID: r.ID, Namespace: r.Namespace}] = true
 		}
 	}
+	// A service bot (Counsel Beta) receives posts but has no user identity.
+	// Its presence is included in the signed revision, never in Readers.
+	if w.ParticipantRouting && env.Report == nil && w.Access.ServiceRecipient != "" &&
+		slices.Contains(proof.AudienceSubjects, w.Access.ServiceRecipient) {
+		roster = append(roster, w.Access.ServiceRecipient)
+	}
 	slices.Sort(roster)
 	members := slices.Clone(proof.AudienceSubjects)
 	slices.Sort(members)
@@ -61,7 +67,7 @@ func frozenReportContext(env conversation.Envelope, w config.Workflow, a agentco
 }
 
 // Keep the native receiver, protected channel and route fixed even during
-// internal material reads. External transfers also confirm the current readers.
+// internal material reads. A participant route retains its original assignment.
 func (e *Engine) reportRoute(ctx context.Context, env conversation.Envelope, a agentcontract.Assignment) error {
 	if a.Delivery.Source != e.SourceID || a.Delivery.Source != env.Source || a.Delivery.Chat != env.Channel || a.Delivery.Thread != env.Root || a.Delivery.Message != env.Anchor {
 		return errReportBinding
@@ -78,6 +84,22 @@ func (e *Engine) reportRoute(ctx context.Context, env conversation.Envelope, a a
 		return errReportBinding
 	}
 	return nil
+}
+
+// Keep report-specific source permits and origin checks. For participant
+// routes the signed assignment already fixes the readers for this run.
+func (e *Engine) reportDeliveryRoute(ctx context.Context, env conversation.Envelope, a agentcontract.Assignment) error {
+	w, err := e.corporateRoute(env.Channel, a.Audience.ChannelType)
+	if err != nil {
+		return err
+	}
+	if w.ParticipantRouting {
+		if frozenAssignmentContext(env, *w, a) != nil {
+			return errReportBinding
+		}
+		return e.reportRoute(ctx, env, a)
+	}
+	return e.confirmCorporate(ctx, a)
 }
 
 func reportAuthorityJournal(card reportjob.Card, stage *reportjob.Stage) (*reportjob.Publication, error) {

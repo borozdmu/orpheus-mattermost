@@ -16,6 +16,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
+	api "github.com/orpheus-agents/orpheus/client"
 )
 
 type fakeAPI struct {
@@ -26,6 +27,21 @@ type fakeAPI struct {
 	cancelled int
 }
 
+func (f *fakeAPI) RecordDelivery(_ context.Context, _, _ string, id uuid.UUID, b api.DeliveryUpdate) (api.DeliveryDecision, error) {
+	a := api.DeliveryAttempt{AttemptID: id, PartID: b.PartID, Part: b.Part, Parts: b.Parts, Reason: api.DeliveryAttemptReason(b.Action), ReplyID: b.ReplyID}
+	switch b.Action {
+	case "claim":
+		a.Status = "sending"
+		a.Reason = "send_unconfirmed"
+	case "receipt_verified":
+		a.Status = "confirmed"
+	case "send_unconfirmed":
+		a.Status = "uncertain"
+	default:
+		a.Status = "failed"
+	}
+	return api.DeliveryDecision{Attempt: a, Send: b.Action == "claim"}, nil
+}
 func (f *fakeAPI) Snapshot(context.Context, conversation.Key) (conversation.Snapshot, error) {
 	return f.snapshot, nil
 }

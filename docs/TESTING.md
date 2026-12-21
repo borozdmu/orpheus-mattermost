@@ -4,6 +4,18 @@ Run `make fix gofix check` and `make smoke` for local acceptance. CI uses mock
 services only. The live suite uses real Mattermost, AgentBox and model calls and
 must be run manually with the environment described in the README.
 
+## Participant delivery checks
+
+Run the offline suite with the same Orpheus client version as the target Core.
+`TestContinuousAssignmentSignsBothAdmissions` checks the HTTP request signature
+on a new session and a follow-up run. `TestVerifiedServiceRecipient` uses a fake
+directory and native channel to distinguish an accepted run from a new
+admission, including a removed member, a receive-only bot and a retired
+assignment. `TestSignedReceiptRecoveryAfterRestart` simulates a lost response,
+hides the post, replaces the receiver and restores the verified receipt.
+The test checks the number of sends, file upload eligibility, delayed continuation
+and the absence of private text in Core delivery requests.
+
 ## External compatibility
 
 The validated combination is Mattermost 10.10.1 (REST API v4), Orpheus 0.2.0,

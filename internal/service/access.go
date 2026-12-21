@@ -211,7 +211,7 @@ func protectedContract(s *conversation.Session, r *conversation.Run, w config.Wo
 		if err != nil {
 			return env, err
 		}
-		if err = frozenReportContext(env, w, signed); err != nil {
+		if err = frozenAssignmentContext(env, w, signed); err != nil {
 			return env, err
 		}
 		if signed.ReportJob != nil {

@@ -39,6 +39,10 @@ A thread root alone is not a request ID. Each mention in a batch has its own
 record. Context-only posts do not inherit an answer. Ordinary WebSocket events
 and changed thread scans produce separate observations. A replay observation
 does not mean a new run or a repeat delivery.
+When the feed misses a passive post, the scan records the reason for
+skipping it before admission. Within the running process, both paths share
+the same post ID and edit time to avoid logging that skip on every poll.
+An edit that calls the bot still follows ordinary admission.
 
 Read `stage`, `result` and `reason` together. A directory grant does not
 imply that Core accepted the run. A completed run does not establish delivery.
@@ -56,7 +60,7 @@ reconstruct what happened before it was enabled.
 
 ## Chat model settings
 
-Channel administrators and system administrators can post `@bot /model` to list the current selection and the available model and effort pairs. Post `@bot /model <model> <effort>` to select one for new threads in that channel. In direct messages, a system administrator can use `/model`. The bot stores the selection in its own Mattermost preferences. Configure the workflow's base profile and any named variants (`<base>--<variant>`) in Orpheus. Existing conversations retain their selected profile.
+On routes without participant model selection, channel administrators and system administrators can post `@bot /model` to list the current selection and the available model and effort pairs. Post `@bot /model <model> <effort>` to select one for new threads in that channel. In direct messages, a system administrator can use `/model`. The bot stores the selection in its own Mattermost preferences. Configure the workflow's base profile and any named variants (`<base>--<variant>`) in Orpheus. Existing conversations retain their selected profile.
 
 ## Run
 
@@ -239,7 +243,7 @@ workspace edits. Before each run, local initialization moves that tool's earlier
 `files/` folder to `previous-runs/`, so a continued session exports only new results. The tool must seal its approved results in the host relay.
 The connector obtains that manifest and bytes only through
 `/run/orpheus-output/output.sock`, verifies identities, size and hash, rechecks
-channel access before upload and publication, and uploads using its own token.
+the accepted assignment and native address before each participant upload and publication, and uploads using its own token.
 Only the relay's text derivative formats are accepted, unless
 `access_context.local_files_original: true` is set: then the connector accepts
 the relay's verified original XLSX, DOCX, PDF, CSV, TXT or MD files under the
@@ -361,6 +365,51 @@ This check also covers ordinary audience reads, report delivery and file
 permissions. A local channel still needs a complete audience and all applicable
 directory and Provider checks.
 
+Provider selects the optional services for all current recipients at admission.
+The old `participant_tools` list remains part of historical configuration and
+cannot grant, deny or activate a tool. The connector uses the authenticated
+Core catalog (`GET /api/v1/services`) to check installation only. A missing
+installation logs `tool_not_installed` and leaves other grants usable.
+An unreadable catalog logs `service_catalog_unavailable`. The connector never
+infers permissions from the installed catalog or retries an uncertain submission
+with a different service set.
+
+### Keep an admitted run through delivery
+
+For ordinary signed participant requests, the receiver signs both Core admission
+paths and sets `continuous_run` before sealing the assignment. Provider decides
+permissions for the full audience at admission. A new task needs its own
+assignment. The accepted task retains its original permissions through renewal
+and answer delivery. Before uploading files or posting, the receiver verifies
+the sealed assignment, bot, original channel, thread and local channel type.
+It never reevaluates this run against a later roster. A registered receive-only
+service bot cannot author input. Reports keep their separate publication journal
+and source permits.
+
+Core records an attempt in the existing session operations journal before
+Mattermost receives a post. Only the winning claim can send. A missing response
+holds that part and the rest of the answer across restarts. A verified receipt
+can resume the remaining parts. A confirmed post stays final after deletion.
+An explicit rate-limit rejection permits a new claim. Unknown and permanent
+failures remain visible in the run's delivery records and technical trace,
+without posting another notice or blocking independent tasks.
+
+Drain the previous receiver before switching. Its completed assignments have
+no durable attempt record and remain history. If an earlier run is still open,
+stop the rollout and let that receiver finish. Preserve prior history namespaces,
+the original replay boundary and deferred roots. Changing the supported channel
+types or queue concurrency alone does not reset a private thread. Reopening
+file references requires the same thread, an unchanged source post and coverage
+of all current readers by the original grant. Public references stay on their
+original team. Static pre-migration imports retain their private-channel scope.
+
+Set `admit_from` to a fixed UTC millisecond before draining the previous
+receiver. The rollout must abort if that receiver accepts another request.
+New posts at or after this instant, including those created while the process
+is stopped, are eligible for admission. Prior posts can still supply context
+and authorized attachments. Never move `reconcile_from` to activate a channel
+type or new permissions.
+
 ### Hold unanswered roots during a cutover
 
 Keep the original posts in Mattermost. Before switching, reconcile pending
@@ -390,12 +439,20 @@ conflicts, local policies, reports and active runs do not use this retry.
 With `participant_models: true` on a participant route, a verified member
 may use `@bot /model` or send `/model` in a direct message. The receiver
 checks the entire current audience before showing or changing a selection.
-The GPT catalog starts at version 6.0. Existing threads retain their profiles.
+The catalog hides GPT versions below 6.0 and includes other model families. An explicit selection must match a configured profile and effort for this agent. Existing threads retain their profiles.
 
 ### История при объединении сценариев
 
 В `history_namespaces` общего сценария с `participant_routing` можно перечислить прежние имена сценариев этого бота. Приёмник ищет сохранённые диалоги по идентификатору источника и чата. В Mattermost он учитывает и корень ветки. Новые разговоры получают текущее имя. Прежнее имя сохраняет связь с историей. Состав участников и доступ к инструментам определяются заново. Изменение набора имён требует перезапуска после завершения активных задач и сверки очередей.
 
-`history_file_policy` identifies the retired policy space and its card verification flag. In a private channel, a fresh participant session can recover delivered trigger files from the same thread before the cutover. The connector matches the old identity digest against current directory bindings, checks the audience, tools and original post version, and uses the normal file download path. It never imports an old sandbox index or replays the old request.
+`history_file_policy` identifies the retired policy space and its card verification flag. In a private channel, a fresh participant session can recover delivered trigger files from the same thread before the cutover. The connector matches the old identity digest against current directory bindings, checks the audience and original post version, and uses the normal file download path. It never imports an old sandbox index or replays the old request.
 
 For completed reports, see [delivery confirmation and private imports after a participant migration](docs/REPORT_JOBS.md#delivered-reports-after-a-participant-migration).
+
+For current private threads the receiver can also recover an unchanged original
+attachment after a tool change. All current recipients must be covered by the
+prior assignment. A change to an unrelated service does not revoke the file.
+The receiver rechecks the thread and signs the rebuilt input after a definitive
+service scope conflict. For a private response with a service recipient,
+remaining readers must match their original account identities. A new reader
+or a switch to a public channel still prevents publication.

@@ -24,7 +24,7 @@ var connectorMetricNames = []string{
 	"reconciliations_total", "errors_total", "reconnects_total", "retries_total",
 	"reconcile_duration_seconds_sum", "reconcile_duration_seconds_count",
 	"last_success_timestamp_seconds", "replay_lag_seconds", "active_runs",
-	"suspended_threads",
+	"suspended_threads", "draining_workflows", "admit_from_milliseconds",
 }
 
 func newConnectorMetrics(sources []metricSource, withSource bool) *connectorMetrics {
@@ -56,13 +56,23 @@ func (c *connectorMetrics) Collect(ch chan<- prometheus.Metric) {
 				suspended++
 			}
 		}
+		draining := 0
+		for _, w := range r.cfg.Workflows {
+			if w.Draining {
+				draining++
+			}
+		}
+		var cutover int64
+		if len(r.cfg.Workflows) == 1 && !r.cfg.Workflows[0].AdmitFrom.IsZero() {
+			cutover = r.cfg.Workflows[0].AdmitFrom.UnixMilli()
+		}
 		r.mu.Unlock()
 		values := [...]float64{
 			float64(inputs), float64(outputs), uncertain.Seconds(),
 			float64(r.cycles.Load()), float64(r.failures.Load()), float64(r.reconnects.Load()), float64(r.retries.Load()),
 			float64(r.cycleNanos.Load()) / 1e9, float64(r.cycles.Load()),
 			float64(r.lastSuccess.Load()), float64(r.replayLag.Load()) / 1e9, float64(r.activeRuns.Load()),
-			float64(suspended),
+			float64(suspended), float64(draining), float64(cutover),
 		}
 		labels := []string(nil)
 		if c.withSource {
