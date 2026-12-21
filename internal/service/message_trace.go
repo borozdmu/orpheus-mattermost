@@ -211,3 +211,28 @@ func (t messageTrace) delivered(kind, reply string, attempted bool, err error) {
 func (t messageTrace) observe(r delivery.Receipt, reply string, attempted bool, err error) {
 	t.delivered(deliveryKind(r), reply, attempted, err)
 }
+
+// traceSkip runs under Runtime.mu. Both the live feed and periodic scans see
+// the same posts. Keep only the ID and last edit timestamp per channel, never
+// content or its digest. These observations must not change scheduling.
+func (r *Runtime) traceSkip(p mattermost.Post, source, reason string) {
+	if r.Engine.logger == nil {
+		return
+	}
+	if r.skipped == nil {
+		r.skipped = map[string]map[string]int64{}
+	}
+	seen := r.skipped[p.ChannelID]
+	if seen == nil {
+		seen = map[string]int64{}
+		r.skipped[p.ChannelID] = seen
+	}
+	version := max(p.CreateAt, p.EditAt, p.DeleteAt)
+	if earlier, ok := seen[p.ID]; ok && earlier >= version {
+		return
+	}
+	seen[p.ID] = version
+	trace := r.Engine.trace(conversation.Key{Channel: p.ChannelID, Root: p.Root()}, p.ID)
+	trace.log("received", "seen", source)
+	trace.log("route", "skipped", reason)
+}

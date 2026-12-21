@@ -39,6 +39,10 @@ A thread root alone is not a request ID. Each mention in a batch has its own
 record. Context-only posts do not inherit an answer. Ordinary WebSocket events
 and changed thread scans produce separate observations. A replay observation
 does not mean a new run or a repeat delivery.
+When the feed misses a passive post, the scan records the reason for
+skipping it before admission. Within the running process, both paths share
+the same post ID and edit time to avoid logging that skip on every poll.
+An edit that calls the bot still follows ordinary admission.
 
 Read `stage`, `result` and `reason` together. A directory grant does not
 imply that Core accepted the run. A completed run does not establish delivery.

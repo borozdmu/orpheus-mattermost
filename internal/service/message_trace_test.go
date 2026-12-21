@@ -358,3 +358,50 @@ func TestMessageTraceReportHistoryDoesNotAnnounceCompletion(t *testing.T) {
 		t.Fatal("replayed a report completion or a delivery")
 	}
 }
+
+func candidate(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User, autoContinueFrom time.Time) bool {
+	return candidateSkip(p, ch, w, bot, autoContinueFrom) == ""
+}
+
+func TestMessageTraceReplaySkipOnce(t *testing.T) {
+	e, _, mm, _, key := fixture(t)
+	log := captureTrace(t, e)
+	e.API = &runtimeAPI{}
+	e.MM = runtimeSource{mm, key.Channel}
+	e.SourceID = key.Source
+	e.Config.Workflows[0].StartOnMention = new(true)
+	r := Runtime{Engine: e, Logger: e.logger, cfg: e.Config, jobs: map[conversation.Key]*scheduled{},
+		scanned: map[string]time.Time{}, discovered: map[string]time.Time{}, digests: map[conversation.Key]string{},
+		channels: map[string]mattermost.Channel{key.Channel: {ID: key.Channel, Type: "O"}}}
+	scan := func() {
+		r.scanned[key.Channel] = time.Time{}
+		r.scan(t.Context(), e.Config, nil, r.epoch)
+		if !r.ready.Load() {
+			t.Fatal("synthetic replay failed")
+		}
+	}
+	root := mm.posts[0]
+	root.Message = traceSecret
+	reply := root
+	reply.RootID, reply.ID = key.Root, traceReply
+	own := root
+	own.ID, own.UserID = "eeeeeeeeeeeeeeeeeeeeeeeeee", e.Bot.ID
+	mm.posts = []mattermost.Post{root, reply, own}
+	r.event(mattermost.Event{Post: root})
+	scan()
+	scan()
+	r.event(mattermost.Event{Post: reply})
+	log.one(t, root.ID, "received", "seen", "websocket")
+	log.one(t, root.ID, "route", "skipped", "no_trigger")
+	record := log.one(t, reply.ID, "received", "seen", "replay")
+	log.one(t, reply.ID, "route", "skipped", "no_trigger")
+	if record["root_id"] != root.ID || strings.Contains(log.String(), own.ID) || strings.Contains(log.String(), "provider") || len(r.jobs) != 0 || strings.Count(log.String(), "message_trace") != 4 {
+		t.Fatal("replay duplicated a skip, routed a passive post, or lost its root")
+	}
+	mm.posts[1].Message = "@orpheus " + traceSecret
+	mm.posts[1].EditAt = reply.CreateAt + 1
+	scan()
+	if len(r.jobs) != 1 || r.jobs[key] == nil || len(r.jobs[key].traceIDs) != 1 || r.jobs[key].traceIDs[0] != reply.ID {
+		t.Fatal("a new mention was swallowed by diagnostic state")
+	}
+}

@@ -61,6 +61,7 @@ type Runtime struct {
 	watchKeys                                      map[string]conversation.Key
 	retired                                        map[string]config.Workflow
 	digests                                        map[conversation.Key]string
+	skipped                                        map[string]map[string]int64
 	scanned                                        map[string]time.Time
 	discovered                                     map[string]time.Time
 	wake                                           chan struct{}
@@ -126,13 +127,13 @@ func (r *Runtime) event(event mattermost.Event) {
 	if p.UserID == r.Engine.Bot.ID && !event.Deleted {
 		return
 	}
+	source := "websocket"
 	if event.Deleted {
-		trace.log("received", "seen", "deleted")
-	} else {
-		trace.log("received", "seen", "websocket")
+		source = "deleted"
 	}
 	ch, ok := r.channels[p.ChannelID]
 	if !ok {
+		trace.log("received", "seen", source)
 		trace.log("route", "waiting", "channel_discovery")
 		r.scanAt = time.Time{}
 		r.notify()
@@ -140,10 +141,12 @@ func (r *Runtime) event(event mattermost.Event) {
 	}
 	w, err := r.cfg.Route(ch.ID, ch.Type)
 	if err != nil {
+		trace.log("received", "seen", source)
 		trace.log("route", "failed", "routing_error")
 		return
 	}
 	if w == nil {
+		trace.log("received", "seen", source)
 		trace.log("route", "skipped", "channel_not_routed")
 		return
 	}
@@ -153,10 +156,11 @@ func (r *Runtime) event(event mattermost.Event) {
 	// Passive posts only need immediate work in an already observed thread.
 	if r.jobs[key] == nil && r.active[key] == 0 && !event.Deleted {
 		if reason := candidateSkip(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom); reason != "" {
-			trace.log("route", "skipped", reason)
+			r.traceSkip(p, source, reason)
 			return
 		}
 	}
+	trace.log("received", "seen", source)
 	if r.enqueue(key, *w) {
 		j := r.jobs[key]
 		j.note(p.ID)
@@ -173,10 +177,6 @@ func (r *Runtime) event(event mattermost.Event) {
 	}
 	r.notify()
 }
-func candidate(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User, autoContinueFrom time.Time) bool {
-	return candidateSkip(p, ch, w, bot, autoContinueFrom) == ""
-}
-
 func candidateSkip(p mattermost.Post, ch mattermost.Channel, w config.Workflow, bot mattermost.User, autoContinueFrom time.Time) string {
 	switch {
 	case p.DeleteAt != 0:
@@ -663,6 +663,11 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 			}
 		}
 	}
+	for id := range r.skipped {
+		if _, ok := channelMap[id]; !ok {
+			delete(r.skipped, id)
+		}
+	}
 	r.channels = channelMap
 	r.mu.Unlock()
 	// Register existing sessions before admitting new runs.
@@ -767,8 +772,18 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 		triggers := map[string][]string{}
 		for _, p := range posts {
 			versions[p.Root()] = append(versions[p.Root()], conversation.PostVersion(p))
-			if candidate(p, ch, *w, r.Engine.Bot, cfg.AutoContinueFrom) {
+			reason := candidateSkip(p, ch, *w, r.Engine.Bot, cfg.AutoContinueFrom)
+			if reason == "" {
 				triggers[p.Root()] = append(triggers[p.Root()], p.ID)
+			} else if r.Engine.logger != nil && p.UserID != r.Engine.Bot.ID && reason != "before_cutover" {
+				key := conversation.Key{Source: r.Engine.SourceID, Workflow: w.ID, Channel: ch.ID, Root: p.Root()}
+				r.mu.Lock()
+				key, _ = r.historical(key, *w)
+				// Passive posts in an active thread can still be considered by its worker.
+				if r.epoch == epoch && r.jobs[key] == nil && r.active[key] == 0 {
+					r.traceSkip(p, "replay", reason)
+				}
+				r.mu.Unlock()
 			}
 		}
 		for root, v := range versions {
