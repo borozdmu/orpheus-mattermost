@@ -73,6 +73,7 @@ type Workflow struct {
 
 	TranscribeVoice bool `yaml:"transcribe_voice" json:"transcribe_voice,omitzero"`
 
+	DeferredRoots       []string             `yaml:"deferred_root_sha256" json:"-"`
 	AdmissionCheckpoint *AdmissionCheckpoint `yaml:"admission_checkpoint" json:"admission_checkpoint,omitzero"`
 
 	Access                         *Access   `yaml:"access_context" json:"access_context,omitzero"`
@@ -375,6 +376,12 @@ func (c *Config) validate() error {
 			return fmt.Errorf("workflow %s: reconcile_from must be fixed RFC3339 UTC", w.ID)
 		}
 		w.Since = since
+		for i, digest := range w.DeferredRoots {
+			digestBytes, decodeErr := hex.DecodeString(digest)
+			if decodeErr != nil || len(digestBytes) != sha256.Size || digest != strings.ToLower(digest) || slices.Contains(w.DeferredRoots[:i], digest) || !w.ParticipantRouting || !w.PrivateChannels || w.Access == nil || !w.Access.VerifyAccountCards {
+				return errors.New("invalid deferred root binding")
+			}
+		}
 		for _, list := range [][]string{w.IncludeIDs, w.ExcludeIDs, w.TriggerBotIDs} {
 			for _, id := range list {
 				if !ValidID(id) {

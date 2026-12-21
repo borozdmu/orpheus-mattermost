@@ -260,14 +260,11 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		return nil, time.Time{}, err
 	}
 
-	if ch.ID != key.Channel || !protectedChannelType(w, ch.Type) || ch.Shared != nil && *ch.Shared || ch.DeleteAt != 0 || w.Access.BotID != e.Bot.ID || !slices.Contains(w.IncludeIDs, key.Channel) {
+	if !ch.ActiveLocal(key.Channel) || !protectedChannelType(w, ch.Type) || w.Access.BotID != e.Bot.ID || !slices.Contains(w.IncludeIDs, key.Channel) {
 		return nil, time.Time{}, errors.New("protected channel binding mismatch")
 	}
 	var audience []string
 	if w.AgentID != "" && ch.Type == "O" {
-		if ch.Shared == nil || *ch.Shared {
-			return nil, time.Time{}, errors.New("shared-team coverage unknown")
-		}
 		source, ok := e.MM.(interface {
 			TeamAudience(context.Context, string) ([]string, string, error)
 		})
@@ -281,7 +278,7 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	if w.ParticipantRouting && (ch.Shared == nil || ch.Type == "D" && len(audience) != 2) {
+	if w.ParticipantRouting && ch.Type == "D" && len(audience) != 2 {
 		return nil, time.Time{}, errors.New("unconfirmed participant channel")
 	}
 	if len(audience) == 0 || !slices.Contains(audience, e.Bot.ID) {
@@ -329,6 +326,10 @@ func (e *Engine) admission(ctx context.Context, w config.Workflow, key conversat
 	var subject string
 	for _, post := range posts {
 		if !slices.Contains(env.TriggerIDs, post.ID) {
+			if len(w.DeferredRoots) > 0 && post.ID == key.Root && slices.Contains(env.ContextIDs, post.ID) &&
+				(!slices.Contains(audience, post.UserID) || w.Access.ReceiveOnly(post.UserID)) {
+				return nil, nil, errors.New("deferred author outside audience")
+			}
 			continue
 		}
 		if !slices.Contains(audience, post.UserID) || w.Access.ReceiveOnly(post.UserID) {
@@ -379,11 +380,11 @@ func (e *Engine) cleanPending(ctx context.Context, p pending) (pending, error) {
 func (e *Engine) describeAudience(ctx context.Context, w config.Workflow, key conversation.Key, readers []string) (agentcontract.Audience, error) {
 	ch, err := e.MM.Channel(ctx, key.Channel)
 	a := agentcontract.Audience{Kind: "exact", Instance: w.Mattermost.BaseURL, ChannelID: key.Channel, ChannelType: ch.Type, Complete: true}
-	if err != nil || ch.ID != key.Channel || ch.DeleteAt != 0 || ch.Shared != nil && *ch.Shared {
+	if err != nil || !ch.ActiveLocal(key.Channel) {
 		return a, errors.New("channel audience unavailable")
 	}
 	if ch.Type == "O" {
-		if !w.PublicTeamAudience || ch.Shared == nil {
+		if !w.PublicTeamAudience {
 			return a, errors.New("unconfirmed public audience")
 		}
 		source, ok := e.MM.(interface {

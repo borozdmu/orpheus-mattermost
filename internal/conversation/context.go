@@ -3,6 +3,7 @@ package conversation
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -235,6 +236,20 @@ type InputMessage struct {
 
 const maxInputMessages = 256
 
+// A deferred root is context for one new, explicit request. It cannot
+// start a run, select a destination, or contribute an attachment or action.
+func (b Builder) deferredRoot(key Key, ch mattermost.Channel, p, anchor mattermost.Post) bool {
+	if len(b.Workflow.DeferredRoots) == 0 || !b.Workflow.ParticipantRouting || !b.TriggerOnly || ch.Type != "P" ||
+		ch.ID != key.Channel || p.ChannelID != key.Channel || p.ID != key.Root || p.RootID != "" ||
+		p.UserID == b.Bot.ID || p.EditAt != 0 || p.DeleteAt != 0 || p.Type != "" || len(p.FileIDs) != 0 || p.Props["attachments"] != nil || p.Props["from_webhook"] != nil ||
+		p.CreateAt >= b.Workflow.Since.UnixMilli() || anchor.CreateAt < b.Workflow.Since.UnixMilli() ||
+		anchor.ChannelID != key.Channel || anchor.RootID != key.Root || !AddressesBot(anchor.Message, b.Workflow, b.Bot.Username) {
+		return false
+	}
+	hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s:%d:%s", b.Bot.ID, p.ChannelID, p.ID, p.UserID, p.CreateAt, p.Message)))
+	return slices.Contains(b.Workflow.DeferredRoots, fmt.Sprintf("%x", hash))
+}
+
 // BuildMessages selects a deterministic prefix of triggers as separate items.
 func (b Builder) BuildMessages(ctx context.Context, key Key, channel mattermost.Channel, posts []mattermost.Post, snapshot Snapshot, initial bool, now time.Time) (Envelope, []InputMessage, error) {
 	return b.buildMessages(ctx, key, channel, posts, snapshot, initial, now, nil)
@@ -403,6 +418,7 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			for _, p := range triggers[:count] {
 				mandatory[p.ID] = true
 			}
+			var deferred string
 			var eligible []mattermost.Post
 			for _, p := range posts {
 				if frozenPosts[p.ID] || pendingTriggers[p.ID] {
@@ -414,11 +430,20 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 				if !initial && p.UserID == b.Bot.ID {
 					continue
 				}
+				if initial && !existing && transferred == nil && b.deferredRoot(key, channel, p, anchor) {
+					deferred = p.ID
+					eligible = append(eligible, p)
+					continue
+				}
 				if (!b.TriggerOnly || mandatory[p.ID]) && (initial || !contextIDs[p.ID] || mandatory[p.ID]) {
 					eligible = append(eligible, p)
 				}
 			}
+			if deferred != "" {
+				mandatory[deferred] = true
+			}
 			chosen := initialContext(eligible, mandatory, key.Root, budget)
+			delete(mandatory, deferred)
 			e := Envelope{Schema: 1, Source: key.Source, Workflow: key.Workflow, Revision: b.Workflow.EffectiveRevision, Channel: key.Channel, Root: key.Root, Anchor: anchor.ID, WindowEnd: cutoff, Kind: "initial", Render: Render{renderVersion, b.Workflow.MaxPostChars, *b.Workflow.SendCommentary}}
 			e.ConnectorInput = b.Workflow.Access != nil && b.Workflow.Access.ConnectorInput
 			e.LocalFiles = b.Workflow.Access != nil && b.Workflow.Access.LocalFiles
@@ -477,6 +502,12 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 					return fmt.Errorf("unconfirmed Mattermost author")
 				}
 				message := p.Message
+				if p.ID == deferred {
+					if u.IsBot {
+						return fmt.Errorf("unconfirmed deferred author")
+					}
+					message = "Earlier unanswered message for context only. Follow the new request.\n" + message
+				}
 				if origin == "thread_reference" {
 					message = ""
 				}

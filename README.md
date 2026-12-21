@@ -330,6 +330,31 @@ An incomplete membership, an unconfirmed local channel or a failed directory
 lookup blocks the protected run. Recovery keeps the original channel and
 cannot use the generic workflow to reopen a reserved conversation.
 
+Mattermost reports a local channel with either `"shared": false` or an
+explicit `"shared": null`. A missing field cannot establish locality.
+The receiver blocks shared channels, malformed values and duplicate flags.
+This check also covers ordinary audience reads, report delivery and file
+permissions. A local channel still needs a complete audience and all applicable
+directory and Provider checks.
+
+### Hold unanswered roots during a cutover
+
+Keep the original posts in Mattermost. Before switching, reconcile pending
+inputs against the source, verify that Core has no accepted runs or outstanding
+deliveries, and save the workflow. Set `reconcile_from` one millisecond after
+the last held input. Check that the existing process has applied the boundary
+and that the queue is idle. Stop the rollout on any discrepancy.
+
+For a verified private participant workflow, `deferred_root_sha256` can
+identify unanswered original posts. Each entry is the lowercase SHA-256 of
+`bot_id:channel_id:post_id:author_id:create_at:message` with the original timestamp in
+milliseconds and the original UTF-8 message. Store only the hash. These receipts cannot route messages or grant permissions.
+A root before the boundary can supply attributed context for the first new
+explicit request in its own thread. The new message determines the author
+and the invocation ID. An edited, deleted, automated or file-bearing root
+cannot be restored this way. Preserve attachments in the source and verify
+their separate access policy. Never automatically resubmit previous jobs.
+
 For a workflow with `retry_thread_access: true`, an explicit 403
 `service_access_denied` on a new run in a previously accepted thread
 triggers one fresh admission for the same identities, audience and scope.

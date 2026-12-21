@@ -116,7 +116,7 @@ func TestParticipantModelsRequireConfirmedAudience(t *testing.T) {
 	w.AgentID = "assistant"
 	w.Access.VerifyAccountCards = true
 	w.Access.ScopeContext = map[string]any{"agent_id": "assistant", "policy_space_id": "assistant-test"}
-	mm.channel.Shared = new(false)
+	mm.channel.Shared = mattermost.LocalChannel
 	e.API = verifiedCatalog{core, w.Profile}
 	store := &modelSource{fakeSource: mm.fakeSource, settings: map[string]mattermost.ModelSetting{}}
 	post := mm.posts[0]

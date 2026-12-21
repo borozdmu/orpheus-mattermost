@@ -41,7 +41,10 @@ func TestOrdinaryReadsFullDestinationWithoutRoomRegistry(t *testing.T) {
 	w.Access = &config.Access{OrdinaryAgentUse: true, ChannelOnly: true, Namespace: "test", BotID: e.Bot.ID}
 	w.IncludeIDs = nil
 	w.PrivateChannels, w.DirectMessages, w.GroupMessages, w.PublicTeamAudience = true, true, true, true
-	src.channel.Shared = new(false)
+	src.channel = mattermost.Channel{}
+	if err := json.Unmarshal([]byte(`{"shared":null,"id":"`+key.Channel+`","delete_at":0}`), &src.channel); err != nil {
+		t.Fatal(err)
+	}
 	src.users = map[string]mattermost.User{e.Bot.ID: {ID: e.Bot.ID, Username: "test-bot", IsBot: true}}
 	e.SourceID = w.Mattermost.Source(e.Bot.ID)
 	key.Source = e.SourceID
@@ -67,11 +70,11 @@ func TestOrdinaryReadsFullDestinationWithoutRoomRegistry(t *testing.T) {
 		t.Fatal("same count membership change accepted")
 	}
 	mm.change = false
-	src.channel.Shared = nil
+	src.channel.Shared = ""
 	if _, err := e.observeOrdinary(t.Context(), w, key); err == nil {
 		t.Fatal("federation status missing")
 	}
-	src.channel.Shared = new(false)
+	src.channel.Shared = mattermost.LocalChannel
 	key.Source = "foreign"
 	if _, err := e.observeOrdinary(t.Context(), w, key); err == nil {
 		t.Fatal("foreign input source accepted")
@@ -165,7 +168,7 @@ func ordinaryThreadFixture(t *testing.T, allowed *bool) (*Engine, *accessAPI, *a
 	w.Access = &config.Access{OrdinaryAgentUse: true, ChannelOnly: true, Namespace: "test", BotID: e.Bot.ID}
 	w.IncludeIDs = nil
 	w.PrivateChannels = true
-	src.channel.Shared = new(false)
+	src.channel.Shared = mattermost.LocalChannel
 	src.users = map[string]mattermost.User{e.Bot.ID: {ID: e.Bot.ID, Username: "test-bot", IsBot: true}}
 	slices.Sort(src.audience)
 	e.SourceID = w.Mattermost.Source(e.Bot.ID)

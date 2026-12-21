@@ -37,7 +37,7 @@ func (c *Client) RecipientCanReadFile(ctx context.Context, team, channel, root, 
 		Team    string          `json:"team_id"`
 		Kind    string          `json:"type"`
 		Deleted *int64          `json:"delete_at"`
-		Shared  json.RawMessage `json:"shared"`
+		Shared  ChannelSharing  `json:"shared"`
 		Scheme  json.RawMessage `json:"scheme_id"`
 	}
 	var t struct {
@@ -87,7 +87,7 @@ func (c *Client) RecipientCanReadFile(ctx context.Context, team, channel, root, 
 	if err := c.json(ctx, "GET", "/channels/"+channel, nil, &ch); err != nil {
 		return err
 	}
-	if ch.ID != channel || ch.Team != team || ch.Kind != "P" || ch.Deleted == nil || *ch.Deleted != 0 || (string(ch.Shared) != "false" && string(ch.Shared) != "null") {
+	if ch.ID != channel || ch.Team != team || ch.Kind != "P" || ch.Deleted == nil || *ch.Deleted != 0 || ch.Shared != LocalChannel {
 		return errRecipient
 	}
 	p, err := c.Post(ctx, post)

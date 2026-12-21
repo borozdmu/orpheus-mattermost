@@ -198,6 +198,9 @@ func (e *Engine) confirmBotOutput(ctx context.Context, env conversation.Envelope
 	if err != nil {
 		return err
 	}
+	if !ch.ActiveLocal(key.Channel) {
+		return errWithholdOutput
+	}
 	if ch.Type != "O" && env.AccessProof.Audience != nil && env.AccessProof.Audience.ChannelType != "O" && !serviceRecipient {
 		return nil
 	}

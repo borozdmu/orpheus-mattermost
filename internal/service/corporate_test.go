@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -102,7 +104,7 @@ func TestCorporateAudienceTypesFailClosed(t *testing.T) {
 	}
 	e, _, mm, _, key, w := protectedFixture(t)
 	w.AgentID = "mark"
-	mm.channel.Shared = new(true)
+	mm.channel.Shared = mattermost.SharedChannel
 	if _, _, err := e.confirmAudience(t.Context(), w, key); err == nil {
 		t.Fatal("shared channel without complete remote coverage accepted")
 	}
@@ -133,7 +135,7 @@ func TestCorporatePublicAdmissionUsesAllCurrentTeamUsers(t *testing.T) {
 	w.Access.IdentityProjection.AudienceField = "reader_user_ids"
 	base.channel.Type = "O"
 	base.channel.TeamID = "tttttttttttttttttttttttttt"
-	base.channel.Shared = new(false)
+	base.channel.Shared = mattermost.LocalChannel
 	source := &publicAudienceSource{accessSource: base, team: []string{base.bot, base.posts[0].UserID, "nnnnnnnnnnnnnnnnnnnnnnnnnn"}, revision: "members-roles-1"}
 	slices.Sort(source.team)
 	e.MM = source
