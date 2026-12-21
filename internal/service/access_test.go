@@ -77,7 +77,7 @@ func protectedFixture(t *testing.T) (*Engine, *accessAPI, *accessSource, *fakeSa
 	}
 	w.IncludeIDs = []string{key.Channel}
 	w.Links.Enabled = new(false)
-	source := &accessSource{fakeSource: mm, channel: mattermost.Channel{ID: key.Channel, Type: "P"}, audience: []string{mm.bot, mm.posts[0].UserID}}
+	source := &accessSource{fakeSource: mm, channel: mattermost.Channel{ID: key.Channel, Type: "P", Shared: mattermost.LocalChannel}, audience: []string{mm.bot, mm.posts[0].UserID}}
 	api := &accessAPI{fakeAPI: a}
 	e.MM, e.API = source, api
 	return e, api, source, box, key, w

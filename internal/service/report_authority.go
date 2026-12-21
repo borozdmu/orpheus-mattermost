@@ -74,7 +74,7 @@ func (e *Engine) reportRoute(ctx context.Context, env conversation.Envelope, a a
 	if err != nil {
 		return err
 	}
-	if ch.ID != env.Channel || ch.Type != a.Audience.ChannelType || !protectedChannelType(*w, ch.Type) || ch.DeleteAt != 0 || ch.Shared != nil && *ch.Shared {
+	if !ch.ActiveLocal(env.Channel) || ch.Type != a.Audience.ChannelType || !protectedChannelType(*w, ch.Type) {
 		return errReportBinding
 	}
 	return nil

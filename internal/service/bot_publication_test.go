@@ -34,7 +34,7 @@ func TestCorporatePublicBotPublicationRequiresUnchangedAudience(t *testing.T) {
 			w.Access = registeredBotAccess(t, mm.bot, mm.posts[0].UserID)
 			const outside = "nnnnnnnnnnnnnnnnnnnnnnnnnn"
 			w.Access.IdentityProjection.Subjects[outside] = config.SubjectID(`77`)
-			mm.channel.Type, mm.channel.TeamID, mm.channel.Shared = "O", strings.Repeat("t", 26), new(false)
+			mm.channel.Type, mm.channel.TeamID, mm.channel.Shared = "O", strings.Repeat("t", 26), mattermost.LocalChannel
 			mm.users = registeredBotUsers()
 			source := &publicAudienceSource{accessSource: mm, team: []string{mm.bot, mm.posts[0].UserID, outside, registeredBotOne, registeredBotTwo}, revision: "full-team-1"}
 			slices.Sort(source.team)
@@ -282,7 +282,7 @@ func TestCorporatePublicTeamKeepsOutsideHumanAndMultipleBots(t *testing.T) {
 			if confirmed {
 				w.Access.IdentityProjection.Subjects[outside] = config.SubjectID(`77`)
 			}
-			mm.channel.Type, mm.channel.TeamID, mm.channel.Shared = "O", strings.Repeat("t", 26), new(false)
+			mm.channel.Type, mm.channel.TeamID, mm.channel.Shared = "O", strings.Repeat("t", 26), mattermost.LocalChannel
 			mm.users = registeredBotUsers()
 			source := &publicAudienceSource{accessSource: mm, team: []string{mm.bot, mm.posts[0].UserID, outside, registeredBotOne, registeredBotTwo}, revision: "full-team-1"}
 			slices.Sort(source.team)

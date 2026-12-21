@@ -63,7 +63,7 @@ func (e *Engine) observeOrdinary(ctx context.Context, w config.Workflow, key con
 		return empty, unavailable()
 	}
 	ch, err := e.MM.Channel(ctx, key.Channel)
-	if err != nil || ch.ID != key.Channel || ch.Shared == nil || *ch.Shared || ch.DeleteAt != 0 || !protectedChannelType(w, ch.Type) {
+	if err != nil || !ch.ActiveLocal(key.Channel) || !protectedChannelType(w, ch.Type) {
 		return empty, unavailable()
 	}
 	ids, revision, err := e.ordinaryRoster(ctx, ch)
@@ -95,7 +95,7 @@ func (e *Engine) observeOrdinary(ctx context.Context, w config.Workflow, key con
 		return empty, unavailable()
 	}
 	latest, err := e.MM.Channel(ctx, key.Channel)
-	if err != nil || latest.ID != ch.ID || latest.Type != ch.Type || latest.TeamID != ch.TeamID || latest.DeleteAt != 0 || latest.Shared == nil || *latest.Shared || time.Since(start) >= 30*time.Second {
+	if err != nil || !latest.ActiveLocal(ch.ID) || latest.Type != ch.Type || latest.TeamID != ch.TeamID || time.Since(start) >= 30*time.Second {
 		return empty, unavailable()
 	}
 	return ordinaryObservation{Complete: true, Destination: ch.ID, ObservedAt: start.Unix(), Recipients: recipients, Source: key.Source}, nil

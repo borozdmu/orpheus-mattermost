@@ -50,7 +50,7 @@ func (e *Engine) scheduleWitness(ctx context.Context, p registeredOccurrence, no
 	thread, message := "space-schedule:"+p.Schedule.String(), "space-occurrence:"+p.Occurrence.String()
 	ctx = scheduleTrace(ctx, thread, message)
 	ch, err := e.MM.Channel(ctx, p.Chat)
-	if err != nil || ch.ID != p.Chat {
+	if err != nil || !ch.ActiveLocal(p.Chat) {
 		return nil, denied
 	}
 	w, err := e.corporateRoute(p.Chat, ch.Type)

@@ -330,6 +330,13 @@ An incomplete membership, an unconfirmed local channel or a failed directory
 lookup blocks the protected run. Recovery keeps the original channel and
 cannot use the generic workflow to reopen a reserved conversation.
 
+Mattermost reports a local channel with either `"shared": false` or an
+explicit `"shared": null`. A missing field cannot establish locality.
+The receiver blocks shared channels, malformed values and duplicate flags.
+This check also covers ordinary audience reads, report delivery and file
+permissions. A local channel still needs a complete audience and all applicable
+directory and Provider checks.
+
 For a workflow with `retry_thread_access: true`, an explicit 403
 `service_access_denied` on a new run in a previously accepted thread
 triggers one fresh admission for the same identities, audience and scope.

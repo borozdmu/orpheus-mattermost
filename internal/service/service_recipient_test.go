@@ -71,7 +71,10 @@ Assistant.
 	if err != nil {
 		t.Fatal(err)
 	}
-	mm.channel.Shared = new(false)
+	mm.channel = mattermost.Channel{}
+	if err := json.Unmarshal([]byte(`{"type":"P","shared":null,"delete_at":0,"id":"`+key.Channel+`"}`), &mm.channel); err != nil {
+		t.Fatal(err)
+	}
 	mm.audience = append(mm.audience, peer)
 	mm.users = map[string]mattermost.User{peer: {ID: peer, IsBot: true}}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
@@ -159,6 +162,13 @@ Assistant.
 	if err = output(roster); err != nil {
 		t.Fatal(err)
 	}
+	for _, shared := range []mattermost.ChannelSharing{"", mattermost.SharedChannel} {
+		mm.channel.Shared = shared
+		if e.confirmCorporate(t.Context(), task) == nil || output(roster) == nil {
+			t.Fatal("unconfirmed or shared channel retained access")
+		}
+	}
+	mm.channel.Shared = mattermost.LocalChannel
 	mm.audience = noPeer
 	if e.confirmCorporate(t.Context(), task) == nil || output(noPeer) == nil {
 		t.Fatal("service bot left but assignment or output still accepted")

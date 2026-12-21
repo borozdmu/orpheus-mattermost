@@ -38,15 +38,51 @@ type Post struct {
 
 func (p Post) Root() string { return cmp.Or(p.RootID, p.ID) }
 
-type Channel struct {
-	Shared      *bool  `json:"shared"`
-	ID          string `json:"id"`
-	TeamID      string `json:"team_id"`
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	Type        string `json:"type"`
-	DeleteAt    int64  `json:"delete_at"`
+// ChannelSharing distinguishes an omitted flag from an explicit null.
+// Mattermost's Channel.IsShared returns true only for a non-nil true flag.
+type ChannelSharing string
+
+const (
+	LocalChannel  ChannelSharing = "false"
+	SharedChannel ChannelSharing = "true"
+)
+
+func (s *ChannelSharing) UnmarshalJSON(raw []byte) error {
+	if *s != "" {
+		return errors.New("duplicate channel sharing flag")
+	}
+	switch string(raw) {
+	case "false", "null":
+		*s = LocalChannel
+	case "true":
+		*s = SharedChannel
+	default:
+		return errors.New("invalid channel sharing flag")
+	}
+	return nil
 }
+
+func (s ChannelSharing) MarshalJSON() ([]byte, error) {
+	if s != LocalChannel && s != SharedChannel {
+		return nil, errors.New("invalid channel sharing flag")
+	}
+	return []byte(s), nil
+}
+
+type Channel struct {
+	Shared      ChannelSharing `json:"shared,omitempty"`
+	ID          string         `json:"id"`
+	TeamID      string         `json:"team_id"`
+	Name        string         `json:"name"`
+	DisplayName string         `json:"display_name"`
+	Type        string         `json:"type"`
+	DeleteAt    int64          `json:"delete_at"`
+}
+
+func (ch Channel) ActiveLocal(id string) bool {
+	return id != "" && ch.ID == id && ch.DeleteAt == 0 && ch.Shared == LocalChannel
+}
+
 type User struct {
 	Roles    string `json:"roles"`
 	ID       string `json:"id"`
