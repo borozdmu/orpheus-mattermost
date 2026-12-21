@@ -234,6 +234,18 @@ func (e *Engine) confirmBotOutput(ctx context.Context, env conversation.Envelope
 		return errWithholdOutput
 	}
 	copy.Audience, err = e.describeAudience(ctx, *w, key, roster)
+	// A smaller private audience must consist solely of the same verified
+	// identities. Preserve the signed readers for the digest comparison, so
+	// the channel, policy, service recipient and assignment still have to match.
+	if serviceRecipient && w.ParticipantRouting && ch.Type == "P" && a.Audience.ChannelType == "P" &&
+		len(copy.Readers) > 0 && len(copy.Readers) < len(a.Readers) {
+		for _, reader := range copy.Readers {
+			if !slices.Contains(a.Readers, reader) {
+				return errWithholdOutput
+			}
+		}
+		copy.Readers = a.Readers
+	}
 	now := publicBotOutputNow()
 	if err != nil || observed.IsZero() || observed.After(now) || now.Sub(observed) >= time.Minute || a.Confirmation.ObservedAt.After(now) || copy.Digest() != a.Digest() {
 		return errWithholdOutput

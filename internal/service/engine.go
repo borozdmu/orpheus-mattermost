@@ -260,7 +260,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			if _, _, err = projectAccess(*w.Access, audience, env.AccessContext.Subject.ID); err != nil {
 				return err
 			}
-			if (w.OrdinaryUse() || w.Access.ServiceRecipient != "") && !slices.Equal(audience, env.AccessProof.AudienceSubjects) {
+			if w.OrdinaryUse() && !slices.Equal(audience, env.AccessProof.AudienceSubjects) {
 				return errWithholdOutput
 			}
 			for _, id := range audience {
@@ -952,7 +952,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
 		}
-		if initial && w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
+		if frozen.Session == "" && w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
 			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes)
 		}
 		if w.Access != nil && w.Access.ConnectorInput {
@@ -1145,6 +1145,49 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		clean, buildErr := e.cleanPending(ctx, p)
 		if buildErr != nil {
 			return buildErr
+		}
+		if p.Workflow.ParticipantRouting && p.Workflow.AgentID != "" {
+			// A definitive refusal permits a new admission. Never replay a
+			// signature built for a different payload or file list.
+			access, proof, err := e.admission(ctx, p.Workflow, key, clean.Envelope, p.TriggerPosts)
+			if err != nil {
+				return err
+			}
+			if p.Envelope.AccessProof == nil || !slices.Equal(proof.AudienceSubjects, p.Envelope.AccessProof.AudienceSubjects) ||
+				p.Envelope.AccessContext == nil || !reflect.DeepEqual(access.ScopeContext, p.Envelope.AccessContext.ScopeContext) {
+				e.clear(key)
+				return nil
+			}
+			proof.ParticipantTools = slices.Clone(p.Envelope.AccessProof.ParticipantTools)
+			clean.Envelope.AccessProof, clean.Envelope.AccessContext = proof, access
+			clean.toolAttempted = false
+			if p.Workflow.HistoryFilePolicy != nil && !p.Workflow.Access.ConnectorInput {
+				snapshot, readErr := e.API.Snapshot(ctx, key)
+				if readErr != nil {
+					return readErr
+				}
+				if accepted(p, snapshot) {
+					e.clear(key)
+					return nil
+				}
+				publisher := &delivery.Publisher{MM: e.MM, Key: key, BotID: e.Bot.ID}
+				if readErr = publisher.Refresh(ctx); readErr != nil {
+					return readErr
+				}
+				resolved, readErr := resolveLiveHumans(ctx, *p.Workflow.Access, proof.AudienceSubjects)
+				if readErr != nil {
+					return readErr
+				}
+				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes)
+			}
+			if p.Workflow.Access.ConnectorInput {
+				if err = projectLocalInput(ctx, &clean, e.MM); err != nil {
+					return err
+				}
+			}
+			if err = corporateAssignment(&clean); err != nil {
+				return err
+			}
 		}
 		e.set(key, clean)
 		return e.submit(ctx, key, clean, nil, nil)

@@ -18,10 +18,10 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 	proof := p.Envelope.AccessProof
 	key := p.Envelope.Key()
 	if history == nil || !w.ParticipantRouting || !live.VerifyAccountCards || live.LocalPolicy() || live.ConnectorInput ||
-		!slices.Contains(w.HistoryNamespaces, key.Workflow) || w.ID != key.Workflow || w.AgentID == "" ||
+		w.ID != key.Workflow || w.AgentID == "" ||
 		live.ScopeContext["agent_id"] != w.AgentID || len(live.IdentityProjection.Subjects) == 0 ||
 		proof == nil || proof.Audience == nil || proof.Audience.Kind != "exact" || proof.Audience.ChannelType != "P" ||
-		proof.Audience.ChannelID != key.Channel || !proof.Audience.Complete || p.Session != "" || p.Run != "" || p.Envelope.Report != nil {
+		len(proof.AudienceSubjects) < 2 || !slices.Contains(proof.AudienceSubjects, live.BotID) || proof.Audience.ChannelID != key.Channel || !proof.Audience.Complete || p.Session != "" || p.Run != "" || p.Envelope.Report != nil {
 		return
 	}
 	// Rebuild the old digest solely from identities confirmed on this turn.
@@ -45,8 +45,7 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 		seen[f.FileID] = true
 	}
 	for _, session := range slices.Backward(snapshot.Sessions) {
-		if session.ExternalKey != key.External() || session.LocalFiles || len(session.Services) == 0 ||
-			slices.ContainsFunc(session.Services, func(s string) bool { return !slices.Contains(w.Services, s) }) {
+		if session.ExternalKey != key.External() || session.LocalFiles || len(session.Services) == 0 {
 			continue
 		}
 		for _, run := range slices.Backward(session.Runs) {
@@ -54,15 +53,30 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 				continue
 			}
 			env, delivered, readErr := initialInput(session, run)
-			if readErr != nil || env.Report != nil || env.AccessProof == nil || env.AccessProof.ProjectionDigest != digest ||
-				!slices.Equal(env.AccessProof.AudienceSubjects, proof.AudienceSubjects) ||
-				env.WindowEnd <= 0 || env.WindowEnd >= w.Since.UnixMilli() || env.Revision == w.EffectiveRevision ||
+			if readErr != nil || env.Report != nil || env.AccessProof == nil ||
+				env.WindowEnd <= 0 ||
 				len(env.Request.Files) == 0 || env.Request.Validate() != nil || env.Request.SourceID != key.Source ||
 				env.Request.BotID != live.BotID || env.Request.RootID != key.Root || env.Request.ChannelID != key.Channel ||
 				env.Request.AnchorID != env.Anchor {
 				continue
 			}
-			if _, err := protectedContract(&session, &run, previous, key); err != nil {
+			// Imported files need the retired policy. For subsequent runs
+			// under this workflow, verify the original receipt under the live
+			// policy and require all current recipients to be covered.
+			source := previous
+			if env.Revision == w.EffectiveRevision {
+				original := env.AccessProof.Audience
+				if original == nil || original.Kind != "exact" || original.ChannelType != "P" || original.ChannelID != key.Channel || !original.Complete ||
+					original.Instance != proof.Audience.Instance ||
+					slices.ContainsFunc(proof.AudienceSubjects, func(id string) bool { return !slices.Contains(env.AccessProof.AudienceSubjects, id) }) {
+					continue
+				}
+				source = w
+			} else if !slices.Contains(w.HistoryNamespaces, key.Workflow) || env.WindowEnd >= w.Since.UnixMilli() || env.AccessProof.ProjectionDigest != digest ||
+				!slices.Equal(env.AccessProof.AudienceSubjects, proof.AudienceSubjects) {
+				continue
+			}
+			if _, err := protectedContract(&session, &run, source, key); err != nil {
 				continue
 			}
 			if delivered.Delivery != "delivered" || delivered.ExternalKey != key.MessageKey(env.Anchor) {

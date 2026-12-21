@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
@@ -77,6 +78,7 @@ Assistant.
 	}
 	mm.audience = append(mm.audience, peer)
 	mm.users = map[string]mattermost.User{peer: {ID: peer, IsBot: true}}
+	former := strings.Repeat("q", 26)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		var in struct {
 			ID     string `json:"request_id"`
@@ -93,12 +95,23 @@ Assistant.
 		}
 		var result any = true
 		if in.Method == "external.resolve_audience_accounts" {
-			if !slices.Equal(in.Params.IDs, []string{human}) {
+			accounts := map[string]int{human: 42}
+			if slices.Contains(in.Params.IDs, former) {
+				accounts[former] = 83
+			}
+			if slices.Contains(in.Params.IDs, strings.Repeat("z", 26)) {
+				accounts[strings.Repeat("z", 26)] = 84
+			}
+			if !slices.Contains(in.Params.IDs, human) || len(in.Params.IDs) != len(accounts) {
 				t.Error("incorrect people")
 			}
-			result = map[string]int{human: 42}
+			result = accounts
 		} else {
-			if len(in.Params.People) != 1 || in.Params.People[human] != 42 || len(in.Params.Bots) != 0 {
+			count := 1
+			if in.Params.People[former] == 83 {
+				count++
+			}
+			if len(in.Params.People) != count || in.Params.People[human] != 42 || len(in.Params.Bots) != 0 {
 				t.Error("recipient became a principal")
 			}
 			if in.Params.Bots != nil {
@@ -161,6 +174,39 @@ Assistant.
 	output := func(ids []string) error { return e.confirmBotOutput(t.Context(), env, key, ids, time.Now(), true) }
 	if err = output(roster); err != nil {
 		t.Fatal(err)
+	}
+	// Create an assignment with two actual directory identities, then
+	// remove one before the simulated Mattermost publish.
+	before := slices.Clone(roster)
+	mm.audience = append(slices.Clone(roster), former)
+	slices.Sort(mm.audience)
+	current := env
+	current.Schema = 1
+	current.Kind = "initial"
+	current.Render = conversation.Render{Version: 1, MaxChars: 4000}
+	current.AccessContext, current.AccessProof, err = e.admission(t.Context(), w, key, current, mm.posts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := pending{Workflow: w, Envelope: current}
+	if err = corporateAssignment(&original); err != nil {
+		t.Fatal(err)
+	}
+	mm.audience = before
+	if err = e.confirmBotOutput(t.Context(), current, key, before, time.Now(), true); err != nil {
+		t.Fatal("remaining reader and service recipient", err)
+	}
+	if err = e.confirmBotOutput(t.Context(), current, key, append(slices.Clone(before), strings.Repeat("z", 26)), time.Now(), true); err == nil {
+		t.Fatal("new reader accepted")
+	}
+	r := conversation.Run{ID: "prior", Status: "completed", SessionID: "previous", FinalMessageID: "answer"}
+	session := conversation.Session{ID: r.SessionID, Messages: []conversation.Message{
+		{ID: "input", RunID: r.ID, Role: "user", Metadata: testMetadata(current)},
+		{ID: "answer", RunID: r.ID, Role: "assistant", Kind: "answer", Text: "test output", Position: 1},
+	}}
+	pub := &delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	if err = e.publish(t.Context(), pub, session, r, w); err != nil || mm.calls != 1 {
+		t.Fatal("private subset publish", err, mm.calls)
 	}
 	for _, shared := range []mattermost.ChannelSharing{"", mattermost.SharedChannel} {
 		mm.channel.Shared = shared

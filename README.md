@@ -366,12 +366,20 @@ conflicts, local policies, reports and active runs do not use this retry.
 With `participant_models: true` on a participant route, a verified member
 may use `@bot /model` or send `/model` in a direct message. The receiver
 checks the entire current audience before showing or changing a selection.
-The GPT catalog starts at version 6.0. Existing threads retain their profiles.
+The catalog hides GPT versions below 6.0 and includes other model families. An explicit selection must match a configured profile and effort for this agent. Existing threads retain their profiles.
 
 ### История при объединении сценариев
 
 В `history_namespaces` общего сценария с `participant_routing` можно перечислить прежние имена сценариев этого бота. Приёмник ищет сохранённые диалоги по идентификатору источника и чата. В Mattermost он учитывает и корень ветки. Новые разговоры получают текущее имя. Прежнее имя сохраняет связь с историей. Состав участников и доступ к инструментам определяются заново. Изменение набора имён требует перезапуска после завершения активных задач и сверки очередей.
 
-`history_file_policy` identifies the retired policy space and its card verification flag. In a private channel, a fresh participant session can recover delivered trigger files from the same thread before the cutover. The connector matches the old identity digest against current directory bindings, checks the audience, tools and original post version, and uses the normal file download path. It never imports an old sandbox index or replays the old request.
+`history_file_policy` identifies the retired policy space and its card verification flag. In a private channel, a fresh participant session can recover delivered trigger files from the same thread before the cutover. The connector matches the old identity digest against current directory bindings, checks the audience and original post version, and uses the normal file download path. It never imports an old sandbox index or replays the old request.
 
 For completed reports, see [delivery confirmation and private imports after a participant migration](docs/REPORT_JOBS.md#delivered-reports-after-a-participant-migration).
+
+For current private threads the receiver can also recover an unchanged original
+attachment after a tool change. All current recipients must be covered by the
+prior assignment. A change to an unrelated service does not revoke the file.
+The receiver rechecks the thread and signs the rebuilt input after a definitive
+service scope conflict. For a private response with a service recipient,
+remaining readers must match their original account identities. A new reader
+or a switch to a public channel still prevents publication.
