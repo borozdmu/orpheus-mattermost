@@ -16,7 +16,7 @@ func ValidateStateRefs(workflows []Workflow) error {
 	}
 	owners := map[string]bool{}
 	for _, w := range workflows {
-		if h := w.HistoryFilePolicy; h != nil && (!w.ParticipantRouting || len(w.HistoryNamespaces) == 0 || len(w.ParticipantTools) == 0 || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.LocalPolicy() || w.Access.ConnectorInput || !namePattern.MatchString(h.PolicySpace)) {
+		if h := w.HistoryFilePolicy; h != nil && (!w.ParticipantRouting || len(w.HistoryNamespaces) == 0 || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.LocalPolicy() || w.Access.ConnectorInput || !namePattern.MatchString(h.PolicySpace)) {
 			return errors.New("history_file_policy requires a verified participant route and a retired policy")
 		}
 		for _, ref := range w.HistoryNamespaces {

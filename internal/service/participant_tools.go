@@ -13,10 +13,11 @@ import (
 	"uuid"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	api "github.com/orpheus-agents/orpheus/client"
 )
 
 // Reuse the authenticated directory connection, never model-provided IDs or
-// service names. The installed ceiling and the Provider must both allow a tool.
+// service names. Provider alone decides what this roster may use.
 func participantTools(ctx context.Context, w config.Workflow, roster []string) ([]string, error) {
 	denied := errors.New("participant tools unavailable")
 	if w.Access == nil || !w.ParticipantRouting || !w.Access.VerifyAccountCards || !slices.Contains(roster, w.Access.BotID) {
@@ -78,7 +79,7 @@ func participantTools(ctx context.Context, w config.Workflow, roster []string) (
 		trace.providerFailure(response.StatusCode)
 		return nil, denied
 	}
-	chosen, err := grantedTools(raw, id, w.ParticipantTools)
+	chosen, err := grantedTools(raw, id)
 	if err != nil {
 		trace.providerFailure(response.StatusCode)
 	} else {
@@ -87,7 +88,7 @@ func participantTools(ctx context.Context, w config.Workflow, roster []string) (
 	return chosen, err
 }
 
-func grantedTools(raw []byte, id string, ceiling []string) ([]string, error) {
+func grantedTools(raw []byte, id string) ([]string, error) {
 	denied := errors.New("invalid participant tool decision")
 	var message struct {
 		ID     string          `json:"request_id"`
@@ -111,13 +112,62 @@ func grantedTools(raw []byte, id string, ceiling []string) ([]string, error) {
 	}
 	var chosen []string
 	for i, name := range result.Services {
-		if name == "" || slices.Contains(result.Services[:i], name) {
+		if !config.ValidService(name) || slices.Contains(result.Services[:i], name) {
 			return nil, denied
 		}
-		if slices.Contains(ceiling, name) {
-			chosen = append(chosen, name)
-		}
+		chosen = append(chosen, name)
 	}
 	slices.Sort(chosen)
 	return chosen, nil
+}
+
+// Only a code granted by Provider can add a service. Core tells us which
+// services actually exist in this installation, without granting any rights.
+func (e *Engine) installedTools(ctx context.Context, w config.Workflow, roster []string) ([]string, error) {
+	chosen, err := participantTools(ctx, w, roster)
+	if err != nil || len(chosen) == 0 {
+		return chosen, err
+	}
+	catalog, ok := e.API.(interface {
+		ServiceCatalog(context.Context) ([]api.Service, error)
+	})
+	var entries []api.Service
+	if ok {
+		entries, err = catalog.ServiceCatalog(ctx)
+	}
+	trace := traceFrom(ctx)
+	if err != nil || entries == nil {
+		trace.log("route", "failed", "service_catalog_unavailable")
+		return nil, errors.New("installed services unavailable")
+	}
+	tools, missing := installedGrants(chosen, entries)
+	if missing {
+		trace.log("route", "skipped", "tool_not_installed")
+	}
+	return tools, nil
+}
+
+func installedGrants(grants []string, catalog []api.Service) ([]string, bool) {
+	var tools []string
+	missing := false
+	for _, name := range grants {
+		if slices.ContainsFunc(catalog, func(s api.Service) bool { return s.Code == name }) {
+			tools = append(tools, name)
+		} else {
+			missing = true
+		}
+	}
+	return tools, missing
+}
+
+// Keep the grant independent of the frozen session's service list so that
+// the pre-submit check compares the same roster decision on both passes.
+func withGrantedServices(base, grants []string) []string {
+	services := slices.Clone(base)
+	for _, name := range grants {
+		if !slices.Contains(services, name) {
+			services = append(services, name)
+		}
+	}
+	return services
 }

@@ -361,6 +361,15 @@ This check also covers ordinary audience reads, report delivery and file
 permissions. A local channel still needs a complete audience and all applicable
 directory and Provider checks.
 
+Provider selects the optional services for all current recipients at admission.
+The old `participant_tools` list remains part of historical configuration and
+cannot grant, deny or activate a tool. The connector uses the authenticated
+Core catalog (`GET /api/v1/services`) to check installation only. A missing
+installation logs `tool_not_installed` and leaves other grants usable.
+An unreadable catalog logs `service_catalog_unavailable`. The connector never
+infers permissions from the installed catalog or retries an uncertain submission
+with a different service set.
+
 ### Keep an admitted run through delivery
 
 For ordinary signed participant requests, the receiver signs both Core admission

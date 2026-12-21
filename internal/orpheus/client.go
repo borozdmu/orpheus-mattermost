@@ -671,3 +671,9 @@ func (c *Client) RecordDelivery(ctx context.Context, sessionID, runID string, at
 	params := api.RecordDeliveryParams{IdempotencyKey: attempt}
 	return decode[api.DeliveryDecision](c.api.RecordDelivery(ctx, sid, rid, &params, update, editor)) //nolint:bodyclose // decode owns and closes the response body.
 }
+
+// ServiceCatalog is the installed service inventory, not an access decision.
+func (c *Client) ServiceCatalog(ctx context.Context) ([]api.Service, error) {
+	catalog, err := decode[api.Services](c.api.GetServices(ctx)) //nolint:bodyclose // decode owns and closes the response body.
+	return catalog.Items, err
+}

@@ -757,3 +757,21 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestServiceCatalogUsesCurrentCore(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/v1/services" || r.Header.Get("Authorization") != "Bearer synthetic" {
+			t.Error("wrong service catalog authority")
+		}
+		_ = json.NewEncoder(out).Encode(api.Services{Items: []api.Service{{Code: "space"}}})
+	}))
+	defer srv.Close()
+	c, err := New(config.Config{Orpheus: config.Endpoint{BaseURL: srv.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := c.ServiceCatalog(t.Context())
+	if err != nil || len(list) != 1 || list[0].Code != "space" {
+		t.Fatal("missing installed service", err)
+	}
+}

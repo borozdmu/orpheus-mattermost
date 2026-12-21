@@ -142,6 +142,8 @@ var idPattern = regexp.MustCompile(`^[a-z0-9]{26}$`)
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
+func ValidService(code string) bool { return servicePattern.MatchString(code) }
+
 // Load reads process settings from ENV and all workflow Markdown files atomically.
 // Secrets are resolved only when constructing clients, so validate remains offline.
 func Load() (Config, error) {

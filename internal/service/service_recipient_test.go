@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 )
 
 func TestVerifiedServiceRecipient(t *testing.T) {
@@ -141,9 +143,52 @@ Assistant.
 	if _, _, err := projectAccess(*w.Access, roster, peer); err == nil {
 		t.Fatal("bot authored input")
 	}
-	tools, err := participantTools(t.Context(), w, roster)
+	legacy := w
+	legacy.ParticipantTools = []string{"unrelated-legacy-service"}
+	tools, err := participantTools(t.Context(), legacy, roster)
 	if err != nil || !slices.Equal(tools, []string{"agent-memory"}) {
 		t.Fatal(tools, err)
+	}
+	for _, status := range []int{200, 403, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/services" {
+					t.Error("unexpected Core request")
+					out.WriteHeader(404)
+					return
+				}
+				out.WriteHeader(status)
+				if status == http.StatusOK {
+					_ = json.NewEncoder(out).Encode(map[string]any{"items": []map[string]any{{"code": "unrelated-service"}}})
+				} else {
+					_ = json.NewEncoder(out).Encode(map[string]any{"error": map[string]string{"code": "service_access_denied", "message": traceSecret}})
+				}
+			}))
+			defer srv.Close()
+			c, err := orpheus.New(config.Config{Orpheus: config.Endpoint{BaseURL: srv.URL}}, "synthetic")
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := &Engine{API: c, Bot: e.Bot}
+			log := captureTrace(t, check)
+			ctx := check.trace(key, traceReply).bind(t.Context())
+			chosen, err := check.installedTools(ctx, legacy, roster)
+			log.one(t, traceReply, "provider", "seen", "tools_resolved")
+			if len(chosen) > 0 || strings.Contains(log.String(), "denied") {
+				t.Fatal("catalog became an authority")
+			}
+			if status == http.StatusOK {
+				if err != nil {
+					t.Fatal(err)
+				}
+				log.one(t, traceReply, "route", "skipped", "tool_not_installed")
+				return
+			}
+			if _, denied := errors.AsType[*audienceDenial](err); err == nil || denied || orpheus.Code(err) != "" || strings.Contains(err.Error(), traceSecret) {
+				t.Fatal("catalog response confused with participant denial")
+			}
+			log.one(t, traceReply, "route", "failed", "service_catalog_unavailable")
+		})
 	}
 	noPeer := []string{mm.bot, human}
 	if audienceRevision(w, roster) == audienceRevision(w, noPeer) {

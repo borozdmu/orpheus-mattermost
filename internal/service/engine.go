@@ -674,8 +674,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		switch {
 		case accepted(frozen, snapshot):
 			e.clear(key)
-		case (len(frozen.Workflow.ParticipantTools) > 0 || len(w.ParticipantTools) > 0) &&
-			(!w.RetainsRevision(frozen.Workflow.EffectiveRevision) || !slices.Equal(frozen.Workflow.ParticipantTools, w.ParticipantTools)):
+		case (frozen.Workflow.ParticipantRouting || w.ParticipantRouting) &&
+			!w.RetainsRevision(frozen.Workflow.EffectiveRevision):
 			// A missing receipt cannot settle an uncertain request. Never send
 			// an unattempted old service selection after a configuration change.
 			if !frozen.toolAttempted {
@@ -988,7 +988,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 			frozen.Envelope.AccessContext = access
 			frozen.Envelope.AccessProof = proof
-			if len(w.ParticipantTools) > 0 {
+			if w.ParticipantRouting {
 				resolved, resolveErr := resolveLiveHumans(ctx, *w.Access, proof.AudienceSubjects)
 				if resolveErr != nil {
 					return resolveErr
@@ -999,13 +999,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if resolveErr != nil || !reflect.DeepEqual(scope, access.ScopeContext) {
 					return errors.New("tool audience changed during admission")
 				}
-				chosen, checkErr := participantTools(ctx, bound, proof.AudienceSubjects)
+				chosen, checkErr := e.installedTools(ctx, bound, proof.AudienceSubjects)
 				if checkErr != nil {
 					return checkErr
 				}
 				liveFileAccess = resolved
 				proof.ParticipantTools = chosen
-				frozen.Workflow.Services = append(slices.Clone(w.Services), chosen...)
+				frozen.Workflow.Services = withGrantedServices(w.Services, chosen)
 				if frozen.Session != "" {
 					var previous *conversation.AccessProof
 					if latest != nil && latest.Latest() != nil {
@@ -1172,7 +1172,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return err
 		}
 	}
-	if len(p.Workflow.ParticipantTools) > 0 && p.Run == "" {
+	if p.Workflow.ParticipantRouting && p.Run == "" {
 		proof := p.Envelope.AccessProof
 		if proof == nil {
 			return errors.New("missing tool proof")
@@ -1205,7 +1205,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			}
 			return nil
 		}
-		chosen, checkErr := participantTools(ctx, bound, roster)
+		chosen, checkErr := e.installedTools(ctx, bound, roster)
 		if checkErr != nil {
 			return checkErr
 		}
