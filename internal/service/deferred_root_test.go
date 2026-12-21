@@ -4,11 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/orpheus-agents/orpheus/agentcontract"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/orpheus-agents/orpheus/agentcontract"
 )
 
 func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
