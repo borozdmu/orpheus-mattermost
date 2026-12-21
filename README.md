@@ -277,6 +277,14 @@ must confirm each source account, bot registration and owner before activation.
 
 ### Ordinary text conversations
 
+Для роли с проверкой участников через Provider можно указать
+`access_context.service_recipient` — идентификатор служебного бота
+Mattermost. Приёмник проверяет, что это действующая учётная запись бота.
+Она может видеть ответы, но не может быть автором запроса или добавлять
+права участникам. При входе или выходе бота до публикации приёмник
+удерживает подготовленный ответ и файлы. Все люди проходят проверку
+назначений, включая групповые личные беседы в текстовом режиме.
+
 A resource-free workflow can set `access_context.ordinary_agent_use: true`,
 `channel_only: true`, an identity namespace and its own bot ID. Give it a
 distinct workflow ID, an audited role profile, a clean sandbox template and the

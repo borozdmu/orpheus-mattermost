@@ -85,6 +85,11 @@ func (e *Engine) observeOrdinary(ctx context.Context, w config.Workflow, key con
 		}
 		recipients = append(recipients, ordinaryRecipient{ID: id, Kind: kind})
 	}
+	if ch.Type == "G" {
+		if err := e.confirmGroupCards(ctx, w, recipients, ids); err != nil {
+			return empty, err
+		}
+	}
 	after, rev, err := e.ordinaryRoster(ctx, ch)
 	if err != nil || !slices.Equal(ids, after) || rev != revision {
 		return empty, unavailable()
@@ -94,6 +99,29 @@ func (e *Engine) observeOrdinary(ctx context.Context, w config.Workflow, key con
 		return empty, unavailable()
 	}
 	return ordinaryObservation{Complete: true, Destination: ch.ID, ObservedAt: start.Unix(), Recipients: recipients, Source: key.Source}, nil
+}
+
+// The text-only group handler shares the signed route's directory. The
+// usual ordinary admission is still required for every author.
+func (e *Engine) confirmGroupCards(ctx context.Context, w config.Workflow, recipients []ordinaryRecipient, ids []string) error {
+	e.corporateMu.RLock()
+	cfg := e.Config
+	if e.corporateConfig != nil {
+		cfg = *e.corporateConfig
+	}
+	e.corporateMu.RUnlock()
+	for _, signed := range cfg.Workflows {
+		if !signed.ParticipantRouting || signed.Mattermost != w.Mattermost || signed.Access == nil || signed.Access.BotID != w.Access.BotID || signed.Access.Namespace != w.Access.Namespace {
+			continue
+		}
+		for _, r := range recipients {
+			if (r.Kind == "bot") != (r.ID == signed.Access.BotID || signed.Access.IsServiceRecipient(r.ID)) {
+				return unavailable()
+			}
+		}
+		return confirmAccountCards(ctx, signed.Access, ids)
+	}
+	return nil
 }
 
 // An output can answer several mentions. Recover every original author from

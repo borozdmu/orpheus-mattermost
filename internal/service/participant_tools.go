@@ -26,10 +26,15 @@ func participantTools(ctx context.Context, w config.Workflow, roster []string) (
 	if err != nil {
 		return nil, denied
 	}
+	recipients := 1
 	people := map[string]config.SubjectID{}
 	bots := map[string]map[string]config.SubjectID{}
 	for _, id := range roster {
 		if id == a.BotID {
+			continue
+		}
+		if a.IsServiceRecipient(id) {
+			recipients++
 			continue
 		}
 		if b := a.RegisteredBot(id); b != nil {
@@ -42,7 +47,7 @@ func participantTools(ctx context.Context, w config.Workflow, roster []string) (
 		}
 		people[id] = person
 	}
-	if len(people) == 0 || len(people)+len(bots)+1 != len(roster) {
+	if len(people) == 0 || len(people)+len(bots)+recipients != len(roster) {
 		return nil, denied
 	}
 	address, err := accountDirectoryURL(sharedProviderDirectory)

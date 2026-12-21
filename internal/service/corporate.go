@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,7 +31,7 @@ func corporateReaders(w config.Workflow, roster []string) ([]agentcontract.Princ
 		return nil, err
 	}
 	for _, id := range roster {
-		if id == w.Access.BotID {
+		if id == w.Access.BotID || w.Access.IsServiceRecipient(id) {
 			continue
 		}
 		mapped, ok := w.Access.IdentityProjection.Subjects[id]
@@ -62,6 +63,17 @@ func corporateReaders(w config.Workflow, roster []string) ([]agentcontract.Princ
 	}
 	return readers, nil
 }
+
+// Both execution bots are outside the employee directory. Bind the
+// optional service recipient to the signed assignment so its arrival or
+// departure invalidates confirmation even when every human stays.
+func audienceRevision(w config.Workflow, roster []string) string {
+	if w.Access != nil && w.Access.ServiceRecipient != "" && slices.Contains(roster, w.Access.ServiceRecipient) {
+		return w.EffectiveRevision + ":service:" + w.Access.ServiceRecipient
+	}
+	return w.EffectiveRevision
+}
+
 func corporateAssignment(p *pending) error {
 	return signCorporateAssignment(p, nil)
 }
@@ -97,7 +109,7 @@ func signCorporateAssignment(p *pending, predecessor *agentcontract.Assignment) 
 	for _, m := range p.Messages {
 		text = append(text, m.Text)
 	}
-	task := agentcontract.Assignment{Audience: *proof.Audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: strings.Join(text, "\n\n"), Delivery: agentcontract.Route{Connector: "mattermost", Source: p.Envelope.Source, Chat: p.Envelope.Channel, Thread: p.Envelope.Root, Message: p.Envelope.Anchor}, Confirmation: agentcontract.Confirmation{Revision: w.EffectiveRevision, ObservedAt: a.ContextObservedAt}}
+	task := agentcontract.Assignment{Audience: *proof.Audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: strings.Join(text, "\n\n"), Delivery: agentcontract.Route{Connector: "mattermost", Source: p.Envelope.Source, Chat: p.Envelope.Channel, Thread: p.Envelope.Root, Message: p.Envelope.Anchor}, Confirmation: agentcontract.Confirmation{Revision: audienceRevision(w, proof.AudienceSubjects), ObservedAt: a.ContextObservedAt}}
 	if stage := p.Envelope.Report; stage != nil {
 		card, err := loadReportCard()
 		if err != nil {
@@ -155,12 +167,12 @@ func (e *Engine) confirmCorporate(ctx context.Context, a agentcontract.Assignmen
 		return denied
 	}
 	key := conversation.Key{Source: e.SourceID, Workflow: w.ID, Channel: a.Delivery.Chat, Root: a.Delivery.Thread}
-	if w.EffectiveRevision != a.Confirmation.Revision {
-		return denied
-	}
 	roster, _, err := e.confirmAudience(ctx, *w, key)
 	if err != nil {
 		return errors.Join(denied, err)
+	}
+	if audienceRevision(*w, roster) != a.Confirmation.Revision {
+		return denied
 	}
 	readers, err := corporateReaders(*w, roster)
 	if err != nil {
@@ -179,14 +191,14 @@ func (e *Engine) confirmCorporate(ctx context.Context, a agentcontract.Assignmen
 	return nil
 }
 
-// confirmPublicBotOutput authenticates the historical assignment and compares it
+// confirmBotOutput authenticates the historical assignment and compares it
 // with this publication's fresh roster, policy and final audience observation.
-func (e *Engine) confirmPublicBotOutput(ctx context.Context, env conversation.Envelope, key conversation.Key, roster []string, observed time.Time) error {
+func (e *Engine) confirmBotOutput(ctx context.Context, env conversation.Envelope, key conversation.Key, roster []string, observed time.Time, serviceRecipient bool) error {
 	ch, err := e.MM.Channel(ctx, key.Channel)
 	if err != nil {
 		return err
 	}
-	if ch.Type != "O" && env.AccessProof.Audience != nil && env.AccessProof.Audience.ChannelType != "O" {
+	if ch.Type != "O" && env.AccessProof.Audience != nil && env.AccessProof.Audience.ChannelType != "O" && !serviceRecipient {
 		return nil
 	}
 	if env.AccessContext.Assignment == nil {
@@ -212,7 +224,7 @@ func (e *Engine) confirmPublicBotOutput(ctx context.Context, env conversation.En
 		return errWithholdOutput
 	}
 	copy := a
-	copy.Agent, copy.Confirmation.Revision = w.AgentID, w.EffectiveRevision
+	copy.Agent, copy.Confirmation.Revision = w.AgentID, audienceRevision(*w, roster)
 	copy.ProviderContext = env.AccessContext.ScopeContext
 	copy.Readers, err = corporateReaders(*w, roster)
 	if err != nil {

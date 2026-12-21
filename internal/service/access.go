@@ -61,6 +61,12 @@ func projectAccess(binding config.Access, audience []string, actor string) (api.
 			return nil, nil, errors.New("invalid protected audience")
 		}
 		seen[id] = true
+		if binding.IsServiceRecipient(id) {
+			if actor == id {
+				return nil, nil, errors.New("service recipient cannot author inputs")
+			}
+			continue
+		}
 		if binding.Peer != nil && id == binding.Peer.ID {
 			continue
 		}

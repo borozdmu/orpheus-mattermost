@@ -519,3 +519,49 @@ func TestParticipantRouting(t *testing.T) {
 		t.Fatal("reopened denied channel")
 	}
 }
+
+func TestDisjointOrdinaryGroupRoute(t *testing.T) {
+	c, err := example(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := c.Workflows[0]
+	w.AgentID = "assistant"
+	w.ParticipantRouting = true
+	w.Services = []string{"kord"}
+	w.Links.Enabled = new(false)
+	w.StartOnMention = new(true)
+	w.PrivateChannels, w.DirectMessages, w.PublicTeamAudience = true, true, true
+	w.Access = &Access{Namespace: "mattermost:assistant", BotID: strings.Repeat("b", 26), VerifyAccountCards: true, ConnectorInput: true, LocalFiles: true, ServiceRecipient: strings.Repeat("x", 26), ScopeContext: map[string]any{"agent_id": w.AgentID, "policy_space_id": "members"}, IdentityProjection: IdentityProjection{ActorField: "actor_user_id", AudienceField: "reader_user_ids"}}
+	group := w
+	group.ID = "ordinary"
+	group.AgentID = ""
+	group.Services = nil
+	group.Access = &Access{Namespace: w.Access.Namespace, BotID: w.Access.BotID, ChannelOnly: true, OrdinaryAgentUse: true}
+	group.PrivateChannels, group.DirectMessages, group.PublicTeamAudience, group.ParticipantRouting = false, false, false, false
+	group.GroupMessages = true
+	group.SendCommentary = new(false)
+	c.Workflows = []Workflow{group, w}
+	if err = c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"G", "D", "P", "O"} {
+		route, err := c.Route(strings.Repeat("r", 26), kind)
+		if err != nil || route == nil || route.OrdinaryUse() != (kind == "G") {
+			t.Fatal(kind, err)
+		}
+	}
+	c.Workflows[0].PrivateChannels = true
+	if c.validate() == nil {
+		t.Fatal("overlap allowed")
+	}
+	c.Workflows = []Workflow{w}
+	for _, id := range []string{w.Access.BotID, "bad"} {
+		a := *w.Access
+		a.ServiceRecipient = id
+		c.Workflows[0].Access = &a
+		if c.validate() == nil {
+			t.Fatal("invalid service recipient")
+		}
+	}
+}

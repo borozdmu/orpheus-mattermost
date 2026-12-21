@@ -454,7 +454,7 @@ func (c *Config) validate() error {
 		if w.Links.MaxLinks < 1 || w.Links.MaxLinks > 5 || w.Links.MaxPosts < 2 || w.Links.MaxPosts > 20 {
 			return errors.New("invalid link expansion limits")
 		}
-		if len(w.ChatAccess) == 0 && w.LocalBeforeRunPython != "" && (len(w.LocalBeforeRunPython) > 64<<10 || len(sandbox.LocalBeforeRun(w.LocalBeforeRunPython)) > 64<<10 || strings.ContainsRune(w.LocalBeforeRunPython, 0) || w.Access == nil || !w.Access.LocalServices) {
+		if len(w.ChatAccess) == 0 && w.LocalBeforeRunPython != "" && (len(w.LocalBeforeRunPython) > 64<<10 || len(sandbox.LocalBeforeRun(w.LocalBeforeRunPython)) > 64<<10 || strings.ContainsRune(w.LocalBeforeRunPython, 0) || w.Access == nil || !w.Access.LocalServices && (!w.ParticipantRouting || !w.Access.ConnectorInput || !w.Access.LocalFiles)) {
 			return errors.New("local before-run Python requires local services and at most 64 KiB without NUL")
 		}
 		if a := w.Access; a != nil {
@@ -530,7 +530,7 @@ func (c *Config) validate() error {
 			if w.DirectMessages && other.DirectMessages && (!w.scopedDirectRoute() || !other.scopedDirectRoute()) {
 				return errors.New("direct message workflows must have disjoint signed routes or an ordinary fallback")
 			}
-			if len(w.IncludeIDs) == 0 && len(other.IncludeIDs) == 0 {
+			if len(w.IncludeIDs) == 0 && len(other.IncludeIDs) == 0 && !separateGroupRoute(w, other) && !separateGroupRoute(other, w) {
 				return errors.New("multiple generic workflows")
 			}
 			for _, id := range w.IncludeIDs {
@@ -562,6 +562,13 @@ func (w Workflow) scopedDirectRoute() bool {
 		}
 	}
 	return true
+}
+
+// Group DMs have no exact corporate assignment in the Core protocol.
+// The existing ordinary handler may own them alongside a disjoint signed route.
+func separateGroupRoute(group, signed Workflow) bool {
+	return group.OrdinaryUse() && group.GroupMessages && !group.PublicTeamAudience && !group.DirectMessages && !group.PrivateChannels &&
+		signed.ParticipantRouting && !signed.GroupMessages && signed.Access.BotID == group.Access.BotID && signed.Access.Namespace == group.Access.Namespace
 }
 
 func (c Config) Route(channelID, kind string) (*Workflow, error) {
