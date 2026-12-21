@@ -59,7 +59,7 @@ func (m *Manager) importWorkbook(w http.ResponseWriter, r *http.Request) {
 	for _, connection := range m.connections {
 		e := connection.runtime.Engine
 		route, err := e.corporateRoute(card.Channel, "P")
-		if err != nil || route.ID != card.Workflow || route.Access == nil || route.Draining || !route.Access.VerifyAccountCards || e.SourceID != route.Mattermost.Source(route.Access.BotID) {
+		if err != nil || !workbookRoute(*route, card) || route.Access == nil || route.Draining || !route.Access.VerifyAccountCards || e.SourceID != route.Mattermost.Source(route.Access.BotID) {
 			continue
 		}
 		deadline := time.Now().Add(55 * time.Second)
@@ -106,6 +106,12 @@ func hasWorkbookRecipient(readers []agentcontract.Principal, g reportjob.Workboo
 	return false
 }
 
+// The protected card pins a single source thread. This lookup never selects
+// a route for new work or supplies permissions to the workbook recipient.
+func workbookRoute(w config.Workflow, card reportjob.Card) bool {
+	return w.ID == card.Workflow || w.ParticipantRouting && slices.Contains(w.HistoryNamespaces, card.Workflow)
+}
+
 func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, card reportjob.Card, g reportjob.WorkbookGrant, request reportjob.ImportRequest) ([]byte, error) {
 	return e.readGrantedWorkbook(ctx, w, card, g, request, reportjob.LoadOwnerWorkbookCorrection)
 }
@@ -113,10 +119,10 @@ func (e *Engine) importFinalWorkbook(ctx context.Context, w config.Workflow, car
 func (e *Engine) readGrantedWorkbook(ctx context.Context, w config.Workflow, card reportjob.Card, g reportjob.WorkbookGrant, request reportjob.ImportRequest,
 	loadCorrection func(reportjob.WorkbookGrant, string) (reportjob.OwnerWorkbookCorrection, error)) ([]byte, error) {
 	mm, ok := e.MM.(workbookRecipient)
-	if !ok || w.Access == nil {
+	if !ok || w.Access == nil || !workbookRoute(w, card) {
 		return nil, errReportBinding
 	}
-	key := conversation.Key{Source: e.SourceID, Workflow: w.ID, Channel: card.Channel, Root: card.Thread}
+	key := conversation.Key{Source: e.SourceID, Workflow: card.Workflow, Channel: card.Channel, Root: card.Thread}
 	snap, err := e.API.Snapshot(ctx, key)
 	if err != nil {
 		return nil, err
@@ -125,8 +131,20 @@ func (e *Engine) readGrantedWorkbook(ctx context.Context, w config.Workflow, car
 	if err != nil {
 		return nil, err
 	}
-	env, err := protectedContract(s, r, w, key)
-	if err != nil || env.Report == nil || !env.Report.Valid(card) || !reportInputBound(w, env, card) || !reportMethodInputBound(env, card) {
+	source := w
+	if w.ParticipantRouting && slices.Contains(w.HistoryNamespaces, card.Workflow) {
+		source.ID = card.Workflow
+		recorded, readErr := contract(*s, *r)
+		if readErr != nil || recorded.Report == nil || recorded.Key() != key {
+			return nil, errReportBinding
+		}
+		source, err = reportHistoryBinding(ctx, source, recorded, card, e.SourceID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	env, err := protectedContract(s, r, source, key)
+	if err != nil || env.Report == nil || !env.Report.Valid(card) || !reportInputBound(source, env, card) || !reportMethodInputBound(env, card) {
 		return nil, errReportBinding
 	}
 	method := card.Method
@@ -173,7 +191,7 @@ func (e *Engine) readGrantedWorkbook(ctx context.Context, w config.Workflow, car
 	}
 	sender := e.Bot.ID
 	if correction != nil {
-		origin := reportRequest{e: e, w: w, card: card, env: env, run: *r}
+		origin := reportRequest{e: e, w: source, card: card, env: env, run: *r}
 		if _, err := origin.checkpointReceipt(ctx, snap, &delivery.Publisher{Posts: posts}); err != nil {
 			return nil, err
 		}
