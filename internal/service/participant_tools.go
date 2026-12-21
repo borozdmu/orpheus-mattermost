@@ -66,16 +66,25 @@ func participantTools(ctx context.Context, w config.Workflow, roster []string) (
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	trace := traceFrom(ctx)
 	response, err := accountDirectoryHTTP.Do(req)
 	if err != nil {
+		trace.providerFailure(0)
 		return nil, denied
 	}
 	defer func() { _ = response.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 4097))
 	if err != nil || response.StatusCode != http.StatusOK || len(raw) > 4096 {
+		trace.providerFailure(response.StatusCode)
 		return nil, denied
 	}
-	return grantedTools(raw, id, w.ParticipantTools)
+	chosen, err := grantedTools(raw, id, w.ParticipantTools)
+	if err != nil {
+		trace.providerFailure(response.StatusCode)
+	} else {
+		trace.log("provider", "seen", "tools_resolved")
+	}
+	return chosen, err
 }
 
 func grantedTools(raw []byte, id string, ceiling []string) ([]string, error) {
