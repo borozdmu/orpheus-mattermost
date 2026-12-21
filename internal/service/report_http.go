@@ -177,7 +177,7 @@ func (x *reportRequest) current(ctx context.Context) error {
 	if x.assignment.ReportJob != nil {
 		return x.e.reportRoute(ctx, x.env, x.assignment)
 	}
-	return x.e.confirmCorporate(ctx, x.assignment)
+	return x.e.reportDeliveryRoute(ctx, x.env, x.assignment)
 }
 
 func (x *reportRequest) permit(ctx context.Context, sha, purpose string) error {
@@ -195,7 +195,7 @@ func (x *reportRequest) permit(ctx context.Context, sha, purpose string) error {
 		return transferAt("source-permit", err)
 	}
 	if x.assignment.ReportJob != nil && (purpose == "upload" || purpose == "publish") {
-		if err := x.e.confirmCorporate(ctx, x.assignment); err != nil {
+		if err := x.e.reportDeliveryRoute(ctx, x.env, x.assignment); err != nil {
 			return transferAt("recipients", err)
 		}
 	}

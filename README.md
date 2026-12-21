@@ -56,7 +56,7 @@ reconstruct what happened before it was enabled.
 
 ## Chat model settings
 
-Channel administrators and system administrators can post `@bot /model` to list the current selection and the available model and effort pairs. Post `@bot /model <model> <effort>` to select one for new threads in that channel. In direct messages, a system administrator can use `/model`. The bot stores the selection in its own Mattermost preferences. Configure the workflow's base profile and any named variants (`<base>--<variant>`) in Orpheus. Existing conversations retain their selected profile.
+On routes without participant model selection, channel administrators and system administrators can post `@bot /model` to list the current selection and the available model and effort pairs. Post `@bot /model <model> <effort>` to select one for new threads in that channel. In direct messages, a system administrator can use `/model`. The bot stores the selection in its own Mattermost preferences. Configure the workflow's base profile and any named variants (`<base>--<variant>`) in Orpheus. Existing conversations retain their selected profile.
 
 ## Run
 
@@ -239,7 +239,7 @@ workspace edits. Before each run, local initialization moves that tool's earlier
 `files/` folder to `previous-runs/`, so a continued session exports only new results. The tool must seal its approved results in the host relay.
 The connector obtains that manifest and bytes only through
 `/run/orpheus-output/output.sock`, verifies identities, size and hash, rechecks
-channel access before upload and publication, and uploads using its own token.
+the accepted assignment and native address before each participant upload and publication, and uploads using its own token.
 Only the relay's text derivative formats are accepted, unless
 `access_context.local_files_original: true` is set: then the connector accepts
 the relay's verified original XLSX, DOCX, PDF, CSV, TXT or MD files under the
@@ -360,6 +360,42 @@ The receiver blocks shared channels, malformed values and duplicate flags.
 This check also covers ordinary audience reads, report delivery and file
 permissions. A local channel still needs a complete audience and all applicable
 directory and Provider checks.
+
+### Keep an admitted run through delivery
+
+For ordinary signed participant requests, the receiver signs both Core admission
+paths and sets `continuous_run` before sealing the assignment. Provider decides
+permissions for the full audience at admission. A new task needs its own
+assignment. The accepted task retains its original permissions through renewal
+and answer delivery. Before uploading files or posting, the receiver verifies
+the sealed assignment, bot, original channel, thread and local channel type.
+It never reevaluates this run against a later roster. A registered receive-only
+service bot cannot author input. Reports keep their separate publication journal
+and source permits.
+
+Core records an attempt in the existing session operations journal before
+Mattermost receives a post. Only the winning claim can send. A missing response
+holds that part and the rest of the answer across restarts. A verified receipt
+can resume the remaining parts. A confirmed post stays final after deletion.
+An explicit rate-limit rejection permits a new claim. Unknown and permanent
+failures remain visible in the run's delivery records and technical trace,
+without posting another notice or blocking independent tasks.
+
+Drain the previous receiver before switching. Its completed assignments have
+no durable attempt record and remain history. If an earlier run is still open,
+stop the rollout and let that receiver finish. Preserve prior history namespaces,
+the original replay boundary and deferred roots. Changing the supported channel
+types or queue concurrency alone does not reset a private thread. Reopening
+file references requires the same thread, an unchanged source post and coverage
+of all current readers by the original grant. Public references stay on their
+original team. Static pre-migration imports retain their private-channel scope.
+
+Set `admit_from` to a fixed UTC millisecond before draining the previous
+receiver. The rollout must abort if that receiver accepts another request.
+New posts at or after this instant, including those created while the process
+is stopped, are eligible for admission. Prior posts can still supply context
+and authorized attachments. Never move `reconcile_from` to activate a channel
+type or new permissions.
 
 ### Hold unanswered roots during a cutover
 

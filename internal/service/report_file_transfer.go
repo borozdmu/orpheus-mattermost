@@ -55,11 +55,11 @@ func (x *reportRequest) beforeTransfer(ctx context.Context, action, sha string) 
 		if err := x.recordPublication(ctx, action, sha); err != nil {
 			return err
 		}
-		// The journal fsync may wait. Check the still-live route and recipients
+		// The journal fsync may wait. Check the still-live route and signed binding
 		// again before handing the file or post to the external client.
 		checkErr = transferAt("origin-route", x.current(ctx))
 		if checkErr == nil && x.assignment.ReportJob != nil {
-			checkErr = transferAt("recipients", x.e.confirmCorporate(ctx, x.assignment))
+			checkErr = transferAt("recipients", x.e.reportDeliveryRoute(ctx, x.env, x.assignment))
 		}
 	}
 	if checkErr == nil {

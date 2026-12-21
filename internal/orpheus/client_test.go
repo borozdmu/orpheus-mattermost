@@ -1,6 +1,7 @@
 package orpheus
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
+	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -712,5 +714,46 @@ func TestSignedConnectorInputWithLocalFilesInstallsLocalExport(t *testing.T) {
 	}
 	if hooks == nil || hooks.BeforeRun == nil || *hooks.BeforeRun != sandbox.LocalBeforeRun("") || hooks.AfterRun == nil || *hooks.AfterRun != sandbox.LocalAfterRun() {
 		t.Error("connector input with local files must install the pinned prepare and export hooks")
+	}
+}
+
+func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
+	secret := strings.Repeat("x", 40)
+	t.Setenv("ORPHEUS_AUDIENCE_SECRET", secret)
+	sid := uuid.NewString()
+	calls := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		key, parseErr := uuid.Parse(r.Header.Get("Idempotency-Key"))
+		if err != nil || parseErr != nil || !agentcontract.VerifyAssignmentRequest(secret, r.URL.Path, key, sha256.Sum256(body), r.Header.Get(agentcontract.AssignmentRequestHeader)) {
+			t.Error("unsigned admission", err, parseErr)
+		}
+		calls = append(calls, r.URL.Path)
+		out.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(out).Encode(map[string]string{"session_id": sid, "run_id": uuid.NewString(), "message_id": uuid.NewString()})
+	}))
+	defer server.Close()
+	client, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := config.Workflow{AgentID: "finance", ParticipantRouting: true, Access: &config.Access{ConnectorInput: true}, Services: []string{"kord"}, Mattermost: config.Endpoint{TokenEnv: "PRIVATE_BOT_TOKEN"}}
+	actor := agentcontract.Principal{Namespace: "mm", ID: "owner", PrincipalID: "42"}
+	a := agentcontract.Assignment{Schema: agentcontract.Version, ContinuousRun: true, InvocationID: uuid.New(), Agent: "finance", Author: actor, Readers: []agentcontract.Principal{actor}, Delivery: agentcontract.Route{Connector: "mattermost", Source: "source", Chat: "room", Thread: "root", Message: "request"}, Audience: agentcontract.Audience{Kind: "exact", Instance: "source", ChannelID: "room", ChannelType: "P", Complete: true}, Confirmation: agentcontract.Confirmation{ObservedAt: time.Now().UTC()}, Text: "sample"}
+	if err = a.Seal(secret); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := conversation.Envelope{ConnectorInput: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(raw)), InvocationID: a.InvocationID}}
+	for _, session := range []string{"", sid} {
+		if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, session, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(calls, []string{"/api/v1/sessions", "/api/v1/sessions/" + sid + "/runs"}) {
+		t.Fatal(calls)
 	}
 }

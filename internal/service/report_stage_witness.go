@@ -125,7 +125,7 @@ func (e *Engine) confirmReportStage(ctx context.Context, a agentcontract.Assignm
 		env = active.env
 	}
 	signed, err := reportAssignment(env, card, e.SourceID)
-	if err != nil || signed.Confirmation.Digest != a.Confirmation.Digest || !reportInputBound(*w, env, card) || !reportMethodInputBound(env, card) || frozenReportContext(env, *w, signed) != nil {
+	if err != nil || signed.Confirmation.Digest != a.Confirmation.Digest || !reportInputBound(*w, env, card) || !reportMethodInputBound(env, card) || frozenAssignmentContext(env, *w, signed) != nil {
 		return errReportBinding
 	}
 	if err = e.reportRoute(ctx, env, signed); err != nil {

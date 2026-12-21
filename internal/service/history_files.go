@@ -20,8 +20,25 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 	if history == nil || !w.ParticipantRouting || !live.VerifyAccountCards || live.LocalPolicy() || live.ConnectorInput ||
 		w.ID != key.Workflow || w.AgentID == "" ||
 		live.ScopeContext["agent_id"] != w.AgentID || len(live.IdentityProjection.Subjects) == 0 ||
-		proof == nil || proof.Audience == nil || proof.Audience.Kind != "exact" || proof.Audience.ChannelType != "P" ||
+		proof == nil || proof.Audience == nil ||
 		len(proof.AudienceSubjects) < 2 || !slices.Contains(proof.AudienceSubjects, live.BotID) || proof.Audience.ChannelID != key.Channel || !proof.Audience.Complete || p.Session != "" || p.Run != "" || p.Envelope.Report != nil {
+		return
+	}
+	current := proof.Audience
+	switch current.ChannelType {
+	case "P":
+		if current.Kind != "exact" {
+			return
+		}
+	case "D", "G":
+		if !protectedChannelType(w, current.ChannelType) || current.Kind != "exact" || current.Validate() != nil {
+			return
+		}
+	case "O":
+		if !w.PublicTeamAudience || current.Kind != "team-current" || current.Validate() != nil || len(current.Groups) != 1 || current.Groups[0].Instance != current.Instance {
+			return
+		}
+	default:
 		return
 	}
 	// Rebuild the old digest solely from identities confirmed on this turn.
@@ -64,15 +81,17 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 			// under this workflow, verify the original receipt under the live
 			// policy and require all current recipients to be covered.
 			source := previous
-			if env.Revision == w.EffectiveRevision {
+			if w.RetainsRevision(env.Revision) {
 				original := env.AccessProof.Audience
-				if original == nil || original.Kind != "exact" || original.ChannelType != "P" || original.ChannelID != key.Channel || !original.Complete ||
-					original.Instance != proof.Audience.Instance ||
+				if original == nil || original.Kind != current.Kind || original.ChannelType != current.ChannelType || original.ChannelID != key.Channel || !original.Complete ||
+					original.Instance != current.Instance ||
+					current.ChannelType != "P" && original.Validate() != nil ||
+					current.ChannelType == "O" && (len(original.Groups) != 1 || original.Groups[0].Instance != current.Instance || original.Groups[0].TeamID != current.Groups[0].TeamID) ||
 					slices.ContainsFunc(proof.AudienceSubjects, func(id string) bool { return !slices.Contains(env.AccessProof.AudienceSubjects, id) }) {
 					continue
 				}
 				source = w
-			} else if !slices.Contains(w.HistoryNamespaces, key.Workflow) || env.WindowEnd >= w.Since.UnixMilli() || env.AccessProof.ProjectionDigest != digest ||
+			} else if current.ChannelType != "P" || !slices.Contains(w.HistoryNamespaces, key.Workflow) || env.WindowEnd >= w.Since.UnixMilli() || env.AccessProof.ProjectionDigest != digest ||
 				!slices.Equal(env.AccessProof.AudienceSubjects, proof.AudienceSubjects) {
 				continue
 			}

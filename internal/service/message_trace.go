@@ -185,6 +185,12 @@ func (t messageTrace) delivered(kind, reply string, attempted bool, err error) {
 	switch {
 	case err == nil && config.ValidID(reply):
 		t.record("delivery", "sent", kind, reply)
+	case errors.Is(err, delivery.ErrUnconfirmed):
+		t.log("delivery", "uncertain", "send_unconfirmed")
+	case errors.Is(err, delivery.ErrRejected):
+		t.log("delivery", "failed", "send_rejected")
+	case errors.Is(err, delivery.ErrBinding):
+		t.log("delivery", "denied", "output_binding_invalid")
 	case errors.Is(err, errWithholdOutput):
 		t.log("delivery", "denied", "audience_changed")
 	case errors.Is(err, delivery.ErrUpload):

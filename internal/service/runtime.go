@@ -187,7 +187,7 @@ func candidateSkip(p mattermost.Post, ch mattermost.Channel, w config.Workflow, 
 		return "receive_only"
 	case strings.HasPrefix(p.Type, "system_"):
 		return "system_post"
-	case p.CreateAt < w.Since.UnixMilli():
+	case p.CreateAt < w.AdmissionFrom().UnixMilli():
 		return "before_cutover"
 	case strings.TrimSpace(p.Message) == "" && len(p.FileIDs) == 0:
 		return "empty_post"
@@ -758,7 +758,7 @@ func (r *Runtime) scan(ctx context.Context, cfg config.Config, retired []config.
 		if !due {
 			continue
 		}
-		posts, err := r.Engine.MM.Posts(ctx, ch.ID, w.Since)
+		posts, err := r.Engine.MM.Posts(ctx, ch.ID, w.AdmissionFrom())
 		if err != nil {
 			r.Logger.Error("channel replay failed", "channel", ch.ID, "class", errorClass(err))
 			return

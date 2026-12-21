@@ -584,7 +584,7 @@ func (e *Engine) reportStop(ctx context.Context, w config.Workflow, env conversa
 		if _, err := e.reportCommand(ctx, card, env); err != nil {
 			return errors.New("report origin changed")
 		}
-		return e.confirmCorporate(ctx, a)
+		return e.reportDeliveryRoute(ctx, env, a)
 	}
 	defer func() { p.BeforeCreate = nil }()
 	trace := e.trace(p.Key, env.TriggerIDs...)

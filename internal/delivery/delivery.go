@@ -13,6 +13,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	api "github.com/orpheus-agents/orpheus/client"
 )
 
 const Property = "orpheus_delivery"
@@ -53,6 +54,8 @@ type Source interface {
 	File(context.Context, string) (mattermost.FileInfo, error)
 }
 type Publisher struct {
+	Journal         Journal
+	Attempts        []api.DeliveryAttempt
 	MM              Source
 	Key             conversation.Key
 	BotID           string
@@ -146,7 +149,7 @@ func (p *Publisher) CompleteNotice(kind, run string) bool {
 	}
 	return false
 }
-func (p *Publisher) Rejected(revision string) map[string]bool {
+func (p *Publisher) Rejected(retained func(string) bool) map[string]bool {
 	ids := map[string]bool{}
 	current := map[string]mattermost.Post{}
 	for _, post := range p.Posts {
@@ -157,7 +160,7 @@ func (p *Publisher) Rejected(revision string) map[string]bool {
 		if !ok || r.Hash != attachments.Hash([]byte(post.Message)) {
 			continue
 		}
-		if r.MessageID != "input_unmapped" && (r.MessageID != "input_rejected" || r.InputHash == "" || r.Revision != revision) {
+		if r.MessageID != "input_unmapped" && (r.MessageID != "input_rejected" || r.InputHash == "" || !retained(r.Revision)) {
 			continue
 		}
 		for _, v := range r.InputVersions {
@@ -175,9 +178,12 @@ func (p *Publisher) Rejected(revision string) map[string]bool {
 func (p *Publisher) Publish(ctx context.Context, part Part) error {
 	post, r, found, e := p.find(part)
 	if e != nil {
-		return e
+		return p.preflightFailure(ctx, part.Receipt, e)
 	}
 	if found {
+		if err := p.reconcileReceipt(ctx, r, post.ID); err != nil {
+			return err
+		}
 		if p.SkipAttachments {
 			return nil
 		}
@@ -222,9 +228,12 @@ func (p *Publisher) PublishOnce(ctx context.Context, part Part) error { return p
 func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	post, r, found, e := p.find(part)
 	if e != nil {
-		return e
+		return p.preflightFailure(ctx, part.Receipt, e)
 	}
 	if found {
+		if err := p.reconcileReceipt(ctx, r, post.ID); err != nil {
+			return err
+		}
 		if p.SkipAttachments {
 			return nil
 		}
@@ -239,10 +248,30 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 		}
 		return nil
 	}
+	if prior, ok := p.prior(part.Receipt); ok {
+		switch prior.Status {
+		case "confirmed":
+			// A previously verified receipt remains final after deletion.
+			return nil
+		case "sending", "uncertain":
+			return ErrUnconfirmed
+		case "failed":
+			if prior.Reason == "send_rejected" {
+				return ErrRejected
+			}
+		}
+	}
 	attempted := false
 	var reply string
-	if p.Observe != nil {
-		defer func() { p.Observe(part.Receipt, reply, attempted, result) }()
+	if p.Observe != nil || p.Journal != nil {
+		defer func() {
+			if result != nil && !attempted && !errors.Is(result, ErrUnconfirmed) && !errors.Is(result, ErrRejected) {
+				_ = p.preflightFailure(ctx, part.Receipt, result)
+			}
+			if p.Observe != nil && (result != nil || attempted) {
+				p.Observe(part.Receipt, reply, attempted, result)
+			}
+		}()
 	}
 	part.Receipt.Attachments = slices.Clone(part.Receipt.Attachments)
 	if p.SkipAttachments {
@@ -281,15 +310,38 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 		}
 		ids = append(ids, a.FileID)
 	}
-	key := attachments.ObjectHash([]any{part.Receipt.Source, part.Receipt.Workflow, part.Receipt.SessionID, part.Receipt.RunID, part.Receipt.MessageID, part.Receipt.Part})
+	key := partID(part.Receipt)
 	if p.BeforeCreate != nil {
 		if err := p.BeforeCreate(ctx); err != nil {
 			return err
 		}
 	}
+	claim, err := p.claim(ctx, part.Receipt)
+	if err != nil {
+		return err
+	}
+	if !claim.Send {
+		return nil
+	}
 	attempted = true
 	created, e := p.MM.Create(ctx, mattermost.CreatePost{ChannelID: p.Key.Channel, RootID: p.Key.Root, Message: part.Text, FileIDs: ids, PendingID: key[:26], Props: map[string]any{Property: part.Receipt}})
 	if e != nil {
+		if p.Journal != nil {
+			action := api.DeliveryUpdateActionSendUnconfirmed
+			status := mattermost.Status(e)
+			if status == 429 {
+				action = api.DeliveryUpdateActionSendRateLimited
+			} else if status >= 400 && status < 500 && status != 408 {
+				action = api.DeliveryUpdateActionSendRejected
+			}
+			_, recordErr := p.transition(ctx, part.Receipt, claim.Attempt.AttemptID, action, "")
+			if recordErr != nil || action == api.DeliveryUpdateActionSendUnconfirmed {
+				return ErrUnconfirmed
+			}
+			if action == api.DeliveryUpdateActionSendRejected {
+				return ErrRejected
+			}
+		}
 		return e
 	}
 	p.Posts = append(p.Posts, created)
@@ -297,8 +349,13 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	if e != nil {
 		return e
 	}
-	if !exists {
-		return errors.New("created post lacks valid receipt")
+	if !exists || actual.ID == "" {
+		return ErrUnconfirmed
+	}
+	if p.Journal != nil {
+		if err := p.confirm(ctx, rec, claim.Attempt.AttemptID, actual.ID); err != nil {
+			return err
+		}
 	}
 	reply = actual.ID
 	for _, a := range rec.Attachments {

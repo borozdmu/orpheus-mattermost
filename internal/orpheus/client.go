@@ -166,6 +166,9 @@ func (c *Client) Runs(ctx context.Context, id string) ([]conversation.Run, error
 }
 func run(r api.Run) conversation.Run {
 	v := conversation.Run{CancelRequested: r.CancelRequestedAt != nil, Usage: r.Usage, ID: r.ID.String(), SessionID: r.SessionID.String(), Number: r.Number, Status: string(r.Status), Observation: ptr(r.Observation), AgentStatus: ptr(r.AgentStatus), StopReason: ptr(r.StopReason), StopMethod: ptr(r.StopMethod), CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt, DeadlineAt: r.DeadlineAt}
+	if r.Deliveries != nil {
+		v.Deliveries = *r.Deliveries
+	}
 	if r.Phase != nil {
 		v.Phase = string(*r.Phase)
 	}
@@ -513,9 +516,20 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		return conversation.Accepted{}, &Error{413, "request_too_large"}
 	}
 	var result api.Accepted
+	var editors []api.RequestEditorFn
+	if w.ParticipantRouting && e.Report == nil && access != nil && access.Assignment != nil {
+		a, err := agentcontract.Decode(*access.Assignment)
+		if err != nil {
+			return conversation.Accepted{}, err
+		}
+		if a.ContinuousRun {
+			editors = append(editors, func(_ context.Context, req *http.Request) error {
+				return agentcontract.SignAssignmentRequest(req, os.Getenv("ORPHEUS_AUDIENCE_SECRET"))
+			})
+		}
+	}
 	switch operation {
 	case "session":
-		var editors []api.RequestEditorFn
 		if methodAssignment.ReportJob != nil {
 			editors = append(editors, func(_ context.Context, req *http.Request) error {
 				return agentcontract.SignReportRequest(req, os.Getenv("ORPHEUS_AUDIENCE_SECRET"))
@@ -568,7 +582,7 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		if parseErr != nil {
 			return conversation.Accepted{}, parseErr
 		}
-		result, err = decode[api.Accepted](c.api.CreateRun(ctx, sid, &api.CreateRunParams{IdempotencyKey: &key}, runBody)) //nolint:bodyclose // decode owns and closes the response body.
+		result, err = decode[api.Accepted](c.api.CreateRun(ctx, sid, &api.CreateRunParams{IdempotencyKey: &key}, runBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.
 	case "message":
 		sid, parseErr := uuid.Parse(sessionID)
 		if parseErr != nil {
@@ -638,4 +652,22 @@ func (c *Client) Watch(ctx context.Context, sid string, notify func()) error {
 	}
 
 	return scanner.Err()
+}
+
+// RecordDelivery signs only technical identifiers and a fixed action. It
+// never includes a message, the native response or the assignment itself.
+func (c *Client) RecordDelivery(ctx context.Context, sessionID, runID string, attempt uuid.UUID, update api.DeliveryUpdate) (api.DeliveryDecision, error) {
+	sid, err := uuid.Parse(sessionID)
+	if err != nil {
+		return api.DeliveryDecision{}, err
+	}
+	rid, err := uuid.Parse(runID)
+	if err != nil {
+		return api.DeliveryDecision{}, err
+	}
+	editor := func(_ context.Context, req *http.Request) error {
+		return agentcontract.SignDeliveryRequest(req, os.Getenv("ORPHEUS_AUDIENCE_SECRET"), sid, rid)
+	}
+	params := api.RecordDeliveryParams{IdempotencyKey: attempt}
+	return decode[api.DeliveryDecision](c.api.RecordDelivery(ctx, sid, rid, &params, update, editor)) //nolint:bodyclose // decode owns and closes the response body.
 }

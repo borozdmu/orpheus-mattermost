@@ -25,6 +25,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/transcription"
+	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
 	"github.com/orpheus-agents/orpheus/client/modelcommand"
 )
@@ -201,7 +202,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	// The retired receiver was drained through Since. Its terminal outputs
 	// remain history even if somebody deleted the original post or receipt.
 	if err == nil && w.ParticipantRouting && len(w.HistoryNamespaces) > 0 && r.Terminal() &&
-		env.Key() == p.Key && env.Revision != w.EffectiveRevision && env.WindowEnd < w.Since.UnixMilli() {
+		env.Key() == p.Key && !w.RetainsRevision(env.Revision) && env.WindowEnd < w.Since.UnixMilli() {
 		return nil
 	}
 	defer func() {
@@ -219,6 +220,24 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	if err != nil {
 		return err
 	}
+	// The old receiver drains before cutover. It did not persist attempts in
+	// Core, so historical output (including a deleted receipt) must never be
+	// reinterpreted as permission to claim, upload a file or send a notice.
+	if w.ParticipantRouting && w.AgentID != "" {
+		var task agentcontract.Assignment
+		if env.AccessContext != nil && env.AccessContext.Assignment != nil {
+			task, err = agentcontract.Decode(*env.AccessContext.Assignment)
+			if err != nil {
+				return delivery.ErrBinding
+			}
+		}
+		if !task.ContinuousRun {
+			if r.Terminal() {
+				return nil
+			}
+			return errors.New("undrained historical assignment")
+		}
+	}
 	trace := e.outputTrace(env, s, r.ID)
 	ctx = trace.bind(ctx)
 	traceStatus := sync.OnceFunc(func() { trace.finished(r) })
@@ -232,12 +251,20 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		trace.observe(receipt, reply, attempted, err)
 	}
 	defer func() { p.Observe = nil }()
+	if w.ParticipantRouting && w.AgentID != "" {
+		journal, ok := e.API.(delivery.Journal)
+		if !ok {
+			return errors.New("delivery journal unavailable")
+		}
+		p.Journal, p.Attempts = journal, slices.Clone(r.Deliveries)
+		defer func() { p.Journal = nil; p.Attempts = nil }()
+	}
 	if w.OrdinaryUse() && (env.Key() != p.Key || s.AllowMultipleRuns || env.LocalFiles || s.LocalFiles || len(r.Hooks) != 0) {
 		return errors.New("ordinary output does not belong to the isolated text session")
 	}
 	if w.Access != nil {
 		defer func() {
-			if errors.Is(result, errWithholdOutput) {
+			if errors.Is(result, errWithholdOutput) || errors.Is(result, delivery.ErrBinding) {
 				result = nil
 				return
 			}
@@ -256,6 +283,9 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			}
 		}()
 		p.BeforeCreate = func(ctx context.Context) error {
+			if w.ParticipantRouting {
+				return e.participantOutput(ctx, w, p.Key, env)
+			}
 			if err := validateProtectedContext(env, w); err != nil {
 				// A later workflow revision cannot authorize a missing post from a
 				// retired projection. Leave its receipts intact and reconcile the
@@ -335,7 +365,14 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	// Export belongs to the accepted run, not today's workflow. Old local-policy
 	// runs without an export hook must not acquire a new failure notice on replay.
 	export, localFiles := outputExport(w, env, s)
-	if r.Terminal() && !stopped && export {
+	deletedExport := false
+	if r.Terminal() && !stopped && export && localFiles {
+		deletedExport, err = p.CheckLocalExport(s.ID, r.ID, r.FinalMessageID)
+		if err != nil {
+			return err
+		}
+	}
+	if r.Terminal() && !stopped && export && !deletedExport {
 		if localFiles {
 			output, err = e.localOutput(ctx, p, s, r, env, env.LocalFilesOriginal)
 		} else {
@@ -377,7 +414,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			}
 		}
 	}
-	hasAnswer := false
+	hasAnswer := deletedExport
 	for _, m := range messages {
 		if m.RunID != r.ID || m.Role != "assistant" || m.Position < 0 {
 			continue
@@ -587,6 +624,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	for _, s := range snapshot.Sessions {
 		for _, r := range s.Runs {
 			if err = e.publish(ctx, p, s, r, w); err != nil {
+				// Stop the dependent parts of this run. An unrelated answer or a
+				// new explicit request in the same thread must still make progress.
+				if errors.Is(err, delivery.ErrUnconfirmed) || errors.Is(err, delivery.ErrRejected) {
+					continue
+				}
 				return err
 			}
 		}
@@ -633,7 +675,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		case accepted(frozen, snapshot):
 			e.clear(key)
 		case (len(frozen.Workflow.ParticipantTools) > 0 || len(w.ParticipantTools) > 0) &&
-			(frozen.Workflow.EffectiveRevision != w.EffectiveRevision || !slices.Equal(frozen.Workflow.ParticipantTools, w.ParticipantTools)):
+			(!w.RetainsRevision(frozen.Workflow.EffectiveRevision) || !slices.Equal(frozen.Workflow.ParticipantTools, w.ParticipantTools)):
 			// A missing receipt cannot settle an uncertain request. Never send
 			// an unattempted old service selection after a configuration change.
 			if !frozen.toolAttempted {
@@ -644,7 +686,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			targetLost := false
 			if frozen.Run == "" && frozen.Session != "" {
 				for _, session := range snapshot.Sessions {
-					if session.ID == frozen.Session && !session.Reusable(frozen.Workflow.EffectiveRevision) {
+					if session.ID == frozen.Session && (!frozen.Workflow.RetainsRevision(session.Revision) || !session.Reusable(session.Revision)) {
 						targetLost = true
 					}
 				}
@@ -684,7 +726,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if len(snapshot.Sessions) > 0 {
 		latest = &snapshot.Sessions[len(snapshot.Sessions)-1]
 	}
-	initial := w.OrdinaryUse() || latest == nil || !latest.Reusable(w.EffectiveRevision)
+	initial := w.OrdinaryUse() || latest == nil || !w.RetainsRevision(latest.Revision) || !latest.Reusable(latest.Revision)
 	if run != nil && (w.AgentID != "" || w.OrdinaryUse()) {
 		traceFrom(ctx).log("queue", "waiting", "active_run")
 		return nil
@@ -695,7 +737,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		initial = false
 	}
-	rejected := p.Rejected(w.EffectiveRevision)
+	rejected := p.Rejected(w.RetainsRevision)
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
 		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username)
 	})

@@ -242,7 +242,7 @@ func (b Builder) deferredRoot(key Key, ch mattermost.Channel, p, anchor mattermo
 	if len(b.Workflow.DeferredRoots) == 0 || !b.Workflow.ParticipantRouting || !b.TriggerOnly || ch.Type != "P" ||
 		ch.ID != key.Channel || p.ChannelID != key.Channel || p.ID != key.Root || p.RootID != "" ||
 		p.UserID == b.Bot.ID || p.EditAt != 0 || p.DeleteAt != 0 || p.Type != "" || len(p.FileIDs) != 0 || p.Props["attachments"] != nil || p.Props["from_webhook"] != nil ||
-		p.CreateAt >= b.Workflow.Since.UnixMilli() || anchor.CreateAt < b.Workflow.Since.UnixMilli() ||
+		p.CreateAt >= b.Workflow.Since.UnixMilli() || anchor.CreateAt < b.Workflow.AdmissionFrom().UnixMilli() ||
 		anchor.ChannelID != key.Channel || anchor.RootID != key.Root || !AddressesBot(anchor.Message, b.Workflow, b.Bot.Username) {
 		return false
 	}
@@ -320,7 +320,7 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 	var candidates []mattermost.Post
 	pendingTriggers := map[string]bool{}
 	for _, p := range posts {
-		if p.DeleteAt != 0 || p.UserID == b.Bot.ID || strings.HasPrefix(p.Type, "system_") || p.CreateAt < b.Workflow.Since.UnixMilli() || known[p.ID] {
+		if p.DeleteAt != 0 || p.UserID == b.Bot.ID || strings.HasPrefix(p.Type, "system_") || p.CreateAt < b.Workflow.AdmissionFrom().UnixMilli() || known[p.ID] {
 			continue
 		}
 		u, err := userFor(p.UserID)

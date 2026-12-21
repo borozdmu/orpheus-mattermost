@@ -74,6 +74,7 @@ type Workflow struct {
 	TranscribeVoice bool `yaml:"transcribe_voice" json:"transcribe_voice,omitzero"`
 
 	DeferredRoots       []string             `yaml:"deferred_root_sha256" json:"-"`
+	AdmitFrom           time.Time            `yaml:"admit_from" json:"-"`
 	AdmissionCheckpoint *AdmissionCheckpoint `yaml:"admission_checkpoint" json:"admission_checkpoint,omitzero"`
 
 	Access                         *Access   `yaml:"access_context" json:"access_context,omitzero"`
@@ -109,7 +110,8 @@ type Workflow struct {
 	Links                          Links     `yaml:"link_expansion"`
 	Instructions                   string    `yaml:"-"`
 	Since                          time.Time `yaml:"-"`
-	EffectiveRevision              string    `yaml:"-"`
+	alternatePublicRevision        string
+	EffectiveRevision              string `yaml:"-"`
 	triggerNames                   triggerNameMatcher
 }
 
@@ -376,6 +378,10 @@ func (c *Config) validate() error {
 			return fmt.Errorf("workflow %s: reconcile_from must be fixed RFC3339 UTC", w.ID)
 		}
 		w.Since = since
+		if !w.AdmitFrom.IsZero() && (!w.ParticipantRouting || w.AdmitFrom.Location() != time.UTC ||
+			w.AdmitFrom.Before(since) || w.AdmitFrom.Nanosecond()%1000000 != 0) {
+			return fmt.Errorf("workflow %s: admit_from needs participant routing and UTC milliseconds at or after reconcile_from", w.ID)
+		}
 		for i, digest := range w.DeferredRoots {
 			digestBytes, decodeErr := hex.DecodeString(digest)
 			if decodeErr != nil || len(digestBytes) != sha256.Size || digest != strings.ToLower(digest) || slices.Contains(w.DeferredRoots[:i], digest) || !w.ParticipantRouting || !w.PrivateChannels || w.Access == nil || !w.Access.VerifyAccountCards {
@@ -491,8 +497,8 @@ func (c *Config) validate() error {
 			if a.LocalServices && (a.ChannelOnly || a.Peer == nil || len(w.Services) == 0 || len(w.EnvFrom) != 0 || len(w.TriggerBotIDs) != 0) {
 				return errors.New("local-service workflows require a fixed peer and selected services, without channel-only mode, harness secrets or bot triggers")
 			}
-			hasDestination := w.PrivateChannels || w.PublicTeamAudience || w.ParticipantRouting && w.DirectMessages
-			if !a.OrdinaryAgentUse && ((!a.ChannelOnly && len(w.Services) == 0) || !w.ParticipantRouting && len(w.IncludeIDs) == 0 || !hasDestination || w.DirectMessages && w.AgentID == "" || w.GroupMessages || !*w.StartOnMention || *w.Links.Enabled) {
+			hasDestination := w.PrivateChannels || w.PublicTeamAudience || w.ParticipantRouting && (w.DirectMessages || w.GroupMessages)
+			if !a.OrdinaryAgentUse && ((!a.ChannelOnly && len(w.Services) == 0) || !w.ParticipantRouting && len(w.IncludeIDs) == 0 || !hasDestination || w.DirectMessages && w.AgentID == "" || w.GroupMessages && !w.ParticipantRouting || !*w.StartOnMention || *w.Links.Enabled) {
 				return errors.New("protected workflows require services, a verified audience, mentions and disabled link expansion")
 			}
 		}
@@ -520,14 +526,24 @@ func (c *Config) validate() error {
 		semantic.PrivateChannels = false
 		semantic.GroupMessages = false
 		semantic.MessageBatchWindow = 0
-		b, _ := json.Marshal(semantic)
 		// A message-format change requires a fresh session even when the workflow file is unchanged.
 		hookDigest := sandbox.Digest()
 		if w.Access != nil && w.Access.LocalServices {
 			hookDigest += ":" + sandbox.LocalDigest()
 		}
-		h := sha256.Sum256(append(b, (hookDigest + ":mattermost-front-matter-v2")...))
-		w.EffectiveRevision = w.Revision + ":" + hex.EncodeToString(h[:])
+		revision := func() string {
+			b, _ := json.Marshal(semantic)
+			h := sha256.Sum256(append(b, (hookDigest + ":mattermost-front-matter-v2")...))
+			return w.Revision + ":" + hex.EncodeToString(h[:])
+		}
+		w.EffectiveRevision = revision()
+		w.alternatePublicRevision = ""
+		if w.ParticipantRouting {
+			// Preserve both accepted hashes. The public route flag used to
+			// participate in the hash even for an unrelated private thread.
+			semantic.PublicTeamAudience = !semantic.PublicTeamAudience
+			w.alternatePublicRevision = revision()
+		}
 	}
 	for i, w := range c.Workflows {
 		for _, other := range c.Workflows[i+1:] {
@@ -548,6 +564,12 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// RetainsRevision preserves the original digest for existing public routes
+// and recognizes the same configuration before public routing was enabled.
+func (w Workflow) RetainsRevision(revision string) bool {
+	return revision == w.EffectiveRevision || w.ParticipantRouting && revision != "" && revision == w.alternatePublicRevision
 }
 
 // An ordinary conversation yields to an explicit channel owner in Route.
@@ -571,11 +593,19 @@ func (w Workflow) scopedDirectRoute() bool {
 	return true
 }
 
-// Group DMs have no exact corporate assignment in the Core protocol.
-// The existing ordinary handler may own them alongside a disjoint signed route.
+// A separate ordinary route may own group DMs only while their signed route is disabled.
 func separateGroupRoute(group, signed Workflow) bool {
 	return group.OrdinaryUse() && group.GroupMessages && !group.PublicTeamAudience && !group.DirectMessages && !group.PrivateChannels &&
 		signed.ParticipantRouting && !signed.GroupMessages && signed.Access.BotID == group.Access.BotID && signed.Access.Namespace == group.Access.Namespace
+}
+
+// AdmissionFrom applies only to new input. Since remains the boundary for
+// historical imports, retired authorization and deferred root verification.
+func (w Workflow) AdmissionFrom() time.Time {
+	if w.AdmitFrom.After(w.Since) {
+		return w.AdmitFrom
+	}
+	return w.Since
 }
 
 func (c Config) Route(channelID, kind string) (*Workflow, error) {
