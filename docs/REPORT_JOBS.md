@@ -384,3 +384,18 @@ is a dedicated persistent directory, owned by the Mattermost process with mode
 updates. Other services and sandboxes must not mount this directory. It stores
 only a signed record, never the workbook. Startup with the feature unconfigured
 leaves the ordinary report workflow available.
+
+### Delivered reports after a participant migration
+
+The receiver reconciles a completed report in a registered former workflow
+when the sealed journal identifies the delivered run, invocation and stage.
+It resolves the original readers through the directory and checks the signed
+assignment and exact original projection digest against a temporary copy of
+the workflow. A failed check leaves the report pending investigation.
+
+The receiver retries a missing close acknowledgement under the same request
+ID. An acknowledged historical delivery cannot start a successor or republish
+the file. New requests in the thread still use current participant permissions.
+A private import uses the original card and completed run for provenance.
+The recipient check still uses the current workflow and the file permission
+for that grant. The reconstructed identities never become current grants.

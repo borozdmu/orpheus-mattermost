@@ -510,7 +510,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
-	if err := e.resumeReportClose(ctx, w, key, snapshot); err != nil {
+	archivedReport, err := e.resumeReportClose(ctx, w, key, snapshot)
+	if err != nil {
 		return err
 	}
 	current, run, err := active(snapshot)
@@ -645,7 +646,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}
 	}
-	if run == nil {
+	if run == nil && !archivedReport {
 		handled, err := e.continueReport(ctx, w, key, channel, snapshot, p)
 		if err != nil || handled {
 			return err

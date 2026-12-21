@@ -160,10 +160,20 @@ type reportTest struct {
 	handler http.Handler
 }
 
-func reportExample(t *testing.T) reportTest {
+func reportExample(t *testing.T) reportTest      { return reportFixture(t, 0) }
+func singleReaderReport(t *testing.T) reportTest { return reportFixture(t, 1) }
+func reportFixture(t *testing.T, readers int) reportTest {
 	t.Helper()
 	corporateDirectory(t)
 	e, base, src, _, key, w := protectedFixture(t)
+	if readers > 0 {
+		w.Access.IdentityProjection.Subjects = map[string]config.SubjectID{src.posts[0].UserID: config.SubjectID("42")}
+		for i := 1; i < readers; i++ {
+			id := strings.Repeat(fmt.Sprint(i), 26)
+			src.audience = append(src.audience, id)
+			w.Access.IdentityProjection.Subjects[id] = config.SubjectID(fmt.Sprint(50 + i))
+		}
+	}
 	w.PrivateChannels = true
 	w.AgentID = "mark"
 	w.Services = []string{"kord", "marketing-google"}

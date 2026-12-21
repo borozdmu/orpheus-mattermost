@@ -208,7 +208,7 @@ func (e *Engine) closeCancelledReport(ctx context.Context, w config.Workflow, ke
 // An acknowledgement may be lost while a previously dispatched child appears
 // in Core. Reconcile from the sealed close even if that new snapshot no longer
 // selects the cancelled predecessor. Other workflows need no report journal.
-func (e *Engine) resumeReportClose(ctx context.Context, w config.Workflow, key conversation.Key, snapshot conversation.Snapshot) error {
+func (e *Engine) resumeReportClose(ctx context.Context, w config.Workflow, key conversation.Key, snapshot conversation.Snapshot) (bool, error) {
 	for _, s := range slices.Backward(snapshot.Sessions) {
 		if s.ExternalKey != key.External() {
 			continue
@@ -224,33 +224,87 @@ func (e *Engine) resumeReportClose(ctx context.Context, w config.Workflow, key c
 			}
 			card, err := loadReportCard()
 			if err != nil {
-				return err
+				return false, err
 			}
 			if env.Report.Job != card.Job {
 				continue
 			}
 			j, err := reportAuthorityJournal(card, env.Report)
 			if err != nil {
-				return err
+				return false, err
 			}
 			event, err := j.AuthorityClose(ctx)
 			_ = j.File.Close()
 			if err != nil || event.Action == "" {
-				return err
+				return false, err
+			}
+			retired := event.Action == "job-delivered" && historicalReport(w, env)
+			if retired {
+				if r.Status != "completed" || r.CancelRequested || r.SessionID != s.ID || event.Run != r.ID || event.Invocation != raw.InvocationID.String() || event.Stage != env.Report.Number {
+					return false, errReportBinding
+				}
+				var previous string
+				if prior := raw.ReportJob.PreviousInvocationID; prior != nil {
+					previous = prior.String()
+				}
+				if previous != event.Former {
+					return false, errReportBinding
+				}
+				w, err = reportHistoryBinding(ctx, w, env, card, e.SourceID)
+				if err != nil {
+					return false, err
+				}
 			}
 			env, err = protectedContract(&s, &r, w, key)
 			if err != nil || !reportInputBound(w, env, card) {
-				return errReportBinding
+				return false, errReportBinding
 			}
 			a, err := reportAssignment(env, card, e.SourceID)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if event.Digest != a.ReportJob.BindingSHA256 || event.Source != a.Delivery.Source || event.Connector != a.Delivery.Connector {
-				return errReportBinding
+				return false, errReportBinding
 			}
-			return e.sendReportClose(ctx, card, event)
+			return retired, e.sendReportClose(ctx, card, event)
 		}
 	}
-	return nil
+	return false, nil
+}
+
+func historicalReport(w config.Workflow, env conversation.Envelope) bool {
+	return w.ParticipantRouting && slices.Contains(w.HistoryNamespaces, w.ID) &&
+		env.Workflow == w.ID && env.Revision != "" && env.Revision != w.EffectiveRevision &&
+		env.WindowEnd > 0 && env.WindowEnd < w.Since.UnixMilli()
+}
+
+// Resolve the recorded readers again for a completed report. Only the local
+// copy is used for provenance. The signed assignment, exact projection digest
+// and publication journal are still mandatory. Never use this for admission.
+func reportHistoryBinding(ctx context.Context, w config.Workflow, env conversation.Envelope, card reportjob.Card, sourceID string) (config.Workflow, error) {
+	if w.Access == nil || !w.Access.VerifyAccountCards || w.Access.LocalPolicy() ||
+		len(w.Access.IdentityProjection.Subjects) != 0 || env.AccessProof == nil ||
+		!historicalReport(w, env) {
+		return w, errReportBinding
+	}
+	signed, err := reportAssignment(env, card, sourceID)
+	if err != nil || signed.ReportJob == nil || signed.Agent != w.AgentID {
+		return w, errReportBinding
+	}
+	resolved, err := resolveLiveHumans(ctx, *w.Access, env.AccessProof.AudienceSubjects)
+	if err != nil || len(resolved.IdentityProjection.Subjects) == 0 {
+		return w, errReportBinding
+	}
+	w.Access = &resolved
+	// A stored digest alone does not authenticate a reassigned external ID.
+	current, err := corporateReaders(w, env.AccessProof.AudienceSubjects)
+	if err != nil || len(current) != len(signed.Readers) || !slices.Contains(current, signed.Author) {
+		return w, errReportBinding
+	}
+	for _, reader := range signed.Readers {
+		if !slices.Contains(current, reader) {
+			return w, errReportBinding
+		}
+	}
+	return w, nil
 }

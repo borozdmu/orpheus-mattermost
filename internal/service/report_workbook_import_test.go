@@ -44,7 +44,7 @@ func (s *workbookPermissionSource) Download(ctx context.Context, id string, size
 }
 
 func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *testing.T) {
-	f := reportExample(t)
+	f := singleReaderReport(t)
 	source := &workbookPermissionSource{reportMM: f.mm}
 	f.e.MM = source
 	data := methodWorkbook(t)
@@ -79,6 +79,31 @@ func TestPrivateWorkbookImportRequiresDeliveredSourceAndPersonalPermission(t *te
 	if err != nil || !bytes.Equal(got, data) || source.checks != 1 || source.downloads != 1 {
 		t.Fatalf("confirmed file: checks=%d downloads=%d error=%v", source.checks, source.downloads, err)
 	}
+	t.Run("retired report source", func(t *testing.T) {
+		w := migratedReport(t, f, 42)
+		w.ID = "mark-participants"
+		changed := g
+		changed.ID = uuid.NewString()
+		attempt := req
+		raw, _ := json.Marshal(changed)
+		attempt.GrantSHA = attachments.Hash(raw)
+		savedChecks, savedDownloads := source.checks, source.downloads
+		t.Cleanup(func() { source.checks, source.downloads = savedChecks, savedDownloads })
+		other := w
+		other.HistoryNamespaces = []string{"unrelated"}
+		if _, err := f.e.importFinalWorkbook(t.Context(), other, f.card, changed, attempt); err == nil {
+			t.Fatal("unregistered route accepted")
+		}
+		file, err := f.e.importFinalWorkbook(t.Context(), w, f.card, changed, attempt)
+		if err != nil || !bytes.Equal(file, data) || source.checks != savedChecks+1 || source.downloads != savedDownloads+1 {
+			t.Fatal("current permission and historical workbook required", err)
+		}
+		denied := migratedReport(t, f, 43)
+		denied.ID = w.ID
+		if _, err := f.e.importFinalWorkbook(t.Context(), denied, f.card, changed, attempt); err == nil || source.downloads != savedDownloads+1 {
+			t.Fatal("changed identity read historical workbook")
+		}
+	})
 	for name, change := range map[string]func(*reportjob.WorkbookGrant){"recipient": func(p *reportjob.WorkbookGrant) { p.Recipient = strings.Repeat("q", 26) }, "subject": func(p *reportjob.WorkbookGrant) { p.Subject = "other" }, "method": func(p *reportjob.WorkbookGrant) { p.MethodSHA = strings.Repeat("a", 64) }, "file": func(p *reportjob.WorkbookGrant) { p.File = strings.Repeat("x", 26) }, "post": func(p *reportjob.WorkbookGrant) { p.Post = strings.Repeat("y", 26) }, "digest": func(p *reportjob.WorkbookGrant) { p.SHA = strings.Repeat("0", 64) }, "size": func(p *reportjob.WorkbookGrant) { p.Size++ }, "session": func(p *reportjob.WorkbookGrant) { p.Session = uuid.NewString() }, "run": func(p *reportjob.WorkbookGrant) { p.Run = uuid.NewString() }} {
 		t.Run(name, func(t *testing.T) {
 			copy := g
