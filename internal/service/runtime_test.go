@@ -546,3 +546,21 @@ func TestSchedulerHonorsRunCapacityWithoutBusyRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestAppliedAdmissionWindowMetrics(t *testing.T) {
+	engine, _, _, _, _ := fixture(t)
+	r := &Runtime{Engine: engine}
+	r.cfg.Workflows = []config.Workflow{{Draining: true, AdmitFrom: time.UnixMilli(123456).UTC()}}
+	for _, hold := range []bool{true, false} {
+		r.cfg.Workflows[0].Draining = hold
+		rec := httptest.NewRecorder()
+		r.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+		want := "0"
+		if hold {
+			want = "1"
+		}
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "orpheus_mattermost_draining_workflows "+want+"\n") || !strings.Contains(rec.Body.String(), "orpheus_mattermost_admit_from_milliseconds 123456\n") {
+			t.Fatal("applied admission window unavailable")
+		}
+	}
+}
