@@ -32,4 +32,4 @@ require (
 
 tool golang.org/x/tools/cmd/deadcode
 
-replace github.com/orpheus-agents/orpheus => github.com/borozdmu/orpheus v0.6.2-0.20261221125427-73faaa884e35
+replace github.com/orpheus-agents/orpheus => github.com/borozdmu/orpheus v0.6.2-0.20261221212955-85216fe32f7d
