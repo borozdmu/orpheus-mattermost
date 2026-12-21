@@ -326,6 +326,10 @@ func (e *Engine) admission(ctx context.Context, w config.Workflow, key conversat
 	var subject string
 	for _, post := range posts {
 		if !slices.Contains(env.TriggerIDs, post.ID) {
+			if len(w.DeferredRoots) > 0 && post.ID == key.Root && slices.Contains(env.ContextIDs, post.ID) &&
+				(!slices.Contains(audience, post.UserID) || w.Access.ReceiveOnly(post.UserID)) {
+				return nil, nil, errors.New("deferred author outside audience")
+			}
 			continue
 		}
 		if !slices.Contains(audience, post.UserID) || w.Access.ReceiveOnly(post.UserID) {
