@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -362,6 +363,7 @@ func TestSnapshotReadsMessageMetadata(t *testing.T) {
 	hooks := api.HooksConfiguration{BeforeRun: new("old script plus installers\n"), AfterRun: new("old exporter\n"), TimeoutSeconds: 100}
 	sid, rid := uuid.NewString(), uuid.NewString()
 	attempt := api.FileScriptAttempt{RequestKey: uuid.New(), Anchor: envelope.Anchor, TriggerPostIds: envelope.TriggerIDs, Status: "confirmed"}
+	refused := api.FileScriptAttempt{RequestKey: uuid.New(), Anchor: strings.Repeat("d", 26), TriggerPostIds: []string{strings.Repeat("d", 26)}, Status: "failed", Reason: new(api.FileScriptAttemptReasonServiceScopeChanged)}
 	includeMetadata := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -369,7 +371,7 @@ func TestSnapshotReadsMessageMetadata(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(api.SessionPage{Items: []api.Session{{
 				ID: uuid.MustParse(sid), Namespace: new(key.Namespace()), ExternalKey: new(key.External()), CreatedAt: time.Now(),
 				FileScriptRefresh: true, FileScriptBeforeRunSha256: new(sandbox.PreviousBeforeRunSHA256),
-				FileScriptAttempts: &[]api.FileScriptAttempt{attempt},
+				FileScriptAttempts: &[]api.FileScriptAttempt{attempt, refused},
 				Configuration:      api.Configuration{Hooks: hooks, Sandbox: api.SandboxConfiguration{Services: []api.Service{{Code: "kord"}}}},
 			}}})
 		case strings.HasSuffix(r.URL.Path, "/runs"):
@@ -394,8 +396,10 @@ func TestSnapshotReadsMessageMetadata(t *testing.T) {
 		t.Fatalf("metadata snapshot missing: %+v %v", snapshot, err)
 	}
 	session := snapshot.Sessions[0]
-	if session.FileScriptAttempts == nil || len(*session.FileScriptAttempts) != 1 ||
+	if session.FileScriptAttempts == nil || len(*session.FileScriptAttempts) != 2 ||
 		(*session.FileScriptAttempts)[0].RequestKey != attempt.RequestKey ||
+		(*session.FileScriptAttempts)[0].Reason != nil ||
+		!reflect.DeepEqual((*session.FileScriptAttempts)[1], refused) ||
 		!slices.Equal((*session.FileScriptAttempts)[0].TriggerPostIds, envelope.TriggerIDs) {
 		t.Fatal("snapshot lost the script reservation")
 	}

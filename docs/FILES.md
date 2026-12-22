@@ -65,6 +65,18 @@ reservation alone cannot stand in for the accepted input. Independent posts
 remain eligible. Reconcile unresolved attempts before rolling back either
 component. Keep both sides able to read the journal.
 
+For participant requests, Core records a confirmed `409 service_scope_changed`
+as `status: failed` with `reason: service_scope_changed` in the reservation.
+The receiver reads it from Core on every reconciliation, including after a
+restart. It matches the request key to the thread, original anchor, session
+and latest run. The approved update must still be due. No reserved post may
+already be accepted or overlap the new request.
+
+Only the next independent input can start a clean session on this evidence.
+It goes through the usual audience, tool and file checks. A local error,
+an unknown outcome or an old `failed` entry without the reason leaves the
+ordinary session selection rules in effect. Never resubmit the reserved posts.
+
 To return, approve the reverse transition separately. Build the receiver
 with the previous scripts **and their input format**, keeping the update
 protocol and pinning the installed pair as its reviewed predecessor. For

@@ -441,10 +441,14 @@ and the invocation ID. An edited, deleted, automated or file-bearing root
 cannot be restored this way. Preserve attachments in the source and verify
 their separate access policy. Never automatically resubmit previous jobs.
 
-If the core reports a changed data scope, the connector rebuilds a clean
-session from the selected posts. A follow-up already admitted under the
-single-author rule keeps its place without another mention. The connector
-checks the audience and available tools again. See [protected sessions](docs/CONFIGURATION.md).
+If Core reports a changed data scope on an ordinary continuation, the
+connector starts a clean session from the selected posts. A follow-up
+admitted under the single-author rule keeps its place without another mention.
+During a [file script update](docs/FILES.md#updating-file-scripts), Core
+reserves those posts against replay. A confirmed scope change in that
+reservation lets the next independent participant request start clean,
+including after a restart. The connector checks the audience and available
+tools again. See [protected sessions](docs/CONFIGURATION.md).
 
 For a workflow with `retry_thread_access: true`, an explicit 403
 `service_access_denied` on a new run in a previously accepted thread

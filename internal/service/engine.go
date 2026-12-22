@@ -566,6 +566,10 @@ func reservedScriptPosts(snapshot conversation.Snapshot) scriptReservations {
 			continue
 		}
 		for _, attempt := range *s.FileScriptAttempts {
+			// A partial list must not release the reserved anchor.
+			if attempt.Anchor != "" {
+				held[attempt.Anchor] = true
+			}
 			for _, id := range attempt.TriggerPostIds {
 				held[id] = true
 			}
@@ -576,6 +580,36 @@ func reservedScriptPosts(snapshot conversation.Snapshot) scriptReservations {
 
 func (held scriptReservations) overlaps(env conversation.Envelope) bool {
 	return held[env.Anchor] || slices.ContainsFunc(env.TriggerIDs, func(id string) bool { return held[id] })
+}
+
+// Only Core can attest why an update failed. Its reservation still excludes
+// the original posts. A later, independent input can use normal clean admission
+// while the same session, predecessor and approved script transition remain.
+func scriptScopeChanged(next pending, s *conversation.Session, known map[string]bool) bool {
+	if next.Workflow.AgentID == "" || next.Run != "" || next.Session != s.ID || s.FileScriptAttempts == nil {
+		return false
+	}
+	key := next.Envelope.Key()
+	last := s.Latest()
+	if last == nil || last.ID != next.Predecessor || s.ExternalKey != key.External() {
+		return false
+	}
+	for _, attempt := range *s.FileScriptAttempts {
+		if attempt.Status != api.FileScriptAttemptStatusFailed || attempt.Reason == nil ||
+			*attempt.Reason != api.FileScriptAttemptReasonServiceScopeChanged ||
+			attempt.RequestKey.String() != key.Operation(attempt.Anchor, "run", s.ID, last.ID) ||
+			!slices.Contains(attempt.TriggerPostIds, attempt.Anchor) {
+			continue
+		}
+		if slices.ContainsFunc(attempt.TriggerPostIds, func(id string) bool {
+			return id == "" || known[id] || id == next.Envelope.Anchor || slices.Contains(next.Envelope.TriggerIDs, id)
+		}) {
+			continue
+		}
+		update, err := orpheus.FileScriptUpdate(next.Workflow, *s)
+		return err == nil && update != nil
+	}
+	return false
 }
 
 func transfer(snapshot conversation.Snapshot, held scriptReservations) (conversation.Envelope, []conversation.InputMessage, string, bool) {
@@ -823,10 +857,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		initial = false
 	}
 	rejected := p.Rejected(w.RetainsRevision)
+	var known map[string]bool
 	if len(held) != 0 {
 		// Preserve already accepted history as context. Never fold an
 		// unresolved input into a new request as passive text or files.
-		known, delivered := snapshot.Known()
+		var delivered map[string]bool
+		known, delivered = snapshot.Known()
 		for id := range held {
 			if !known[id] || !delivered[id] {
 				rejected[id] = true
@@ -1122,7 +1158,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					desired := slices.Clone(frozen.Workflow.Services)
 					slices.Sort(actual)
 					slices.Sort(desired)
-					if previous == nil || !slices.Equal(actual, desired) || !slices.Equal(previous.AudienceSubjects, proof.AudienceSubjects) {
+					if previous == nil || !slices.Equal(actual, desired) || !slices.Equal(previous.AudienceSubjects, proof.AudienceSubjects) ||
+						scriptScopeChanged(frozen, latest, known) {
 						if modelcommand.InFamily(w.Profile, latest.Profile) {
 							frozen.Workflow.Profile = latest.Profile
 						}
