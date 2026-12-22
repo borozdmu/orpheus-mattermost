@@ -16,6 +16,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -55,6 +56,7 @@ func (f *fakeAPI) Submit(_ context.Context, w config.Workflow, env conversation.
 	s := &f.snapshot.Sessions[len(f.snapshot.Sessions)-1]
 	if rid == "" {
 		rid = uuid.NewString()
+		s.LastRunRevision = env.Revision
 		s.Runs = append(s.Runs, conversation.Run{ID: rid, SessionID: sid, Status: "running", Number: len(s.Runs) + 1, Hooks: []conversation.Hook{{Name: "before_run", Status: "completed"}}})
 	}
 	var mid string
@@ -580,6 +582,218 @@ func TestRejectedRootDoesNotRetryAfterRepliesOrReactions(t *testing.T) {
 		t.Fatal("root rejection repeated", mm.calls)
 	}
 }
+func previousFileSession(t *testing.T) (*Engine, *fakeAPI, *fakeSource, conversation.Key, mattermost.Channel) {
+	t.Helper()
+	e, a, mm, _, key := fixture(t)
+	ch := mattermost.Channel{ID: key.Channel, Type: "O"}
+	w := e.Config.Workflows[0]
+	old := w
+	// Accepted assistant workflow with the previous embedded files.py.
+	old.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	if err := e.Thread(t.Context(), old, key, ch, true); err != nil {
+		t.Fatal(err)
+	}
+	s := &a.snapshot.Sessions[0]
+	s.FileScriptRefresh = true
+	s.FileScriptAttempts = &[]api.FileScriptAttempt{}
+	s.Hooks = conversation.FileHooks{Before: sandbox.PreviousBeforeRunSHA256, After: sandbox.PreviousAfterRunSHA256, TimeoutSeconds: w.HookTimeoutSeconds}
+	mm.posts = append(mm.posts, mattermost.Post{ID: strings.Repeat("z", 26), RootID: key.Root, ChannelID: key.Channel, UserID: mm.posts[0].UserID, CreateAt: 4000, Message: "@orpheus continue my draft"})
+	return e, a, mm, key, ch
+}
+
+func TestPreviousFileScriptsKeepThreadSession(t *testing.T) {
+	e, a, mm, key, ch := previousFileSession(t)
+	w := e.Config.Workflows[0]
+	s := &a.snapshot.Sessions[0]
+	if err := e.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != 1 {
+		t.Fatal("interrupted an active run with old scripts", err)
+	}
+	s.Latest().Status = "completed"
+	first := s.Latest().ID
+	if err := e.Thread(t.Context(), w, key, ch, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.submitted) != 2 || a.submitted[1].Session != s.ID || len(a.snapshot.Sessions) != 1 {
+		t.Fatal("file-only update abandoned the workspace")
+	}
+	next := a.submitted[1]
+	scripts := next.Envelope.FileScripts
+	if scripts == nil || scripts.ExpectedBeforeRunSha256 != s.Hooks.Before || scripts.ExpectedAfterRunSha256 != s.Hooks.After ||
+		scripts.BeforeRun != sandbox.BeforeRun() || scripts.AfterRun != sandbox.AfterRun() {
+		t.Fatal("wrong file script update")
+	}
+	if next.Run != "" || next.Envelope.Revision != w.EffectiveRevision || next.Envelope.Request.PreviousIndex != attachments.IndexPath(first) ||
+		next.Envelope.Request.PreviousBatch != a.submitted[0].Envelope.Request.BatchRef() {
+		t.Fatal("wrong run or lost accepted file history")
+	}
+	s.Hooks.Before = attachments.Hash([]byte(scripts.BeforeRun))
+	s.Hooks.After = attachments.Hash([]byte(scripts.AfterRun))
+	for i := range 2 {
+		if i == 1 {
+			s.Latest().Status = "completed"
+		}
+		mm.posts = append(mm.posts, mattermost.Post{ID: fmt.Sprintf("%026d", i+1), RootID: key.Root, ChannelID: key.Channel, UserID: mm.posts[0].UserID, CreateAt: int64(7000 + i*3000), Message: "@orpheus continue"})
+		if err := e.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != i+3 {
+			t.Fatal("lost clarification or subsequent run", err)
+		}
+		got := a.submitted[i+2]
+		if got.Session != s.ID || (got.Run != "") != (i == 0) || got.Envelope.FileScripts != nil {
+			t.Fatal("repeated transition or changed workspace")
+		}
+	}
+}
+
+func TestPreviousFileScriptsAfterReturn(t *testing.T) {
+	e, a, _, key, ch := previousFileSession(t)
+	w := e.Config.Workflows[0]
+	s := &a.snapshot.Sessions[0]
+	// This workspace started on the target, then ran the other approved
+	// release. The latest run still owns its own commands.
+	s.Revision = w.EffectiveRevision
+	if err := e.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != 1 {
+		t.Fatal("sent a clarification to a different release", err)
+	}
+	s.Latest().Status = "completed"
+	s.Services = []string{"kord"}
+	s.Hooks.ConnectorBefore = s.Hooks.Before
+	s.Hooks.Before = attachments.Hash([]byte("previous command with installers\n"))
+	if err := e.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != 2 {
+		t.Fatal("return did not start", err)
+	}
+	got := a.submitted[1]
+	if got.Session != s.ID || got.Envelope.FileScripts == nil || got.Envelope.FileScripts.ExpectedBeforeRunSha256 != s.Hooks.Before {
+		t.Fatal("lost the original session or the full service installer digest")
+	}
+}
+
+func TestPreviousFileScriptsUnavailable(t *testing.T) {
+	for name, change := range map[string]func(*conversation.Session){
+		"old Core":           func(s *conversation.Session) { s.FileScriptRefresh = false },
+		"no attempt journal": func(s *conversation.Session) { s.FileScriptAttempts = nil },
+		"unknown installer payload": func(s *conversation.Session) {
+			s.Services = []string{"kord"}
+			s.Hooks.Before = attachments.Hash([]byte("combined program"))
+			s.Hooks.ConnectorBefore = attachments.Hash([]byte("unrelated first command"))
+		},
+		"missing installer payload digest": func(s *conversation.Session) {
+			s.Services = []string{"kord"}
+			s.Hooks.Before = attachments.Hash([]byte("combined program"))
+		},
+		"unexpected before": func(s *conversation.Session) { s.Hooks.Before = attachments.Hash([]byte("other")) },
+		"missing after":     func(s *conversation.Session) { s.Hooks.After = "" },
+		"extra hooks":       func(s *conversation.Session) { s.Hooks.Other = true },
+		"wrong release": func(s *conversation.Session) {
+			s.Hooks.Before = attachments.Hash([]byte(sandbox.BeforeRun()))
+			s.Hooks.After = attachments.Hash([]byte(sandbox.AfterRun()))
+		},
+		"timeout": func(s *conversation.Session) { s.Hooks.TimeoutSeconds++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, a, _, key, ch := previousFileSession(t)
+			s := &a.snapshot.Sessions[0]
+			s.Latest().Status = "completed"
+			change(s)
+			if err := e.Thread(t.Context(), e.Config.Workflows[0], key, ch, true); err == nil || len(a.submitted) != 1 {
+				t.Fatal("unsupported transition sent or moved to another workspace")
+			}
+		})
+	}
+}
+
+func TestPreviousFileScriptsNoResubmission(t *testing.T) {
+	for _, result := range []string{"file_scripts_changed", "file_scripts_denied", "unconfirmed", "lost reply"} {
+		t.Run(result, func(t *testing.T) {
+			e, a, _, key, ch := previousFileSession(t)
+			s := &a.snapshot.Sessions[0]
+			s.Latest().Status = "completed"
+			client := &accessAPI{fakeAPI: a}
+			e.API = client
+			switch result {
+			case "lost reply":
+				a.lost = true
+			case "unconfirmed":
+				client.failure = errors.New("connection closed")
+			default:
+				status := 409
+				if result == "file_scripts_denied" {
+					status = 403
+				}
+				client.failure = &orpheus.Error{Status: status, Code: result}
+			}
+			w := e.Config.Workflows[0]
+			if err := e.Thread(t.Context(), w, key, ch, true); err == nil {
+				t.Fatal("lost failure")
+			}
+			if result == "lost reply" {
+				s.Hooks.Before = attachments.Hash([]byte(sandbox.BeforeRun()))
+				s.Hooks.After = attachments.Hash([]byte(sandbox.AfterRun()))
+			}
+			err := e.Thread(t.Context(), w, key, ch, true)
+			if (err == nil) != (result == "lost reply") || len(client.attempts) != 1 || len(a.snapshot.Sessions) != 1 {
+				t.Fatal("uncertain transition repeated or accepted history lost", err)
+			}
+		})
+	}
+}
+
+func TestFileScriptAttemptsSurviveRestartAndRebatch(t *testing.T) {
+	for _, status := range []api.FileScriptAttemptStatus{"pending", "sending", "failed", "confirmed"} {
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprint(status, "/deleted=", deleted), func(t *testing.T) {
+				e, a, mm, key, ch := previousFileSession(t)
+				w := e.Config.Workflows[0]
+				s := &a.snapshot.Sessions[0]
+				s.Latest().Status = "completed"
+				s.Latest().FinalMessageID = "previous"
+				s.Messages = append(s.Messages, conversation.Message{ID: "previous", RunID: s.Latest().ID,
+					Role: "assistant", Kind: "answer", Text: "previous answer", Position: 1})
+				// The first post has since disappeared. The surviving second
+				// post would now anchor another batch, possibly in a new session.
+				held := mm.posts[1].ID
+				first := strings.Repeat("x", 26)
+				s.FileScriptAttempts = &[]api.FileScriptAttempt{{RequestKey: uuid.New(), Anchor: first, TriggerPostIds: []string{first, held}, Status: status}}
+				if deleted {
+					s.SandboxState = "deleted"
+				}
+				restarted := &Engine{Config: e.Config, MM: mm, API: a, Sandbox: e.Sandbox, Bot: e.Bot}
+				if err := restarted.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != 1 ||
+					mm.calls != 1 || mm.posts[len(mm.posts)-1].Message != "previous answer" {
+					t.Fatal("reserved input was replayed", len(a.submitted), mm.calls, err)
+				}
+				fresh := mm.posts[1]
+				fresh.ID, fresh.Message = strings.Repeat("y", 26), "@orpheus independent"
+				mm.posts = append(mm.posts, fresh)
+				if err := restarted.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != 2 {
+					t.Fatal("independent input blocked", len(a.submitted), err)
+				}
+				next := a.submitted[1]
+				if !slices.Equal(next.Envelope.TriggerIDs, []string{fresh.ID}) || slices.Contains(next.Envelope.ContextIDs, held) ||
+					(next.Session == "") != deleted || (next.Envelope.FileScripts != nil) == deleted {
+					t.Fatal("reserved input leaked into the next task or changed its destination")
+				}
+			})
+		}
+	}
+}
+
+func TestFileScriptAttemptFromEarlierSessionPrecedesFrozenInput(t *testing.T) {
+	e, a, mm, key, ch := previousFileSession(t)
+	w := e.Config.Workflows[0]
+	s := &a.snapshot.Sessions[0]
+	s.Latest().Status = "completed"
+	id := mm.posts[1].ID
+	e.set(key, pending{Workflow: w, Session: s.ID, toolAttempted: true,
+		Envelope: conversation.Envelope{Anchor: id, TriggerIDs: []string{id}, FileScripts: &api.FileScripts{}}})
+	a.snapshot.Sessions = append([]conversation.Session{{ID: uuid.NewString(), SandboxState: "deleted",
+		FileScriptAttempts: &[]api.FileScriptAttempt{{RequestKey: uuid.New(), Anchor: id, TriggerPostIds: []string{id}, Status: "sending"}}}}, a.snapshot.Sessions...)
+	fresh := mm.posts[1]
+	fresh.ID, fresh.Message = strings.Repeat("n", 26), "@orpheus independent"
+	mm.posts = append(mm.posts, fresh)
+	if err := e.Thread(t.Context(), w, key, ch, true); err != nil || len(a.submitted) != 2 || a.submitted[1].Envelope.Anchor != fresh.ID {
+		t.Fatal("previous attempt repeated or held the independent task", err)
+	}
+}
+
 func TestContinuationSkipsRunsWhoseIndexWasNeverPrepared(t *testing.T) {
 	for _, prepared := range []bool{false, true} {
 		t.Run(fmt.Sprint(prepared), func(t *testing.T) {

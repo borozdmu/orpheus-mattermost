@@ -263,13 +263,13 @@ class Store:
         except FileNotFoundError:
             pass
         return raw, dict(schema=1, source_id=request['source_id'], anchor_post_id=request['anchor_post_id'],
-                         request_hash=digest(encode(batch_content(request))), files=[])
+                         request_hash=digest(raw), files=[])
 
-    def save_file(self, file, data):
+    def save_file(self, file, data, request_hash):
         require(file['status'] == 'ready' and len(data) == file['size_bytes'] and
                 digest(data) == file['sha256'], 'invalid downloaded file')
         self.write(file['path'], data)
-        self.json(f"{BASE}/input/files/{file['file_id']}/cache.json", file)
+        self.json(f"{BASE}/input/files/{file['file_id']}/cache.json", dict(file, request_hash=request_hash))
 
     def file_matches(self, path, size, expected, checksums):
         with self.parent(path) as (fd, leaf):
@@ -283,9 +283,13 @@ class Store:
             checksums[key] = digest(data) if len(data) == size else None
         return checksums[key] is not None and checksums[key] == expected
 
-    def cached(self, file, info, checksums):
+    def cached(self, file, info, checksums, request_hash=None):
         try:
             old = self.load(f"{BASE}/input/files/{file['file_id']}/cache.json", 4096)
+            # A live download has a fresh permission check. History with a
+            # missing verdict needs evidence from this specific batch.
+            if not isinstance(old, dict) or request_hash is not None and old.get('request_hash') != request_hash:
+                return None
             if any(old[k] != file[k] for k in ('path', 'file_id', 'post_id')):
                 return None
             if old['size_bytes'] != info['size'] or old['mime'] != info['mime_type']:
@@ -341,7 +345,7 @@ class Store:
                                 else:
                                     file.update(size_bytes=len(data), mime=info['mime_type'],
                                                 sha256=digest(data), status='ready')
-                                    self.save_file(file, data)
+                                    self.save_file(file, data, manifest['request_hash'])
                 if file.get('status') == 'ready':
                     total += file['size_bytes']
                 manifest['files'].append(file)
@@ -369,7 +373,7 @@ class Store:
                             and counts[file['post_id']] <= request['limits']['max_per_post'], 'import exceeds limit')
                     data = stream.read(file['size_bytes'])
                     with self.lock(f"{BASE}/input/files/{file['file_id']}/.lock"):
-                        self.save_file(file, data)
+                        self.save_file(file, data, manifest['request_hash'])
                     total += file['size_bytes']
                 manifest['files'].append(file)
             require(stream.read(1) == b'', 'unexpected import data')
@@ -382,7 +386,7 @@ class Store:
         require(manifest['schema'] == 1 and manifest['source_id'] == request['source_id'] and
                 manifest['anchor_post_id'] == anchor, 'invalid input manifest')
         raw = self.read(batch_path(anchor) + '/request.json', 65536)
-        require(raw == encode(request) and digest(encode(batch_content(request))) == manifest['request_hash'],
+        require(raw == encode(request) and digest(raw) == manifest['request_hash'],
                 'input manifest request mismatch')
 
     def old_record(self, name):
@@ -424,7 +428,9 @@ class Store:
         require(all(request.get(k) == current.get(k) for k in ('source_id', 'bot_id', 'channel_id', 'root_id')),
                 'input history identity mismatch')
         try:
-            if restore:
+            # The previous receiver compares the original bytes, not just
+            # the decoded object. Rewrite only after validating the Core link.
+            if restore or self.read(name, 65536) != encode(request):
                 self.json(name, request)
                 print('Mattermost input request restored', file=sys.stderr)
             self.restore_manifest(request, manifest, issues, checksums)
@@ -445,7 +451,7 @@ class Store:
         anchor = request['anchor_post_id']
         expected = request.get('files') or []
         files = manifest.get('files')
-        checksum = digest(encode(batch_content(request)))
+        checksum = digest(encode(request))
         same = (manifest.get('schema') == 1 and manifest.get('source_id') == request['source_id']
                 and manifest.get('anchor_post_id') == anchor and manifest.get('request_hash') == checksum
                 and isinstance(files, list) and len(files) == len(expected))
@@ -465,19 +471,25 @@ class Store:
             # existing file only under its accepted path and recorded identity.
             cached = None
             try:
-                if (entry.get('status') == 'ready' and isinstance(entry.get('sha256'), str)
+                if (isinstance(entry.get('sha256'), str)
                         and re.fullmatch('[a-f0-9]{64}', entry['sha256'])):
                     if self.file_matches(original['path'], original['size_bytes'], entry['sha256'], checksums):
-                        cached = entry
+                        cached = dict(original, status='ready', sha256=entry['sha256'])
                 else:
                     info = dict(size=original['size_bytes'], mime_type=original['mime'])
-                    cached = self.cached(original, info, checksums)
+                    cached = self.cached(original, info, checksums, checksum)
             except (OSError, TypeError, RecursionError):
                 pass
             if not cached and original['file_id'] not in issues.get('unavailable_files', {}):
                 print(f'Mattermost historical input file {i + 1}: unavailable', file=sys.stderr)
                 issues.setdefault('unavailable_files', {})[original['file_id']] = original['name']
-            result.append(cached or dict(original, status='unavailable', reason='cached file unavailable'))
+            if not cached:
+                # Preserve the expected identity even while the bytes are
+                # missing. A later batch may download a different version.
+                cached = dict(original, status='unavailable', reason='cached file unavailable')
+                if isinstance(entry.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', entry['sha256']):
+                    cached['sha256'] = entry['sha256']
+            result.append(cached)
         if not same or files != result:
             self.json(manifest_path(anchor), dict(schema=1, source_id=request['source_id'], anchor_post_id=anchor,
                       request_hash=checksum, files=result))

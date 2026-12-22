@@ -33,6 +33,49 @@ Workspace files live under `.orpheus/mattermost/`:
 | `output/<run_id>/sealed/` | Atomically completed immutable snapshot |
 | `output/<run_id>/upload-manifest.json` | Confirmed Mattermost uploads |
 
+## Updating file scripts
+
+The receiver compares the original workflow revision with the same workflow
+hashed using the reviewed predecessor of `files.py`. All other revision inputs
+stay in the comparison. Normal sandbox availability, audience, permissions
+and service selection still apply. Local and connector-input workflows keep
+their original credential-free hooks.
+
+Deploy Core first. Approve the exact old and new Mattermost command pairs
+in Core's `file_script_updates`. Check the hashes against the release builds.
+For sessions with service installers, compare the first command using
+`file_script_before_run_sha256`. The update itself pins the complete stored
+`before_run` and `after_run` strings, including installers and line endings.
+Core preserves the service programs when replacing the connector commands.
+The session must also expose `file_script_attempts`. An empty list means the
+journal is available. A missing field stops the script change.
+
+The receiver waits for a new task after the active run ends. Only that
+`CreateRun` carries `file_scripts`. Verify the same session and sandbox IDs,
+the new pair and the accepted input in Core history. Before sending this
+request, the receiver reserves the original trigger posts in Core's operations
+journal with the same idempotency key and the SHA-256 of the exact request
+body. Corporate requests sign the reservation and the run separately. Only
+the caller receiving `submit: true` may send the prepared run once.
+
+On recovery the receiver checks history and all reservations for the thread,
+including sessions whose sandboxes were deleted. No reservation state allows
+replay, even after a refusal, a lost response or a change in batching. A
+reservation alone cannot stand in for the accepted input. Independent posts
+remain eligible. Reconcile unresolved attempts before rolling back either
+component. Keep both sides able to read the journal.
+
+To return, approve the reverse transition separately. Build the receiver
+with the previous scripts **and their input format**, keeping the update
+protocol and pinning the installed pair as its reviewed predecessor. For
+clarifications with files, the previous scripts expect manifest paths in
+`delivered_batches` and no `previous_batch`. Test a continuation with a
+delivered attachment before rollout. A receiver predating this protocol
+cannot request a reverse transition. The next eligible task follows the
+same checks.
+The manifest's `request_hash` covers the exact bytes of `request.json`, so
+the previous scripts can verify batches written during the update.
+
 ## Incoming files
 
 `before_run` prepares files from the accepted batch. A new run in the same session
@@ -103,6 +146,14 @@ before following any links. It can rebuild a missing or damaged index from
 an exact match. Recovery uses local files only. A new explicit reference still
 goes through the normal Mattermost access checks.
 
+The receiver checks the audience and source post for historical attachments
+from the previous file-script revision. A recipient added since delivery
+cannot inherit that receipt. The hook restores the exact request encoding
+after checking the Core reference. If a batch manifest is lost, a cached
+file can recover the batch only when its saved request hash matches. A
+temporary absence preserves the expected file digest, so another upload
+of the same size cannot replace an older version in the index.
+
 The hook records repairs in its diagnostics. When recovery is incomplete,
 `current-run.json` lists unavailable files by name and ID in `unavailable_files`
 and unverified batches by anchor ID in `unverified_batches`. The hook stops at
@@ -122,6 +173,42 @@ workspaces and drafts. A new workspace alone does not carry the old input tree.
 
 ## Outgoing files
 
+### Original document receipts
+
+For a local original export, the receiver reads the sealed manifest through
+the relay socket. It uploads the files and publishes the answer under the
+existing audience checks. A successful upload alone does not release the
+originals for cleanup.
+
+After publication, the receiver verifies its own first-part receipt, the
+Core delivery record when enabled, and each file's link to a post in the same
+thread. It sends the session ID, run ID and ordered artifact IDs to
+`POST /delivered` on the same local socket. The relay must match the complete
+sealed set. Rendered derivatives do not use this operation.
+
+Each original needs a distinct live Mattermost file ID. The ID must be listed
+on the answer or on that original's repair post, and the file must point back
+to that post. A reported channel must match the destination. A repair needs
+its own confirmed Core record when the delivery journal is enabled.
+
+The receiver reads and checks all missing originals before uploading any.
+Temporary relay or file lookup errors leave this run pending without an
+`attachments_failed` notice. Other answers in the thread can proceed.
+
+If the acknowledgement is lost, the next reconciliation uses the bot's
+existing post to verify delivery again. It retries the acknowledgement
+without uploading or posting the files again. A missing acknowledgement
+keeps the original set pending at the relay. The sandbox cannot acknowledge
+its own output.
+
+Core tracks uncertain post creation across restarts. An upload with no usable
+file ID has no Core post attempt yet. The running receiver holds that run
+instead of retrying an ambiguous write. This in-memory hold also covers
+unconfirmed posts without Core. After a restart, only persisted receipts can
+establish what happened. An unlinked upload may be repeated.
+
+### Export and publication
+
 The agent closes completed files and moves them atomically into the current run's
 outbox. `after_run` first seals a snapshot, then uploads its files. It persists the
 manifest after each upload. Retries use the sealed bytes, not a changed outbox.
@@ -138,7 +225,7 @@ post without repeating the answer. Artifact identity derives from run ID,
 relative path, and content hash.
 A lost upload response can leave an unused file on the server.
 
-If hook output is unavailable or an uploaded file has disappeared, the connector
+For sandbox hook exports, if output is unavailable or an uploaded file has disappeared, the connector
 publishes one durable `attachments_failed` notice and delivers the available text.
 It does not read sandbox manifests, rerun export, reupload files, or manage sandbox
 pauses through SDK. Ordinary publication retries still use verified receipts and

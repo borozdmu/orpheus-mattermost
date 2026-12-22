@@ -12,7 +12,9 @@
 A Go connector for Mattermost. It requires Orpheus `v0.6.0` or newer.
 It routes thread messages,
 prepares conversation context and attachments, delivers clarifications to running
-agents, and publishes progress, answers, and output files.
+agents, and publishes progress, answers, and output files. For local original
+documents, the receiver [confirms delivery](docs/FILES.md#original-document-receipts)
+only after checking the published post and every attached file.
 
 The connector has no local database: Orpheus records accepted inputs and execution
 history, Mattermost stores source posts and delivery receipts, and AgentBox keeps
@@ -105,6 +107,12 @@ Before a new run, the file hook checks the input history against the
 requests accepted by Orpheus. It reports unavailable files and unverified
 batches in `current-run.json` and keeps verified input available. Recovery
 does not download an attachment or send a message.
+
+An [approved file script update](docs/FILES.md#updating-file-scripts)
+keeps the existing session and workspace. Deploy Core with the approved
+transition and the submission journal first. The next eligible task applies
+it during admission. The receiver checks the journal across restarts before
+selecting any input for that thread.
 
 Suggested workflow text:
 

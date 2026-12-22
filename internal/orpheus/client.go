@@ -3,6 +3,7 @@ package orpheus
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -124,7 +125,17 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 			for _, service := range s.Configuration.Sandbox.Services {
 				services = append(services, service.Code)
 			}
-			result = append(result, conversation.Session{Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(), Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(), AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt, SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState), Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens})
+			hooks := fileHooks(s.Configuration.Hooks)
+			hooks.ConnectorBefore = ptr(s.FileScriptBeforeRunSha256)
+			result = append(result, conversation.Session{
+				FileScriptAttempts: s.FileScriptAttempts,
+				FileScriptRefresh:  s.FileScriptRefresh, Hooks: hooks,
+				Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(),
+				Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(),
+				AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt,
+				SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState),
+				Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens,
+			})
 		}
 		if p.NextCursor == nil {
 			break
@@ -301,6 +312,9 @@ func (c *Client) Snapshot(ctx context.Context, key conversation.Key) (conversati
 			if s.Revision == "" {
 				s.Revision = e.Revision
 			}
+			if latest := s.Latest(); latest != nil && m.RunID == latest.ID && e.Kind == "initial" {
+				s.LastRunRevision = e.Revision
+			}
 		}
 		for _, open := range pendingBatch {
 			if open {
@@ -334,6 +348,105 @@ func (c *Client) env(w config.Workflow, e conversation.Envelope) (map[string]str
 }
 func accepted(a api.Accepted) conversation.Accepted {
 	return conversation.Accepted{SessionID: a.SessionID.String(), RunID: a.RunID.String(), MessageID: a.MessageID.String()}
+}
+
+func fileHooks(h api.HooksConfiguration) conversation.FileHooks {
+	result := conversation.FileHooks{TimeoutSeconds: h.TimeoutSeconds, Other: h.AfterCreate != nil || h.BeforeRemove != nil}
+	if h.BeforeRun != nil {
+		result.Before = attachments.Hash([]byte(*h.BeforeRun))
+	}
+	if h.AfterRun != nil {
+		result.After = attachments.Hash([]byte(*h.AfterRun))
+	}
+	return result
+}
+
+func sessionHooks(w config.Workflow) *api.HooksInput {
+	if w.Access.LocalPolicy() || w.Access != nil && w.Access.ConnectorInput {
+		if !w.Access.LocalServices && !w.Access.ConnectorInput {
+			return nil
+		}
+		h := &api.HooksInput{BeforeRun: new(sandbox.LocalBeforeRun(w.LocalBeforeRunPython)), TimeoutSeconds: &w.HookTimeoutSeconds}
+		if w.Access.LocalFiles {
+			h.AfterRun = new(sandbox.LocalAfterRun())
+		}
+		return h
+	}
+	return &api.HooksInput{BeforeRun: new(sandbox.BeforeRun()), AfterRun: new(sandbox.AfterRun()), TimeoutSeconds: &w.HookTimeoutSeconds}
+}
+
+// FileScriptUpdate is only for a new run in a session with the same workflow
+// and the reviewed predecessor. Core verifies the full, frozen installer chain
+// and the permitted command pair atomically with admission.
+func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScripts, error) {
+	// On an approved return the first revision can already be the target,
+	// while the last admitted run used the predecessor.
+	previousRun := w.PreviousFileRevision(s.LastRunRevision)
+	if !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !previousRun) {
+		return nil, nil
+	}
+	h := s.Hooks
+	want := sessionHooks(w)
+	if want == nil {
+		if !h.Other && h.Before == "" && h.After == "" {
+			return nil, nil
+		}
+		return nil, errors.New("unexpected hooks in a local session")
+	}
+	if h.Other || h.TimeoutSeconds != w.HookTimeoutSeconds || h.Before == "" {
+		return nil, errors.New("unexpected Mattermost session hooks")
+	}
+	// With services, before_run can be a composite command. Never extract
+	// or rebuild service programs here. Pass its exact digest to Core.
+	before := h.Before
+	if h.ConnectorBefore != "" {
+		if len(s.Services) == 0 && h.ConnectorBefore != h.Before {
+			return nil, errors.New("inconsistent Mattermost before_run digest")
+		}
+		before = h.ConnectorBefore
+	}
+	current := fileHooks(api.HooksConfiguration{BeforeRun: want.BeforeRun, AfterRun: want.AfterRun})
+	local := w.Access.LocalPolicy() || w.Access != nil && w.Access.ConnectorInput
+	if h.After == current.After && before == current.Before && (local || s.LastRunRevision == w.EffectiveRevision) {
+		return nil, nil
+	}
+	if local || !previousRun || h.After != sandbox.PreviousAfterRunSHA256 || before != sandbox.PreviousBeforeRunSHA256 {
+		return nil, errors.New("unknown Mattermost file scripts")
+	}
+	if !s.FileScriptRefresh || s.FileScriptAttempts == nil {
+		return nil, errors.New("session file script updates are not supported by Orpheus")
+	}
+	return &api.FileScripts{ExpectedBeforeRunSha256: h.Before, ExpectedAfterRunSha256: h.After,
+		BeforeRun: *want.BeforeRun, AfterRun: *want.AfterRun}, nil
+}
+
+// Run last, after CreateRun has been encoded and signed. Only the transaction
+// creating the reservation may authorize this exact request, once.
+func (c *Client) claimFileScriptAttempt(sid uuid.UUID, key string, e conversation.Envelope, body []byte) api.RequestEditorFn {
+	return func(ctx context.Context, req *http.Request) error {
+		id, err := uuid.Parse(key)
+		if err != nil || req.Header.Get("Idempotency-Key") != key || e.Anchor == "" || !slices.Contains(e.TriggerIDs, e.Anchor) {
+			return errors.New("invalid file script submission")
+		}
+		claim := api.FileScriptClaim{Anchor: e.Anchor, TriggerPostIds: e.TriggerIDs, RequestSha256: attachments.Hash(body)}
+		sign := func(_ context.Context, attempt *http.Request) error {
+			if e.AccessContext != nil && e.AccessContext.Assignment != nil {
+				if err := agentcontract.SignFileScriptAttemptRequest(attempt, os.Getenv("ORPHEUS_AUDIENCE_SECRET"), sid); err != nil {
+					return err
+				}
+			}
+			// A keyed POST with a rewindable body can be replayed by net/http.
+			attempt.GetBody = nil
+			return nil
+		}
+		req.GetBody = nil
+		res, err := c.api.ClaimFileScriptAttempt(ctx, sid, &api.ClaimFileScriptAttemptParams{IdempotencyKey: id}, claim, sign) //nolint:bodyclose // decode closes the response.
+		decision, err := decode[api.FileScriptDecision](res, err)
+		if err != nil || res.StatusCode != http.StatusOK || !decision.Submit {
+			return errors.New("file script submission not authorized by Orpheus")
+		}
+		return nil
+	}
 }
 
 func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.Envelope, messages []conversation.InputMessage, sessionID, runID, predecessor string) (conversation.Accepted, error) {
@@ -380,6 +493,10 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		envFrom = []string{}
 	}
 	connectorInput := w.Access != nil && w.Access.ConnectorInput
+	if e.FileScripts != nil && (sessionID == "" || runID != "" || e.Report != nil || localPolicy || connectorInput ||
+		e.FileScripts.BeforeRun != sandbox.BeforeRun() || e.FileScripts.AfterRun != sandbox.AfterRun()) {
+		return conversation.Accepted{}, errors.New("invalid file script update target")
+	}
 	if e.ConnectorInput != connectorInput {
 		return conversation.Accepted{}, errors.New("connector input mode changed")
 	}
@@ -458,20 +575,11 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	case sessionID != "":
 		operation = "run"
 		key = e.Key().Operation(e.Anchor, "run", sessionID, predecessor)
-		runBody = api.CreateRun{AccessContext: access, Messages: input, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint}
+		runBody = api.CreateRun{AccessContext: access, Messages: input, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint, FileScripts: e.FileScripts}
 		request = runBody
 	default:
 		operation = "session"
-		conf := api.ConfigurationInput{Agent: api.AgentInput{Profile: w.Profile, Instructions: new(w.Instructions)}, Sandbox: api.SandboxInput{Template: w.SandboxTemplate}, Limits: &api.LimitsInput{RunTimeoutSeconds: &w.RunTimeoutSeconds, MaxSessionTokens: &w.MaxSessionTokens}, Hooks: &api.HooksInput{BeforeRun: new(sandbox.BeforeRun()), AfterRun: new(sandbox.AfterRun()), TimeoutSeconds: &w.HookTimeoutSeconds}}
-		if localPolicy || connectorInput {
-			conf.Hooks = nil
-			if w.Access.LocalServices || connectorInput {
-				conf.Hooks = &api.HooksInput{BeforeRun: new(sandbox.LocalBeforeRun(w.LocalBeforeRunPython)), TimeoutSeconds: &w.HookTimeoutSeconds}
-				if w.Access.LocalFiles {
-					conf.Hooks.AfterRun = new(sandbox.LocalAfterRun())
-				}
-			}
-		}
+		conf := api.ConfigurationInput{Agent: api.AgentInput{Profile: w.Profile, Instructions: new(w.Instructions)}, Sandbox: api.SandboxInput{Template: w.SandboxTemplate}, Limits: &api.LimitsInput{RunTimeoutSeconds: &w.RunTimeoutSeconds, MaxSessionTokens: &w.MaxSessionTokens}, Hooks: sessionHooks(w)}
 		if w.OrdinaryUse() {
 			// Omitting instructions preserves the authority-owned role configured in the profile.
 			if w.Instructions == "" {
@@ -582,7 +690,13 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		if parseErr != nil {
 			return conversation.Accepted{}, parseErr
 		}
-		result, err = decode[api.Accepted](c.api.CreateRun(ctx, sid, &api.CreateRunParams{IdempotencyKey: &key}, runBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.
+		params := &api.CreateRunParams{IdempotencyKey: &key}
+		if runBody.FileScripts == nil {
+			result, err = decode[api.Accepted](c.api.CreateRun(ctx, sid, params, runBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.
+			break
+		}
+		editors = append(editors, c.claimFileScriptAttempt(sid, key, e, b))
+		result, err = decode[api.Accepted](c.api.CreateRunWithBody(ctx, sid, params, "application/json", bytes.NewReader(b), editors...)) //nolint:bodyclose // decode owns and closes the response body.
 	case "message":
 		sid, parseErr := uuid.Parse(sessionID)
 		if parseErr != nil {

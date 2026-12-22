@@ -394,6 +394,21 @@ class FilesTest(unittest.TestCase):
         self.assertEqual(page['previous'], '')
         self.assertEqual(page['batches'], [f.manifest_path('d' * 26)])
 
+    def test_prior_hook_can_verify_continuation_after_update_and_repair(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        anchor = 'c' * 26
+        run, request, _, _ = self.continue_run(self.run, self.req, anchor)
+        name = f.manifest_path(anchor)
+        raw = self.store.read(f.batch_path(anchor) + '/request.json', 65536)
+        self.assertEqual(raw, f.encode(request))
+        # The previous hook checks the digest of every stored request verbatim.
+        self.assertEqual(self.store.load(name)['request_hash'], f.digest(raw))
+        self.store.write(name, b'broken')
+        self.continue_run(run, request, 'd' * 26)
+        self.assertEqual(self.store.load(name)['request_hash'], f.digest(raw))
+        self.assertEqual(self.source.downloads, 1)
+
     def test_intact_indexes_check_shared_file_once_per_run(self):
         self.store.prepare(self.source, self.req)
         self.store.begin_run(self.run, self.req)
@@ -441,6 +456,42 @@ class FilesTest(unittest.TestCase):
         self.assertNotIn('unavailable_files', current)
         self.assertEqual(self.store.read(self.req['files'][0]['path'], 3), b'png')
         self.assertEqual(self.source.downloads, 2)
+
+    def test_restored_request_uses_exact_bytes_for_previous_receiver(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        name = f.batch_path(ID) + '/request.json'
+        self.store.write(name, f.encode(self.req) + b'\n')
+        self.continue_run(self.run, self.req, 'c' * 26)
+        self.store.verify_manifest(self.req)
+
+    def test_missing_denied_batch_cannot_borrow_earlier_success(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        self.source.files = Mock(side_effect=urllib.error.HTTPError('private', 403, 'denied', {}, None))
+        run, denied, _, _ = self.continue_run(self.run, self.req, 'b' * 26, self.req['files'])
+        path = f.manifest_path('b' * 26)
+        before = self.store.load(path)
+        self.assertEqual(before['files'][0]['status'], 'unavailable')
+        for data in (None, b'{', f.encode(dict(before, request_hash='0' * 64))):
+            if data is None:
+                (Path(self.temp.name) / path).unlink()
+            else:
+                self.store.write(path, data)
+            self.continue_run(run, denied, 'c' * 26)
+            self.assertEqual(self.store.load(path)['files'][0]['status'], 'unavailable')
+            self.assertEqual(self.store.load(f.manifest_path(ID))['files'][0]['status'], 'ready')
+        self.assertEqual(self.source.downloads, 1)
+
+    def test_replaced_bytes_do_not_become_a_previous_batches_file(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        self.store.write(self.req['files'][0]['path'], b'bad')
+        self.source.download = Mock(return_value=b'xyz')
+        run, second, _, _ = self.continue_run(self.run, self.req, 'b' * 26, self.req['files'])
+        self.continue_run(run, second, 'c' * 26)
+        self.assertEqual(self.store.load(f.manifest_path(ID))['files'][0]['status'], 'unavailable')
+        self.assertEqual(self.store.load(f.manifest_path('b' * 26))['files'][0]['sha256'], f.digest(b'xyz'))
 
     def test_missing_receiver_reference_is_not_a_license_to_walk_old_pages(self):
         self.store.prepare(self.source, self.req)

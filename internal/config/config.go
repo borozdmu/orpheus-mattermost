@@ -111,6 +111,7 @@ type Workflow struct {
 	Instructions                   string    `yaml:"-"`
 	Since                          time.Time `yaml:"-"`
 	alternatePublicRevision        string
+	previousFileRevision           string
 	EffectiveRevision              string `yaml:"-"`
 	triggerNames                   triggerNameMatcher
 }
@@ -529,22 +530,22 @@ func (c *Config) validate() error {
 		semantic.GroupMessages = false
 		semantic.MessageBatchWindow = 0
 		// A message-format change requires a fresh session even when the workflow file is unchanged.
-		hookDigest := sandbox.Digest()
-		if w.Access != nil && w.Access.LocalServices {
-			hookDigest += ":" + sandbox.LocalDigest()
-		}
-		revision := func() string {
+		revision := func(hookDigest string) string {
+			if w.Access != nil && w.Access.LocalServices {
+				hookDigest += ":" + sandbox.LocalDigest()
+			}
 			b, _ := json.Marshal(semantic)
 			h := sha256.Sum256(append(b, (hookDigest + ":mattermost-front-matter-v2")...))
 			return w.Revision + ":" + hex.EncodeToString(h[:])
 		}
-		w.EffectiveRevision = revision()
+		w.EffectiveRevision = revision(sandbox.Digest())
+		w.previousFileRevision = revision(sandbox.PreviousDigest)
 		w.alternatePublicRevision = ""
 		if w.ParticipantRouting {
 			// Preserve both accepted hashes. The public route flag used to
 			// participate in the hash even for an unrelated private thread.
 			semantic.PublicTeamAudience = !semantic.PublicTeamAudience
-			w.alternatePublicRevision = revision()
+			w.alternatePublicRevision = revision(sandbox.Digest())
 		}
 	}
 	for i, w := range c.Workflows {
@@ -572,6 +573,12 @@ func (c *Config) validate() error {
 // and recognizes the same configuration before public routing was enabled.
 func (w Workflow) RetainsRevision(revision string) bool {
 	return revision == w.EffectiveRevision || w.ParticipantRouting && revision != "" && revision == w.alternatePublicRevision
+}
+
+// PreviousFileRevision is only a candidate for continuing a session. It does
+// not authorize replaying an old admission or treating its receipts as new.
+func (w Workflow) PreviousFileRevision(revision string) bool {
+	return revision != "" && revision == w.previousFileRevision && revision != w.EffectiveRevision
 }
 
 // An ordinary conversation yields to an explicit channel owner in Route.
