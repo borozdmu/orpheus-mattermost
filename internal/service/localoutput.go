@@ -178,9 +178,9 @@ func (e *Engine) projectLocalOutput(ctx context.Context, p *delivery.Publisher, 
 			if _, err := io.ReadFull(response.Body, data); err != nil {
 				return nil, delivery.ErrUnconfirmed
 			}
-			if n, err := io.CopyN(io.Discard, response.Body, 1); n != 0 {
+			if n, err := io.Copy(io.Discard, io.LimitReader(response.Body, 1)); n != 0 {
 				return nil, errors.New("local output exceeds limit")
-			} else if err != io.EOF {
+			} else if err != nil {
 				return nil, delivery.ErrUnconfirmed
 			}
 			return data, nil
