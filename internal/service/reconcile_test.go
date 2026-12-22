@@ -552,6 +552,11 @@ func TestAttachmentClarificationLimitSurvivesRestartAndDefersWholeBatch(t *testi
 	if len(last.Envelope.Request.DeliveredBatches) != maxAttachmentClarifications {
 		t.Fatal("previously delivered attachments were truncated")
 	}
+	for i, ref := range last.Envelope.Request.DeliveredBatches {
+		if ref != api.submitted[i+1].Envelope.Request.BatchRef() {
+			t.Fatal("clarification reference differs from accepted history")
+		}
+	}
 	// The next run has its own quota.
 	addPost(maxAttachmentClarifications+2, true)
 	reconcile()
@@ -602,6 +607,10 @@ func TestContinuationSkipsRunsWhoseIndexWasNeverPrepared(t *testing.T) {
 				}
 				if got != want {
 					t.Fatal("referenced nonexistent index", got, want)
+				}
+				ref := api.submitted[len(api.submitted)-1].Envelope.Request.PreviousBatch
+				if prepared && ref != api.submitted[0].Envelope.Request.BatchRef() || !prepared && ref != "" {
+					t.Fatal("recovery reference did not match the prepared initial request")
 				}
 				last := api.snapshot.Sessions[0].Latest()
 				last.Hooks = nil

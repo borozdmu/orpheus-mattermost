@@ -101,6 +101,11 @@ The application does not read `.env` itself; Docker
 Compose supplies it. See [configuration](docs/CONFIGURATION.md) and the
 [sandbox file protocol](docs/FILES.md).
 
+Before a new run, the file hook checks the input history against the
+requests accepted by Orpheus. It reports unavailable files and unverified
+batches in `current-run.json` and keeps verified input available. Recovery
+does not download an attachment or send a message.
+
 Suggested workflow text:
 
 > Do not edit input files in place. If you need to attach a result, read

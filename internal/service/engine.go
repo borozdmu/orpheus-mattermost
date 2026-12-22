@@ -877,8 +877,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		env.Kind = "clarification"
 	}
 	if !initial && latest != nil && run == nil {
-		// A failed preparation may never have created its index. Follow only a
-		// confirmed successful hook; a subsequently corrupted index still fails.
+		// Only a successful preparation has a page. Pin its inputs from Core,
+		// so a damaged workspace index can be rebuilt without trusting its links.
 		for _, prior := range slices.Backward(latest.Runs) {
 			prepared := slices.ContainsFunc(prior.Hooks, func(h conversation.Hook) bool {
 				return h.Name == "before_run" && h.Status == "completed"
@@ -886,7 +886,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			if !prepared {
 				continue
 			}
+			accepted, err := contract(*latest, prior)
+			if err != nil {
+				return err
+			}
 			env.Request.PreviousIndex = attachments.IndexPath(prior.ID)
+			env.Request.PreviousBatch = accepted.Request.BatchRef()
 			for _, m := range latest.Messages {
 				if m.Role != "user" || m.RunID != prior.ID || m.Delivery != "delivered" {
 					continue
@@ -899,7 +904,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					return err
 				}
 				if old.Kind == "clarification" && len(old.Request.Files) > 0 {
-					env.Request.DeliveredBatches = append(env.Request.DeliveredBatches, attachments.ManifestPath(old.Anchor))
+					env.Request.DeliveredBatches = append(env.Request.DeliveredBatches, old.Request.BatchRef())
 				}
 			}
 			break

@@ -128,7 +128,7 @@ func TestLiveOrpheusImagesAndOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sandboxID string
-	var clarificationPath, clarificationManifest string
+	var clarificationPath, clarificationRef string
 	clarified := false
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -174,7 +174,7 @@ func TestLiveOrpheusImagesAndOutput(t *testing.T) {
 						}
 						clarified = true
 						clarificationPath = extra.Path
-						clarificationManifest = attachments.ManifestPath(post.ID)
+						clarificationRef = follow.Request.BatchRef()
 						t.Log("live clarification file installed and accepted during run")
 					}
 
@@ -269,10 +269,11 @@ func TestLiveOrpheusImagesAndOutput(t *testing.T) {
 	second, secondFile := addImage(true, root.ID)
 	env.Anchor = second.ID
 	env.TriggerIDs = []string{second.ID}
+	env.Request.PreviousBatch = env.Request.BatchRef()
 	env.Request.AnchorID = second.ID
 	env.Request.Files = []attachments.InputFile{secondFile}
 	env.Request.PreviousIndex = attachments.IndexPath(run.ID)
-	env.Request.DeliveredBatches = []string{clarificationManifest}
+	env.Request.DeliveredBatches = []string{clarificationRef}
 	text = "Open all three images with view_image: " + file.Path + ", " + clarificationPath + " and " + secondFile.Path + ". Describe each image's color and shape in English, identifying it by its path. Write the descriptions to report.txt in the current outbox and reply with the same descriptions. Before your final answer, run a shell sleep for 30 seconds to allow a worker restart. Do not use network APIs."
 	next, err := api.Submit(ctx, w, env, []conversation.InputMessage{{Text: text}}, session.ID, "", run.ID)
 	if err != nil {
@@ -310,6 +311,7 @@ func TestLiveOrpheusImagesAndOutput(t *testing.T) {
 		t.Fatal("linked image was not included in the input request")
 	}
 	linkedEnv.Request.PreviousIndex = attachments.IndexPath(run.ID)
+	linkedEnv.Request.PreviousBatch = env.Request.BatchRef()
 	next, err = api.Submit(ctx, w, linkedEnv, linkedMessages, session.ID, "", run.ID)
 	if err != nil {
 		t.Fatal(err)

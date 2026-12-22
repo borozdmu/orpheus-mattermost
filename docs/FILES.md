@@ -95,15 +95,30 @@ references; oversized requests are rejected explicitly. Arbitrarily large
 clarification deltas and additional paging are outside the supported contract.
 A new run references the last run whose `before_run` completed successfully.
 A failed preparation that never created an index does not break future runs.
-Missing or corrupt pages of a confirmed index still fail preparation explicitly. Automatic reconstruction
-from Orpheus message metadata is outside the supported contract; the helper never presents
-an incomplete index as complete. Restore the workspace metadata or start a new
-session to recover. Existing session files and the index chain are not trimmed.
+The receiver takes the previous request and delivered file clarifications from
+Orpheus history. Each reference binds the anchor post to the SHA-256 of the full
+accepted request, including its preceding links. The hook checks these references
+before following any links. It can rebuild a missing or damaged index from
+`request.json` and recover a lost request from the manifest and index only on
+an exact match. Recovery uses local files only. A new explicit reference still
+goes through the normal Mattermost access checks.
 
-`request.json` and its hash freeze the batch content and limits.
-`previous_index` and `delivered_batches` belong to a specific run and are excluded
-from the batch hash. A prepared but undelivered clarification can therefore become
-the next run's input without conflicting with immutable batch files.
+The hook records repairs in its diagnostics. When recovery is incomplete,
+`current-run.json` lists unavailable files by name and ID in `unavailable_files`
+and unverified batches by anchor ID in `unverified_batches`. The hook stops at
+an unverifiable predecessor and keeps the verified batches and new input.
+Names and paths stay out of diagnostics.
+
+`request.json` includes the run links. The batch hash excludes `previous_index`,
+`previous_batch` and `delivered_batches` so a prepared, undelivered clarification
+can become the next run's input without changing the batch identity.
+
+An older request with only `previous_index` cannot establish the identity of
+the preceding batch. The hook leaves these files intact and reports the gap.
+For a verified batch, the hook checks cached file contents even if the file
+size and manifest still match. Within one run it reuses a completed check
+for an unchanged file. Before switching versions, verify access to existing
+workspaces and drafts. A new workspace alone does not carry the old input tree.
 
 ## Outgoing files
 

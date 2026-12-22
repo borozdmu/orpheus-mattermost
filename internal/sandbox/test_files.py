@@ -1,4 +1,5 @@
 """Offline file protocol regression tests; no external services or credentials."""
+import contextlib
 import io
 import json
 import os
@@ -215,21 +216,237 @@ class FilesTest(unittest.TestCase):
         self.store.prepare(self.source, self.req)
         self.store.begin_run(self.run, self.req)
         current = self.store.read(f.BASE + '/current-run.json', 4096)
+        previous = f.batch_ref(self.req)
         self.req['anchor_post_id'] = 'c' * 26
         self.store.import_input(io.BytesIO(self.payload()))
         self.assertEqual(current, self.store.read(f.BASE + '/current-run.json', 4096))
+        clarification = f.batch_ref(self.req)
+        self.req['anchor_post_id'] = 'd' * 26
         self.req['previous_index'] = f.index_path(self.run)
-        self.req['delivered_batches'] = [f.manifest_path(ID)]
+        self.req['previous_batch'] = previous
+        self.req['delivered_batches'] = [clarification]
+        self.store.write(f.manifest_path('c' * 26), b'not JSON')
         self.store.prepare(self.source, self.req)
         next_run = str(uuid.uuid4())
-        self.store.begin_run(next_run, self.req)
-        self.assertEqual(self.store.load(f.index_path(next_run))['previous'], f.index_path(self.run))
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.store.begin_run(next_run, self.req)
+        self.assertIn('manifest restored', log.getvalue())
+        page = self.store.load(f.index_path(next_run))
+        self.assertEqual(page['previous'], f.index_path(self.run))
+        self.assertEqual(page['batches'], [f.manifest_path('c' * 26), f.manifest_path('d' * 26)])
+        self.assertEqual(self.store.load(f.manifest_path('c' * 26))['files'][0]['status'], 'ready')
         self.assertEqual(self.source.downloads, 1)
 
-    def test_missing_corrupt_and_cyclic_indices(self):
+    def test_recover_previous_index_before_new_run(self):
         self.store.prepare(self.source, self.req)
         self.store.begin_run(self.run, self.req)
-        self.req['previous_index'] = f.index_path(self.run)
+        previous = f.index_path(self.run)
+        page = self.store.load(previous)
+        new = dict(self.req, anchor_post_id='c' * 26, files=[], previous_index=previous,
+                   previous_batch=f.batch_ref(self.req))
+        self.store.prepare(self.source, new)
+        for data in (None, b'not JSON', f.encode(dict(page, previous=previous)),
+                     f.encode(dict(page, batches=[]))):
+            with self.subTest(data=data):
+                if data is None:
+                    (Path(self.temp.name) / previous).unlink()
+                else:
+                    self.store.write(previous, data)
+                run = str(uuid.uuid4())
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.store.begin_run(run, new)
+                self.assertIn('index restored', log.getvalue())
+                self.assertEqual(self.store.load(previous), page)
+                self.assertEqual(self.store.load(f.index_path(run))['previous'], previous)
+                self.assertEqual(self.store.read(self.req['files'][0]['path'], 3), b'png')
+                self.assertEqual(self.source.downloads, 1)
+
+    def continue_run(self, previous, request, anchor, files=None):
+        new = dict(request, anchor_post_id=anchor, files=files or [], previous_index=f.index_path(previous),
+                   previous_batch=f.batch_ref(request))
+        new.pop('delivered_batches', None)
+        run = str(uuid.uuid4())
+        self.store.prepare(self.source, new)
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.store.begin_run(run, new)
+        current = self.store.load(f.BASE + '/current-run.json')
+        self.assertEqual(current['run_id'], run)
+        return run, new, current, log.getvalue()
+
+    def test_repair_middle_request_and_older_index_without_following_forged_pointers(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        run, second, _, _ = self.continue_run(self.run, self.req, 'c' * 26, self.req['files'])
+        middle = f.batch_path('c' * 26) + '/request.json'
+        self.store.json(middle, dict(second, previous_index='../../outside', previous_batch='forged'))
+        self.store.json(f.index_path(self.run), dict(schema=1, previous='../../outside', batches=[]))
+        _, _, current, log = self.continue_run(run, second, 'd' * 26)
+        self.assertIn('request restored', log)
+        self.assertIn('index restored', log)
+        self.assertEqual(self.store.load(middle), second)
+        self.assertEqual(self.store.load(f.index_path(self.run))['batches'], [f.manifest_path(ID)])
+        self.assertNotIn('unavailable_files', current)
+        self.assertEqual(self.source.downloads, 1)
+
+    def test_missing_manifest_isolates_one_missing_file_and_preserves_new_files(self):
+        ids = [FILE, 'x' * 26, 'y' * 26]
+        def attachment(i):
+            name = f'private-{i}.png'
+            return dict(request()['files'][0], file_id=ids[i], name=name,
+                        path=f'{f.BASE}/input/files/{ids[i]}/{name}')
+        self.source.post = Mock(return_value=dict(id=ID, channel_id=ID, file_ids=ids))
+        self.source.files = Mock(return_value=[dict(id=i, post_id=ID, mime_type='image/png', size=3) for i in ids])
+        self.req['files'] = [attachment(0), attachment(1)]
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        (Path(self.temp.name) / f.manifest_path(ID)).unlink()
+        (Path(self.temp.name) / attachment(1)['path']).unlink()
+        _, _, current, log = self.continue_run(self.run, self.req, 'c' * 26, [attachment(2)])
+        self.assertEqual(self.source.downloads, 3)
+        self.assertEqual(self.source.post.call_count, 3)
+        self.assertNotIn('private-', log)
+        self.assertIn('file 2', log)
+        self.assertEqual(current['unavailable_files'], [dict(file_id=ids[1], name='private-1.png')])
+        restored = self.store.load(f.manifest_path(ID))['files']
+        self.assertEqual([item['status'] for item in restored], ['ready', 'unavailable'])
+        for i in (0, 2):
+            self.assertEqual(self.store.read(attachment(i)['path'], 3), b'png')
+
+    def test_untrusted_or_unwritable_old_page_cannot_break_new_run(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        target = Path(self.temp.name) / 'outside'
+        target.write_bytes(b'untouched')
+        old = Path(self.temp.name) / f.index_path(self.run)
+        old.unlink()
+        old.symlink_to(target)
+        run, second, _, log = self.continue_run(self.run, self.req, 'c' * 26)
+        self.assertTrue(log)
+        self.assertEqual(target.read_bytes(), b'untouched')
+        page = self.store.load(f.index_path(run))
+        self.assertEqual(page['previous'], '')
+        self.assertEqual(page['batches'], [f.manifest_path(ID), f.manifest_path('c' * 26)])
+        self.store.json(f.batch_path('c' * 26) + '/request.json', dict(second, previous_index='../../other'))
+        self.store.write(f.manifest_path('c' * 26), b'broken')
+        run, _, current, log = self.continue_run(run, second, 'd' * 26)
+        self.assertIn('incomplete', log)
+        self.assertEqual(current['unverified_batches'], ['c' * 26])
+        self.assertEqual(self.store.load(f.index_path(run))['previous'], '')
+        self.assertEqual(self.source.downloads, 1)
+
+    def test_fake_batch_and_failed_file_cannot_extend_access(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        other = dict(self.req, anchor_post_id='x' * 26)
+        self.store.prepare(self.source, other)
+        self.store.json(f.index_path(self.run), dict(schema=1, previous='', batches=[f.manifest_path('x' * 26)]))
+        original = self.store.load(f.manifest_path(ID))
+        self.store.json(f.manifest_path(ID), dict(original, files=[dict(original['files'][0], path='../../outside')]))
+        self.source.denied = True
+        _, _, current, _ = self.continue_run(self.run, self.req, 'c' * 26, self.req['files'])
+        self.assertEqual(self.store.load(f.index_path(self.run))['batches'], [f.manifest_path(ID)])
+        self.assertEqual(self.store.load(f.manifest_path(ID)), original)
+        denied = self.store.load(f.manifest_path('c' * 26))['files'][0]
+        self.assertEqual(denied['status'], 'unavailable')
+        self.assertEqual(self.source.downloads, 1)
+        self.assertNotIn('unverified_batches', current)
+
+    def test_bad_manifest_link_does_not_detach_earlier_batches(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        run, second, _, _ = self.continue_run(self.run, self.req, 'c' * 26)
+        bad = Path(self.temp.name) / f.manifest_path('c' * 26)
+        bad.unlink()
+        bad.symlink_to(Path(self.temp.name) / f.manifest_path(ID))
+        _, _, current, log = self.continue_run(run, second, 'd' * 26)
+        self.assertIn('incomplete', log)
+        self.assertEqual(current['unverified_batches'], ['c' * 26])
+        self.assertEqual(self.store.load(f.index_path(run))['previous'], f.index_path(self.run))
+        self.assertEqual(self.store.load(f.manifest_path(ID))['files'][0]['status'], 'ready')
+        self.assertTrue(bad.is_symlink())
+
+    def test_legacy_previous_index_stays_untouched_and_stops_only_history(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        # Before batch references, Core kept previous_index but request.json
+        # contained only the frozen batch. Only the index page held the link.
+        anchor, old_run = 'c' * 26, str(uuid.uuid4())
+        frozen = dict(self.req, anchor_post_id=anchor)
+        accepted = dict(frozen, previous_index=f.index_path(self.run))
+        self.store.prepare(self.source, frozen)
+        self.store.json(f.index_path(old_run), dict(schema=1, previous=accepted['previous_index'],
+                                                  batches=[f.manifest_path(anchor)]))
+        old_request = f.batch_path(anchor) + '/request.json'
+        names = [old_request, f.manifest_path(anchor), f.index_path(old_run), f.index_path(self.run),
+                 f.batch_path(ID) + '/request.json', f.manifest_path(ID), self.req['files'][0]['path'],
+                 f'{f.BASE}/input/files/{FILE}/cache.json']
+        before = {name: self.store.read(name, 65536) for name in names}
+        self.assertEqual(before[old_request], f.encode(frozen))
+        self.assertEqual(self.store.load(f.manifest_path(anchor))['request_hash'], f.digest(before[old_request]))
+        with patch.object(self.store, 'read', wraps=self.store.read) as read:
+            run, _, current, log = self.continue_run(old_run, accepted, 'd' * 26)
+        self.assertNotIn(f.index_path(self.run), [call.args[0] for call in read.call_args_list])
+        self.assertEqual(before, {name: self.store.read(name, 65536) for name in names})
+        self.assertIn('input history incomplete', log)
+        self.assertNotIn('request restored', log)
+        self.assertEqual(current['unverified_batches'], [anchor])
+        page = self.store.load(f.index_path(run))
+        self.assertEqual(page['previous'], '')
+        self.assertEqual(page['batches'], [f.manifest_path('d' * 26)])
+
+    def test_intact_indexes_check_shared_file_once_per_run(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        run, prior, _, _ = self.continue_run(self.run, self.req, 'c' * 26, self.req['files'])
+        path = self.req['files'][0]['path']
+        for anchor, data, status in (('d', b'png', 'ready'), ('e', b'bad', 'unavailable')):
+            with self.subTest(status=status):
+                self.store.write(path, data)
+                with patch.object(self.store, 'read', wraps=self.store.read) as read:
+                    run, prior, current, log = self.continue_run(run, prior, anchor * 26)
+                for batch in (ID, 'c' * 26):
+                    self.assertEqual(self.store.load(f.manifest_path(batch))['files'][0]['status'], status)
+                self.assertEqual(sum(call.args[0] == path for call in read.call_args_list), 1)
+                if status == 'unavailable':
+                    self.assertEqual(current['unavailable_files'], [dict(file_id=FILE, name='image.png')])
+                    self.assertIn('unavailable', log)
+        self.assertEqual(self.source.downloads, 1)
+
+    def test_shared_file_is_compared_to_each_recorded_digest(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        run, prior, _, _ = self.continue_run(self.run, self.req, 'c' * 26, self.req['files'])
+        old = self.store.load(f.manifest_path(ID))
+        old['files'][0]['sha256'] = f.digest(b'bad')
+        self.store.json(f.manifest_path(ID), old)
+        new = dict(prior, anchor_post_id='d' * 26, previous_index=f.index_path(run), previous_batch=f.batch_ref(prior))
+        checksums = {}
+        with patch.object(self.store, 'read', wraps=self.store.read) as read, contextlib.redirect_stderr(io.StringIO()):
+            self.store.prepare(self.source, new, checksums)
+            self.store.begin_run(str(uuid.uuid4()), new, checksums)
+        self.assertEqual(sum(call.args[0] == self.req['files'][0]['path'] for call in read.call_args_list), 1)
+        for batch, status in ((ID, 'unavailable'), ('c' * 26, 'ready'), ('d' * 26, 'ready')):
+            self.assertEqual(self.store.load(f.manifest_path(batch))['files'][0]['status'], status)
+
+    def test_same_size_changed_file_is_not_restored_as_ready(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        self.store.write(self.req['files'][0]['path'], b'bad')
+        self.store.write(f.index_path(self.run), b'bad')
+        run, second, current, _ = self.continue_run(self.run, self.req, 'c' * 26)
+        self.assertEqual(current['unavailable_files'], [dict(file_id=FILE, name='image.png')])
+        self.assertEqual(self.store.load(f.manifest_path(ID))['files'][0]['status'], 'unavailable')
+        self.assertEqual(self.source.downloads, 1)
+        _, _, current, _ = self.continue_run(run, second, 'd' * 26, self.req['files'])
+        self.assertNotIn('unavailable_files', current)
+        self.assertEqual(self.store.read(self.req['files'][0]['path'], 3), b'png')
+        self.assertEqual(self.source.downloads, 2)
+
+    def test_missing_receiver_reference_is_not_a_license_to_walk_old_pages(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req)
+        self.req = dict(self.req, anchor_post_id='c' * 26, previous_index=f.index_path(self.run))
+        self.store.prepare(self.source, self.req)
         current = self.store.read(f.BASE + '/current-run.json', 4096)
         path = Path(self.temp.name) / f.index_path(self.run)
         path.unlink()
