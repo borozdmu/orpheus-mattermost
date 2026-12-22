@@ -23,7 +23,7 @@ import (
 )
 
 func TestHistoryFilePolicy(t *testing.T) {
-	for _, tc := range []string{"same", "current workflow", "direct", "group", "changed type", "open", "changed team", "new recipient", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "other agent", "wrong namespace", "public", "new input first"} {
+	for _, tc := range []string{"same", "current workflow", "direct", "group", "changed type", "open", "changed team", "new recipient", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "active run", "other agent", "wrong namespace", "public", "new input first", "retry selected", "retry omitted", "retry file changed", "retry deleted"} {
 		t.Run(tc, func(t *testing.T) {
 			e, a, mm, _, key, w := protectedFixture(t)
 			mm.posts[0].FileIDs = []string{"ffffffffffffffffffffffffff"}
@@ -133,6 +133,8 @@ func TestHistoryFilePolicy(t *testing.T) {
 				live.VerifyAccountCards = false
 			case "same session":
 				next.Session = old.ID
+			case "active run":
+				next.Run = old.Runs[0].ID
 			case "other agent":
 				next.Workflow.AgentID = "mark"
 			case "wrong namespace":
@@ -142,8 +144,24 @@ func TestHistoryFilePolicy(t *testing.T) {
 			case "new input first":
 				next.Envelope.Request.Files = orig.Envelope.Request.Files
 			}
+			var original *attachments.Request
+			if strings.HasPrefix(tc, "retry ") {
+				first := orig.Envelope.Request
+				switch tc {
+				case "retry omitted":
+					// The first request had no room for this historical file.
+					first.Files = nil
+				case "retry file changed":
+					f := first.Files[0]
+					f.Name = "changed"
+					first.Files = []attachments.InputFile{f}
+				case "retry deleted":
+					mm.posts[0].DeleteAt = 99
+				}
+				original = &first
+			}
 			for range 2 {
-				restoreThreadFiles(&next, live, a.snapshot, mm.posts, maxBytes)
+				restoreThreadFiles(&next, live, a.snapshot, mm.posts, maxBytes, original)
 			}
 			if tc == "same" && len(next.Envelope.Request.Files) == 1 {
 				checkRestoredDownload(t, next.Envelope.Request)
@@ -152,7 +170,7 @@ func TestHistoryFilePolicy(t *testing.T) {
 			if tc == "full" {
 				want = 128
 			}
-			if tc == "same" || tc == "current workflow" || tc == "direct" || tc == "group" || tc == "open" || tc == "removed service" || tc == "new input first" {
+			if tc == "same" || tc == "same session" || tc == "current workflow" || tc == "direct" || tc == "group" || tc == "open" || tc == "removed service" || tc == "new input first" || tc == "retry selected" {
 				want = 1
 			}
 			if len(next.Envelope.Request.Files) != want || next.Envelope.Request.PreviousIndex != "" || len(next.Messages) != 0 || live.ScopeContext["policy_space_id"] != "current" {
