@@ -879,7 +879,10 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if !initial {
 			builder.ContextStart = previous.ContextStart
 		}
-		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput
+		// Freeze the same input before the first grant and on a clean retry.
+		// A continuation keeps its existing history boundary and file index.
+		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput ||
+			(run == nil && w.ParticipantRouting && w.AgentID != "")
 	}
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
@@ -1138,8 +1141,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
 		}
-		if frozen.Session == "" && w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
-			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes)
+		if w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
+			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes, nil)
 		}
 		if w.Access != nil && w.Access.ConnectorInput {
 			if frozen.Envelope.Report != nil {
@@ -1360,8 +1363,8 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return buildErr
 		}
 		if p.Workflow.ParticipantRouting && p.Workflow.AgentID != "" {
-			// A definitive refusal permits a new admission. Never replay a
-			// signature built for a different payload or file list.
+			// Recheck the audience even when the provider has already issued
+			// an assignment for this invocation.
 			access, proof, err := e.admission(ctx, p.Workflow, key, clean.Envelope, p.TriggerPosts)
 			if err != nil {
 				return err
@@ -1391,7 +1394,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 				if readErr != nil {
 					return readErr
 				}
-				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes)
+				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes, &p.Envelope.Request)
 			}
 			if p.Workflow.Access.ConnectorInput {
 				if err = projectLocalInput(ctx, &clean, e.MM); err != nil {
@@ -1400,6 +1403,9 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			}
 			if err = corporateAssignment(&clean); err != nil {
 				return err
+			}
+			if sameSubmission(p, clean) {
+				clean.Envelope.AccessContext = p.Envelope.AccessContext
 			}
 		}
 		e.set(key, clean)
