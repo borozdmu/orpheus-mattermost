@@ -450,6 +450,8 @@ answer. The connector checks the original channel, thread and post IDs.
 It reconfirms the audience and checks the tools before submission. For an
 identical corporate assignment, it retains the original confirmation and
 its expiry. Changed text, files, audience or tools cannot reuse that proof.
+A clean retry can only revalidate the initial file selection. Dropping the
+old index does not admit extra files into the request.
 It does not transfer the old payload or file index. First admission and unknown
 memory provenance use the same `trigger_only` builder mode. Accepted metadata
 stores `context_start: {created_at, post_id}`; later builders filter before
