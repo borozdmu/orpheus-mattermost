@@ -192,6 +192,48 @@ func TestScopeChangedCreatesCleanSessionWithSameInvocation(t *testing.T) {
 		t.Fatal("boundary lost on restart")
 	}
 }
+func TestScopeResetKeepsAnUnmentionedFollowUp(t *testing.T) {
+	e, _, mm, _, key, w := protectedFixture(t)
+	follow := mattermost.Post{ID: "ssssssssssssssssssssssssss", RootID: key.Root, ChannelID: key.Channel, UserID: mm.posts[0].UserID, Message: "Запиши", CreateAt: 4000}
+	mm.posts = append(mm.posts, follow)
+	p := pending{Workflow: w, Channel: mm.channel, Session: "old", TriggerPosts: []mattermost.Post{follow},
+		Envelope: conversation.Envelope{Source: key.Source, Workflow: key.Workflow, Channel: key.Channel, Root: key.Root, Anchor: follow.ID, TriggerIDs: []string{follow.ID}}}
+	clean, err := e.cleanPending(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clean.Session != "" || clean.Envelope.Anchor != follow.ID || !slices.Equal(clean.Envelope.TriggerIDs, []string{follow.ID}) || !strings.Contains(joinedInput(clean.Messages), "Запиши") {
+		t.Fatal("unmentioned follow-up was dropped from the clean session", clean.Envelope, clean.Messages)
+	}
+}
+func TestScopeChangedStartsCleanSessionForUnmentionedFollowUp(t *testing.T) {
+	e, a, mm, _, key, w := protectedFixture(t)
+	enabled := true
+	w.AutoContinueSingleHumanThreads = &enabled
+	e.Config.AutoContinueFrom = time.UnixMilli(0).UTC()
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	s := &a.snapshot.Sessions[0]
+	r := &s.Runs[0]
+	r.Status, r.FinalMessageID = "completed", "answer"
+	s.Messages = append(s.Messages, conversation.Message{ID: "answer", RunID: r.ID, Role: "assistant", Kind: "answer", Position: 1, Text: "first answer"})
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	appendAccessPost(mm, key, "ssssssssssssssssssssssssss", mm.audience[1], "Запиши", time.Now().Add(time.Minute).UnixMilli())
+	a.failure = &orpheus.Error{Status: 409, Code: "service_scope_changed"}
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.attempts) != 3 {
+		t.Fatal("scope change did not retry the unmentioned follow-up", len(a.attempts))
+	}
+	before, after := a.attempts[1], a.attempts[2]
+	if before.Session == "" || after.Session != "" || !strings.Contains(joinedInput(after.Messages), "Запиши") || strings.Contains(joinedInput(after.Messages), "ORIGINAL_REQUEST_BODY") {
+		t.Fatal("unmentioned follow-up did not start a clean session", after.Session, after.Messages)
+	}
+}
 func TestOnlyScopeConflictResets(t *testing.T) {
 	for _, failure := range []*orpheus.Error{{Status: 503, Code: "service_scope_changed"}, {Status: 409, Code: "session_busy"}} {
 		t.Run(failure.Code+string(rune(failure.Status)), func(t *testing.T) {

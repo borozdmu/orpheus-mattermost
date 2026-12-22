@@ -439,7 +439,8 @@ Protected Mattermost threads show access notices from the workflow’s `reconcil
 
 Only `409 service_scope_changed` rotates a reusable protected session. The new
 session keeps the invocation, but rebuilds only the frozen triggering posts.
-It does not transfer the old payload or file index. First admission and unknown
+Those posts stay triggers even when a sole-human follow-up continued without a
+mention. It does not transfer the old payload or file index. First admission and unknown
 memory provenance use the same `trigger_only` builder mode. Accepted metadata
 stores `context_start: {created_at, post_id}`; later builders filter before
 reading files, even if the boundary post has been deleted. Linked-thread

@@ -103,14 +103,15 @@ type ContextSource interface {
 	Files(context.Context, string) ([]mattermost.FileInfo, error)
 }
 type Builder struct {
-	TriggerOnly   bool
-	ContextStart  *ContextStart
-	Source        ContextSource
-	Config        config.Config
-	Workflow      config.Workflow
-	Bot           mattermost.User
-	ThreadPosts   []mattermost.Post
-	FirstAnswerAt time.Time
+	TriggerOnly    bool
+	FrozenTriggers bool
+	ContextStart   *ContextStart
+	Source         ContextSource
+	Config         config.Config
+	Workflow       config.Workflow
+	Bot            mattermost.User
+	ThreadPosts    []mattermost.Post
+	FirstAnswerAt  time.Time
 }
 
 type postAuthor struct {
@@ -331,6 +332,12 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			return Envelope{}, nil, fmt.Errorf("unconfirmed Mattermost author")
 		}
 		trigger := b.Trigger(p, channel, existing, u)
+		if !trigger && b.FrozenTriggers && p.UserID != b.Bot.ID && !u.IsBot &&
+			(strings.TrimSpace(p.Message) != "" || len(p.FileIDs) > 0) {
+			// The caller already selected these posts. A follow-up that continued
+			// without a mention must stay a trigger when the session is rebuilt.
+			trigger = true
+		}
 		if !trigger && threadHuman != nil && !u.IsBot && p.CreateAt > b.FirstAnswerAt.UnixMilli() &&
 			AutoContinueCandidate(p, channel, b.Workflow, b.Bot, b.Config.AutoContinueFrom) {
 			human, err := threadHuman()
