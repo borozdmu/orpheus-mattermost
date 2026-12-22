@@ -159,6 +159,106 @@ func TestActiveAuthorFilteredBeforeFiles(t *testing.T) {
 		t.Fatal("excluded trigger did not remain pending")
 	}
 }
+func TestScopeChangeKeepsAdmittedSingleHumanFollowUp(t *testing.T) {
+	e, a, mm, _, key, w := protectedFixture(t)
+	corporateDirectory(t)
+	w.Services = []string{"kord"}
+	w.HistoryFilePolicy = &config.HistoryFilePolicy{PolicySpace: "prior"}
+	const priorFile = "ffffffffffffffffffffffffff"
+	const currentFile = "gggggggggggggggggggggggggg"
+	mm.posts[0].FileIDs = []string{priorFile}
+	w.AgentID = "finance"
+	w.PrivateChannels = true
+	w.ParticipantRouting = true
+	w.RetryThreadAccess = true
+	w.Mattermost.BaseURL = "https://synthetic.invalid"
+	e.SourceID = w.Mattermost.Source(e.Bot.ID)
+	key.Source = e.SourceID
+	w.Access.VerifyAccountCards = true
+	w.Access.ScopeContext = map[string]any{"agent_id": w.AgentID, "policy_space_id": "participants"}
+	w.Access.IdentityProjection.ActorField = "actor_user_id"
+	w.Access.IdentityProjection.AudienceField = "reader_user_ids"
+	delete(w.Access.IdentityProjection.Subjects, "nnnnnnnnnnnnnnnnnnnnnnnnnn")
+	w.StartOnMention = new(true)
+	w.AutoContinueSingleHumanThreads = new(true)
+	e.Config.AutoContinueFrom = time.UnixMilli(1)
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	completeAccessRun(a)
+	s := &a.snapshot.Sessions[0]
+	s.ExternalKey = key.External()
+	s.Services = slices.Clone(a.attempts[0].Workflow.Services)
+	r := &s.Runs[0]
+	r.FinalMessageID = "answer"
+	s.Messages = append(s.Messages, conversation.Message{ID: r.FinalMessageID, Role: "assistant", Kind: "answer", RunID: r.ID, Position: len(s.Messages)})
+	raw, err := json.Marshal(delivery.Receipt{Schema: 1, Source: key.Source, Workflow: key.Workflow, SessionID: s.ID, RunID: r.ID, MessageID: r.FinalMessageID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendAccessPost(mm, key, strings.Repeat("x", 26), mm.audience[1], "side comment", 1500, strings.Repeat("y", 26))
+	mm.posts = append(mm.posts, mattermost.Post{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbb", UserID: e.Bot.ID, ChannelID: key.Channel, RootID: key.Root, Message: "Private prior answer", CreateAt: 2000, Props: map[string]json.RawMessage{delivery.Property: raw}})
+	const followUp = "ssssssssssssssssssssssssss"
+	appendAccessPost(mm, key, followUp, mm.audience[1], "add the formulas", 4000, currentFile)
+	a.failure = &orpheus.Error{Status: 409, Code: "service_scope_changed"}
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.attempts) != 3 || len(a.submitted) != 2 {
+		t.Fatal("expected one refused continuation and one clean acceptance", len(a.attempts), len(a.submitted))
+	}
+	old, next := a.attempts[1], a.attempts[2]
+	for _, step := range []pending{old, next} {
+		files := step.Envelope.Request.Files
+		if len(files) != 2 || files[0].FileID != currentFile || files[1].FileID != priorFile || strings.Contains(joinedInput(step.Messages), "side comment") {
+			t.Fatal("expected current and verified historical attachments without unrelated input")
+		}
+	}
+	if old.Envelope.ContextStart == nil || old.Envelope.ContextStart.PostID != key.Root || old.Envelope.Request.PreviousIndex == "" {
+		t.Fatal("existing history boundary or index changed before reset")
+	}
+	if old.Envelope.AccessContext.Assignment == nil || !reflect.DeepEqual(old.Envelope.AccessContext, next.Envelope.AccessContext) {
+		t.Fatal("same request changed its signed assignment")
+	}
+	for _, field := range []string{"observation only", "text", "attachment", "readers", "tools"} {
+		t.Run(field, func(t *testing.T) {
+			changed := next
+			access, proof := *next.Envelope.AccessContext, *next.Envelope.AccessProof
+			changed.Envelope.AccessContext, changed.Envelope.AccessProof = &access, &proof
+			access.ContextObservedAt = access.ContextObservedAt.Add(time.Millisecond)
+			switch field {
+			case "text":
+				changed.Messages = slices.Clone(next.Messages)
+				changed.Messages[0].Text += " amended"
+			case "attachment":
+				changed.Envelope.Request.Files = nil
+			case "readers":
+				proof.AudienceSubjects = proof.AudienceSubjects[:1]
+			case "tools":
+				proof.ParticipantTools = []string{"another-service"}
+			}
+			if field != "readers" {
+				if err := corporateAssignment(&changed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sameSubmission(old, changed) != (field == "observation only") {
+				t.Fatal("wrong assignment comparison")
+			}
+		})
+	}
+	if old.Session == "" || next.Session != "" || next.Run != "" || next.Predecessor != r.ID ||
+		next.Envelope.AccessContext.InvocationID != old.Envelope.AccessContext.InvocationID ||
+		!slices.Equal(next.Envelope.TriggerIDs, []string{followUp}) || next.Envelope.ContextStart == nil || next.Envelope.ContextStart.PostID != followUp {
+		t.Fatal("follow-up identity or clean boundary changed")
+	}
+	body := joinedInput(next.Messages)
+	if !strings.Contains(body, "add the formulas") || strings.Contains(body, "ORIGINAL_REQUEST_BODY") || strings.Contains(body, "Private prior answer") ||
+		next.Envelope.Request.PreviousIndex != "" || len(next.Envelope.Request.DeliveredBatches) != 0 {
+		t.Fatal("wrong context or files after scope change")
+	}
+}
+
 func TestScopeChangedCreatesCleanSessionWithSameInvocation(t *testing.T) {
 	e, a, mm, _, key, w := protectedFixture(t)
 	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {

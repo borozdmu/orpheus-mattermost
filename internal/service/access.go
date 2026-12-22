@@ -379,8 +379,8 @@ func (e *Engine) admission(ctx context.Context, w config.Workflow, key conversat
 func (e *Engine) cleanPending(ctx context.Context, p pending) (pending, error) {
 	// Only frozen trigger posts enter this builder. Do not transfer an old payload,
 	// a previous file index, or context from the previous sandbox.
-	builder := conversation.Builder{Source: e.MM, Config: e.Config, Workflow: p.Workflow, Bot: e.Bot, TriggerOnly: true}
-	env, messages, err := builder.BuildMessages(ctx, p.Envelope.Key(), p.Channel, p.TriggerPosts, conversation.Snapshot{}, true, time.Now())
+	builder := conversation.Builder{Source: e.MM, Config: e.Config, Workflow: p.Workflow, Bot: e.Bot}
+	env, messages, err := builder.RebuildTriggers(ctx, p.Envelope.Key(), p.Channel, p.TriggerPosts, p.Envelope.TriggerIDs, time.Now())
 	if err != nil {
 		return p, err
 	}

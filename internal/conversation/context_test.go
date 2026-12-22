@@ -562,6 +562,63 @@ func TestTransferRestoresReferencesAndLaterAnswerWithoutPendingTriggers(t *testi
 	}
 }
 
+func TestRebuildSingleHumanFollowUpIsLimitedToSelectedPosts(t *testing.T) {
+	b, key, source := builder(t)
+	b.Workflow.StartOnMention = new(true)
+	b.Workflow.AutoContinueSingleHumanThreads = new(true)
+	b.Config.AutoContinueFrom = time.UnixMilli(1000)
+	channel := mattermost.Channel{ID: key.Channel, Type: "P"}
+	reply := mattermost.Post{ID: id(4), UserID: id(3), ChannelID: key.Channel, RootID: key.Root, Message: "continue", CreateAt: 3000}
+	source.users[reply.UserID] = mattermost.User{ID: reply.UserID, Username: "human"}
+	selected := []string{reply.ID}
+	now := time.Unix(60, 0)
+	for _, mode := range []string{"private", "open", "group", "disabled", "too early", "bot", "webhook", "deleted", "other thread", "other channel", "other message", "extra post"} {
+		t.Run(mode, func(t *testing.T) {
+			test, ch, p := b, channel, reply
+			switch mode {
+			case "open":
+				ch.Type = "O"
+			case "group":
+				ch.Type = "G"
+			case "disabled":
+				test.Workflow.AutoContinueSingleHumanThreads = new(false)
+			case "too early":
+				p.CreateAt = 900
+			case "bot":
+				p.UserID = id(7)
+				source.users[p.UserID] = mattermost.User{ID: p.UserID, IsBot: true}
+			case "webhook":
+				p.Props = map[string]json.RawMessage{"from_webhook": []byte("true")}
+			case "deleted":
+				p.DeleteAt = 4000
+			case "other thread":
+				p.RootID = id(6)
+			case "other channel":
+				p.ChannelID = id(6)
+			case "other message":
+				p.ID = id(8)
+			}
+			posts := []mattermost.Post{p}
+			if mode == "extra post" {
+				posts = append(posts, p)
+			}
+			env, _, err := test.RebuildTriggers(t.Context(), key, ch, posts, selected, now)
+			if mode == "private" || mode == "open" {
+				if err != nil || env.Anchor != reply.ID || len(env.TriggerIDs) != 1 {
+					t.Fatal("lost selected follow-up", err)
+				}
+			} else if err == nil && len(env.TriggerIDs) != 0 {
+				t.Fatal("unexpected admission")
+			}
+		})
+	}
+	// Rebuilding a request cannot enable automatic admission in the next thread.
+	env, _, err := b.BuildMessages(t.Context(), key, channel, []mattermost.Post{reply}, Snapshot{}, true, now)
+	if err != nil || len(env.TriggerIDs) != 0 {
+		t.Fatal("ordinary admission changed", err)
+	}
+}
+
 func TestSingleHumanContinuesOpenAndPrivateThreadsWithoutMention(t *testing.T) {
 	b, key, source := builder(t)
 	enabled := true

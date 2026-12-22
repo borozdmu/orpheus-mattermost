@@ -4,15 +4,16 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 )
 
-// Recover only the input file references of delivered triggers. The new
-// sandbox fetches them through the normal Mattermost attachment checks.
+// Select verified input references before the first assignment, even when
+// reusing a session. A clean retry must confirm the same files again.
 // No old credentials, user text, indexes or tool decisions cross the boundary.
-func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Snapshot, posts []mattermost.Post, maxBytes int) {
+func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Snapshot, posts []mattermost.Post, maxBytes int, original *attachments.Request) {
 	w := p.Workflow
 	history := w.HistoryFilePolicy
 	proof := p.Envelope.AccessProof
@@ -21,7 +22,7 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 		w.ID != key.Workflow || w.AgentID == "" ||
 		live.ScopeContext["agent_id"] != w.AgentID || len(live.IdentityProjection.Subjects) == 0 ||
 		proof == nil || proof.Audience == nil ||
-		len(proof.AudienceSubjects) < 2 || !slices.Contains(proof.AudienceSubjects, live.BotID) || proof.Audience.ChannelID != key.Channel || !proof.Audience.Complete || p.Session != "" || p.Run != "" || p.Envelope.Report != nil {
+		len(proof.AudienceSubjects) < 2 || !slices.Contains(proof.AudienceSubjects, live.BotID) || proof.Audience.ChannelID != key.Channel || !proof.Audience.Complete || p.Run != "" || p.Envelope.Report != nil {
 		return
 	}
 	current := proof.Audience
@@ -106,6 +107,11 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 				// Current inputs take precedence, then the most recent archived files.
 				if len(p.Envelope.Request.Files) >= 128 {
 					return
+				}
+				// Removing the old index frees space on a clean retry. Never
+				// spend it on files outside the original signed selection.
+				if original != nil && !slices.Contains(original.Files, file) {
+					continue
 				}
 				post, ok := byID[file.PostID]
 				if !ok || len(file.Name) > 1024 || seen[file.FileID] || file.Origin != "thread" || file.Status != "" || file.ChannelID != key.Channel ||
