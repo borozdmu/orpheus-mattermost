@@ -952,3 +952,51 @@ func TestParticipantMigrationDoesNotRepublishRetiredOutput(t *testing.T) {
 		t.Fatal("old answer posted without a receipt")
 	}
 }
+
+func TestParticipantRejectionSurvivesFileUpgrade(t *testing.T) {
+	e, a, mm, key, w := participantFollowUp(t, true)
+	a.snapshot.Sessions[0].SandboxState = "deleted"
+	mm.posts[len(mm.posts)-1].Message = "@orpheus add the formulas"
+	previous := w
+	previous.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	if !w.PreviousFileRevision(previous.EffectiveRevision) {
+		t.Fatal("fixture no longer represents the prior file release")
+	}
+	a.failure = &orpheus.Error{Status: 409, Code: "service_credentials_conflict"}
+	if err := e.Thread(t.Context(), previous, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.attempts) != 2 || mm.calls == 0 {
+		t.Fatalf("expected one terminal refusal, got %d attempts and %d posts", len(a.attempts), mm.calls)
+	}
+	posts := mm.calls
+	old := a.attempts[1].Envelope
+	var refusal delivery.Receipt
+	if err := json.Unmarshal(mm.posts[len(mm.posts)-1].Props[delivery.Property], &refusal); err != nil || refusal.MessageID != "input_rejected" || refusal.Revision != previous.EffectiveRevision {
+		t.Fatal("no confirmed rejection for the previous release", err)
+	}
+	e = &Engine{Config: e.Config, MM: mm, API: a, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
+	for range 2 {
+		if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.attempts) != 2 || mm.calls != posts {
+			t.Fatal("file upgrade replayed a rejected question or posted another notice")
+		}
+	}
+	const next = "uuuuuuuuuuuuuuuuuuuuuuuuuu"
+	const file = "vvvvvvvvvvvvvvvvvvvvvvvvvv"
+	appendAccessPost(mm, key, next, mm.audience[1], "@orpheus next question", 6000, file)
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.attempts) != 3 || mm.calls != posts {
+		t.Fatal("new independent question lost or repeated")
+	}
+	got := a.attempts[2].Envelope
+	if !slices.Equal(got.TriggerIDs, []string{next}) || got.AccessContext == nil || got.AccessContext.Assignment == nil ||
+		got.AccessContext.InvocationID == old.AccessContext.InvocationID || len(got.Request.Files) != 2 ||
+		got.Request.Files[0].FileID != file || got.Request.Files[1].FileID != strings.Repeat("f", 26) {
+		t.Fatal("expected fresh admission with the new file and the previously accepted file")
+	}
+}
