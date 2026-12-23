@@ -136,9 +136,10 @@ func TestLiveSandboxFileHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.PreviousBatch = req.BatchRef()
 	req.PreviousIndex = attachments.IndexPath(run.ID)
-	req.DeliveredBatches = []string{attachments.ManifestPath(clarification.ID)}
-	req.AnchorID = clarification.ID
+	req.DeliveredBatches = []string{follow.BatchRef()}
+	req.AnchorID = post.ID
 	env["ORPHEUS_RUN_ID"] = uuid.NewString()
 	hook(sandbox.BeforeRun())
 	result, err = remote.Commands.Run(ctx, "/bin/cat", &sdk.CommandOptions{User: "user", Args: []string{path.Join(workspace, req.Files[0].Path)}})

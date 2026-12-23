@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -77,6 +78,30 @@ func audienceRevision(w config.Workflow, roster []string) string {
 
 func corporateAssignment(p *pending) error {
 	return signCorporateAssignment(p, nil)
+}
+
+// The provider binds one invocation to one immutable assignment. Compare
+// the fresh decision at the original observation time, without changing
+// either signed request or extending the lifetime of the original proof.
+func sameSubmission(previous, clean pending) bool {
+	old, current := previous.Envelope.AccessContext, clean.Envelope.AccessContext
+	if old == nil || current == nil || old.Assignment == nil || current.Assignment == nil ||
+		old.InvocationID != current.InvocationID || old.Subject != current.Subject ||
+		!reflect.DeepEqual(old.AllowedInputSubjects, current.AllowedInputSubjects) ||
+		!reflect.DeepEqual(old.ScopeContext, current.ScopeContext) ||
+		!reflect.DeepEqual(previous.Envelope.AccessProof, clean.Envelope.AccessProof) {
+		return false
+	}
+	issued, err := agentcontract.Decode(*old.Assignment)
+	if err != nil || issued.ReportJob != nil || !issued.Confirmation.ObservedAt.Equal(old.ContextObservedAt) {
+		return false
+	}
+	candidate, err := agentcontract.Decode(*current.Assignment)
+	if err != nil {
+		return false
+	}
+	candidate.Confirmation.ObservedAt = issued.Confirmation.ObservedAt
+	return candidate.Digest() == issued.Confirmation.Digest
 }
 
 // An accepted predecessor supplies the already authorised identity and scope.

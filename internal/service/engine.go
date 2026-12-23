@@ -99,6 +99,8 @@ type Engine struct {
 	Bot          mattermost.User
 	Reserve      func(conversation.Key, config.Workflow) bool
 	MaxPostChars int
+
+	uncertainOriginalWrites map[string]bool
 }
 
 func (e *Engine) get(key conversation.Key) (pending, bool) {
@@ -215,6 +217,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			e.outputQueue[r.ID] = true
 		} else {
 			delete(e.outputQueue, r.ID)
+			delete(e.uncertainOriginalWrites, r.ID)
 		}
 	}()
 	if err != nil {
@@ -243,6 +246,9 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	traceStatus := sync.OnceFunc(func() { trace.finished(r) })
 	progressID := ""
 	p.Observe = func(receipt delivery.Receipt, reply string, attempted bool, err error) {
+		if attempted && reply == "" && env.LocalFilesOriginal && p.Journal == nil && len(receipt.Attachments) > 0 && uncertainOriginalWrite(err) {
+			e.holdOriginalWrite(r.ID)
+		}
 		traceStatus()
 		if progressID != "" && progressID == receipt.MessageID {
 			trace.delivered("progress", reply, attempted, err)
@@ -332,6 +338,13 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	defer func() { p.SkipAttachments = false }()
 	temporary := false
 	frozenCost := ""
+	export, localFiles := outputExport(w, env, s)
+	original := export && localFiles && env.LocalFilesOriginal
+	if original {
+		source := p.MM
+		p.MM = originalFileSource{source, p.Key.Channel}
+		defer func() { p.MM = source }()
+	}
 	send := func(mid, text string, files []attachments.Artifact) error {
 		for _, part := range delivery.Parts(p.Key, s.ID, r.ID, mid, text, env.Render, files) {
 			part.Receipt.Temporary = temporary
@@ -339,6 +352,9 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				part.Receipt.CostFooter = frozenCost
 			}
 			if err := p.Publish(ctx, part); err != nil {
+				if original && len(part.Receipt.Attachments) > 0 && errors.Is(err, delivery.ErrUpload) {
+					return delivery.ErrUnconfirmed
+				}
 				if !errors.Is(err, delivery.ErrUpload) {
 					return err
 				}
@@ -356,6 +372,15 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				}
 			}
 		}
+		if original && len(files) > 0 && !p.SkipAttachments {
+			client := localOutputClient()
+			defer client.CloseIdleConnections()
+			// A receipt failure only keeps originals pending at the relay. The
+			// next reconciliation can retry from the post, without resending.
+			if err := confirmOriginals(ctx, client, p, s.ID, r.ID, mid, files); err != nil {
+				trace.log("delivery", "uncertain", "original_receipt_pending")
+			}
+		}
 		return nil
 	}
 	messages := slices.Clone(s.Messages)
@@ -364,21 +389,39 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	stopped := p.NoticeExists("attachments_failed", r.ID)
 	// Export belongs to the accepted run, not today's workflow. Old local-policy
 	// runs without an export hook must not acquire a new failure notice on replay.
-	export, localFiles := outputExport(w, env, s)
 	deletedExport := false
 	if r.Terminal() && !stopped && export && localFiles {
 		deletedExport, err = p.CheckLocalExport(s.ID, r.ID, r.FinalMessageID)
 		if err != nil {
 			return err
 		}
+		if !deletedExport && env.LocalFilesOriginal {
+			// A confirmed original may have expired at the relay. Verify the
+			// receipt before touching the relay or uploading anything again.
+			output.Files, err = p.ConfirmedLocalFiles(ctx, s.ID, r.ID, r.FinalMessageID)
+			if errors.Is(err, delivery.ErrConflict) {
+				return delivery.ErrUnconfirmed
+			}
+			if err != nil {
+				return err
+			}
+		}
 	}
-	if r.Terminal() && !stopped && export && !deletedExport {
+	if r.Terminal() && !stopped && export && !deletedExport && len(output.Files) == 0 {
 		if localFiles {
 			output, err = e.localOutput(ctx, p, s, r, env, env.LocalFilesOriginal)
 		} else {
 			output, err = hookOutput(s, r, env, e.Bot.ID)
 		}
 		if err != nil {
+			// A temporary read error is not a permanent export failure.
+			// A notice would suppress this run's originals on every retry.
+			if original && errors.Is(err, delivery.ErrUnconfirmed) {
+				return err
+			}
+			if original && errors.Is(err, delivery.ErrConflict) {
+				return delivery.ErrUnconfirmed
+			}
 			if err = send("attachments_failed", "Could not deliver the result attachments.", nil); err != nil {
 				return err
 			}
@@ -511,7 +554,65 @@ func joinedInput(messages []conversation.InputMessage) string {
 	return out.String()
 }
 
-func transfer(snapshot conversation.Snapshot) (conversation.Envelope, []conversation.InputMessage, string, bool) {
+// A reservation never proves acceptance. All statuses, including failed,
+// exclude the original trigger posts from automatic submission. A new
+// batch or a deleted sandbox can change the request key but not those IDs.
+type scriptReservations map[string]bool
+
+func reservedScriptPosts(snapshot conversation.Snapshot) scriptReservations {
+	held := scriptReservations{}
+	for _, s := range snapshot.Sessions {
+		if s.FileScriptAttempts == nil {
+			continue
+		}
+		for _, attempt := range *s.FileScriptAttempts {
+			// A partial list must not release the reserved anchor.
+			if attempt.Anchor != "" {
+				held[attempt.Anchor] = true
+			}
+			for _, id := range attempt.TriggerPostIds {
+				held[id] = true
+			}
+		}
+	}
+	return held
+}
+
+func (held scriptReservations) overlaps(env conversation.Envelope) bool {
+	return held[env.Anchor] || slices.ContainsFunc(env.TriggerIDs, func(id string) bool { return held[id] })
+}
+
+// Only Core can attest why an update failed. Its reservation still excludes
+// the original posts. A later, independent input can use normal clean admission
+// while the same session, predecessor and approved script transition remain.
+func scriptScopeChanged(next pending, s *conversation.Session, known map[string]bool) bool {
+	if next.Workflow.AgentID == "" || next.Run != "" || next.Session != s.ID || s.FileScriptAttempts == nil {
+		return false
+	}
+	key := next.Envelope.Key()
+	last := s.Latest()
+	if last == nil || last.ID != next.Predecessor || s.ExternalKey != key.External() {
+		return false
+	}
+	for _, attempt := range *s.FileScriptAttempts {
+		if attempt.Status != api.FileScriptAttemptStatusFailed || attempt.Reason == nil ||
+			*attempt.Reason != api.FileScriptAttemptReasonServiceScopeChanged ||
+			attempt.RequestKey.String() != key.Operation(attempt.Anchor, "run", s.ID, last.ID) ||
+			!slices.Contains(attempt.TriggerPostIds, attempt.Anchor) {
+			continue
+		}
+		if slices.ContainsFunc(attempt.TriggerPostIds, func(id string) bool {
+			return id == "" || known[id] || id == next.Envelope.Anchor || slices.Contains(next.Envelope.TriggerIDs, id)
+		}) {
+			continue
+		}
+		update, err := orpheus.FileScriptUpdate(next.Workflow, *s)
+		return err == nil && update != nil
+	}
+	return false
+}
+
+func transfer(snapshot conversation.Snapshot, held scriptReservations) (conversation.Envelope, []conversation.InputMessage, string, bool) {
 	descendants := map[string]bool{}
 	for _, s := range snapshot.Sessions {
 		for _, m := range s.Messages {
@@ -527,7 +628,7 @@ func transfer(snapshot conversation.Snapshot) (conversation.Envelope, []conversa
 				continue
 			}
 			env, err := conversation.Decode(m.Metadata)
-			if err != nil || env.Kind != "clarification" {
+			if err != nil || env.Kind != "clarification" || held.overlaps(env) {
 				continue
 			}
 			for _, r := range s.Runs {
@@ -653,6 +754,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		traceFrom(ctx).log("queue", "waiting", "draining")
 		return nil
 	}
+	held := reservedScriptPosts(snapshot)
 	if frozen, ok := e.get(key); ok {
 		if frozen.reportParent != nil {
 			for _, s := range snapshot.Sessions {
@@ -674,6 +776,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		switch {
 		case accepted(frozen, snapshot):
 			e.clear(key)
+		case held.overlaps(frozen.Envelope):
+			// Core now owns the attempt. Rebuild only independent inputs.
+			e.clear(key)
+		case frozen.toolAttempted && frozen.Envelope.FileScripts != nil:
+			// Only Core history can settle an uncertain script transition.
+			// Do not resubmit it, or move its input to another workspace.
+			return errors.New("file script update for Mattermost not confirmed by Orpheus")
 		case (frozen.Workflow.ParticipantRouting || w.ParticipantRouting) &&
 			!w.RetainsRevision(frozen.Workflow.EffectiveRevision):
 			// A missing receipt cannot settle an uncertain request. Never send
@@ -686,7 +795,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			targetLost := false
 			if frozen.Run == "" && frozen.Session != "" {
 				for _, session := range snapshot.Sessions {
-					if session.ID == frozen.Session && (!frozen.Workflow.RetainsRevision(session.Revision) || !session.Reusable(session.Revision)) {
+					if session.ID == frozen.Session && !canContinue(frozen.Workflow, session) {
 						targetLost = true
 					}
 				}
@@ -726,18 +835,40 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if len(snapshot.Sessions) > 0 {
 		latest = &snapshot.Sessions[len(snapshot.Sessions)-1]
 	}
-	initial := w.OrdinaryUse() || latest == nil || !w.RetainsRevision(latest.Revision) || !latest.Reusable(latest.Revision)
+	initial := latest == nil || !canContinue(w, *latest)
 	if run != nil && (w.AgentID != "" || w.OrdinaryUse()) {
 		traceFrom(ctx).log("queue", "waiting", "active_run")
 		return nil
 	}
 	if run != nil {
-		if current.Revision != w.EffectiveRevision || run.Status != "running" {
+		if run.Status != "running" {
 			return nil
+		}
+		if current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) {
+			// The session retains the first admission's revision. Only a
+			// later run already admitted with this release can take input.
+			if !w.PreviousFileRevision(current.Revision) || current.LastRunRevision != w.EffectiveRevision {
+				return nil
+			}
+			if update, err := orpheus.FileScriptUpdate(w, *current); err != nil || update != nil {
+				return err
+			}
 		}
 		initial = false
 	}
 	rejected := p.Rejected(w.RetainsRevision)
+	var known map[string]bool
+	if len(held) != 0 {
+		// Preserve already accepted history as context. Never fold an
+		// unresolved input into a new request as passive text or files.
+		var delivered map[string]bool
+		known, delivered = snapshot.Known()
+		for id := range held {
+			if !known[id] || !delivered[id] {
+				rejected[id] = true
+			}
+		}
+	}
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
 		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username)
 	})
@@ -784,7 +915,10 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if !initial {
 			builder.ContextStart = previous.ContextStart
 		}
-		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput
+		// Freeze the same input before the first grant and on a clean retry.
+		// A continuation keeps its existing history boundary and file index.
+		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput ||
+			(run == nil && w.ParticipantRouting && w.AgentID != "")
 	}
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
@@ -800,7 +934,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				return s.Revision != w.EffectiveRevision
 			})
 		}
-		if t, body, pred, ok := transfer(transferSnapshot); ok {
+		if t, body, pred, ok := transfer(transferSnapshot, held); ok {
 			if initial {
 				env, messages, buildErr = builder.RebuildTransfer(ctx, key, channel, posts, transferSnapshot, t, body, time.Now())
 			} else {
@@ -877,8 +1011,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		env.Kind = "clarification"
 	}
 	if !initial && latest != nil && run == nil {
-		// A failed preparation may never have created its index. Follow only a
-		// confirmed successful hook; a subsequently corrupted index still fails.
+		// Only a successful preparation has a page. Pin its inputs from Core,
+		// so a damaged workspace index can be rebuilt without trusting its links.
 		for _, prior := range slices.Backward(latest.Runs) {
 			prepared := slices.ContainsFunc(prior.Hooks, func(h conversation.Hook) bool {
 				return h.Name == "before_run" && h.Status == "completed"
@@ -886,7 +1020,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			if !prepared {
 				continue
 			}
+			accepted, err := contract(*latest, prior)
+			if err != nil {
+				return err
+			}
 			env.Request.PreviousIndex = attachments.IndexPath(prior.ID)
+			env.Request.PreviousBatch = accepted.Request.BatchRef()
 			for _, m := range latest.Messages {
 				if m.Role != "user" || m.RunID != prior.ID || m.Delivery != "delivered" {
 					continue
@@ -899,7 +1038,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					return err
 				}
 				if old.Kind == "clarification" && len(old.Request.Files) > 0 {
-					env.Request.DeliveredBatches = append(env.Request.DeliveredBatches, attachments.ManifestPath(old.Anchor))
+					env.Request.DeliveredBatches = append(env.Request.DeliveredBatches, old.Request.BatchRef())
 				}
 			}
 			break
@@ -1019,7 +1158,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					desired := slices.Clone(frozen.Workflow.Services)
 					slices.Sort(actual)
 					slices.Sort(desired)
-					if previous == nil || !slices.Equal(actual, desired) || !slices.Equal(previous.AudienceSubjects, proof.AudienceSubjects) {
+					if previous == nil || !slices.Equal(actual, desired) || !slices.Equal(previous.AudienceSubjects, proof.AudienceSubjects) ||
+						scriptScopeChanged(frozen, latest, known) {
 						if modelcommand.InFamily(w.Profile, latest.Profile) {
 							frozen.Workflow.Profile = latest.Profile
 						}
@@ -1038,8 +1178,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
 		}
-		if frozen.Session == "" && w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
-			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes)
+		if w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
+			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes, nil)
 		}
 		if w.Access != nil && w.Access.ConnectorInput {
 			if frozen.Envelope.Report != nil {
@@ -1058,8 +1198,22 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		triggers, _ := snapshot.Known()
 		frozen.priorThreadInput = len(triggers) > 0
 	}
+	if run == nil && frozen.Session != "" && frozen.Envelope.Report == nil {
+		frozen.Envelope.FileScripts, err = orpheus.FileScriptUpdate(w, *latest)
+		if err != nil {
+			return err
+		}
+	}
 	e.set(key, frozen)
 	return e.submit(ctx, key, frozen, current, run)
+}
+
+func canContinue(w config.Workflow, s conversation.Session) bool {
+	if w.OrdinaryUse() || !s.Reusable(s.Revision) {
+		return false
+	}
+	return w.RetainsRevision(s.Revision) || w.PreviousFileRevision(s.Revision) &&
+		(w.PreviousFileRevision(s.LastRunRevision) || s.LastRunRevision == w.EffectiveRevision)
 }
 
 // Keep the next run's delivered-batch delta bounded without paging or truncation.
@@ -1240,14 +1394,14 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		// Keep the frozen input until history proves whether it was accepted.
 		return nil
 	}
-	if failure, ok := errors.AsType[*orpheus.Error](err); ok && failure.Status == 409 && failure.Code == "service_scope_changed" && p.Workflow.Access != nil && p.Run == "" && p.Session != "" {
+	if failure, ok := errors.AsType[*orpheus.Error](err); ok && failure.Status == 409 && failure.Code == "service_scope_changed" && p.Workflow.Access != nil && p.Run == "" && p.Session != "" && p.Envelope.FileScripts == nil {
 		clean, buildErr := e.cleanPending(ctx, p)
 		if buildErr != nil {
 			return buildErr
 		}
 		if p.Workflow.ParticipantRouting && p.Workflow.AgentID != "" {
-			// A definitive refusal permits a new admission. Never replay a
-			// signature built for a different payload or file list.
+			// Recheck the audience even when the provider has already issued
+			// an assignment for this invocation.
 			access, proof, err := e.admission(ctx, p.Workflow, key, clean.Envelope, p.TriggerPosts)
 			if err != nil {
 				return err
@@ -1277,7 +1431,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 				if readErr != nil {
 					return readErr
 				}
-				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes)
+				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes, &p.Envelope.Request)
 			}
 			if p.Workflow.Access.ConnectorInput {
 				if err = projectLocalInput(ctx, &clean, e.MM); err != nil {
@@ -1286,6 +1440,9 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			}
 			if err = corporateAssignment(&clean); err != nil {
 				return err
+			}
+			if sameSubmission(p, clean) {
+				clean.Envelope.AccessContext = p.Envelope.AccessContext
 			}
 		}
 		e.set(key, clean)
@@ -1297,7 +1454,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	// Only a definitive refusal of a new run may refresh the admission.
 	// Never change an uncertain submission, a report or an active run.
 	if failure, ok := errors.AsType[*orpheus.Error](err); ok && failure.Status == 403 && failure.Code == "service_access_denied" &&
-		p.Workflow.RetryThreadAccess && p.Workflow.Access != nil && !p.Workflow.Access.LocalPolicy() && p.Run == "" && p.Envelope.Report == nil && p.priorThreadInput {
+		p.Workflow.RetryThreadAccess && p.Workflow.Access != nil && !p.Workflow.Access.LocalPolicy() && p.Run == "" && p.Envelope.Report == nil && p.Envelope.FileScripts == nil && p.priorThreadInput {
 		p.accessRefused = true
 		e.set(key, p)
 		if !p.accessRetryUntil.IsZero() {

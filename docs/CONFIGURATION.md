@@ -437,8 +437,22 @@ a new audience.
 
 Protected Mattermost threads show access notices from the workflow’s `reconcile_from` timestamp by default. When upgrading existing installations, set `MATTERMOST_ACCESS_NOTICES_FROM` once to the deployment timestamp (RFC 3339). `MATTERMOST_ACCESS_NOTICE_SERVICE` can name the account directory in the notice (for example `Kord`). Keep the value through restarts. Earlier requests do not generate notices. When a participant mapping is missing, the bot lists the current channel usernames and asks the requester to link the accounts and send a new mention. Notices contain no request text, provider output, email, or credentials. A denied input is recorded in the source thread and is not submitted automatically when the mapping changes. A blocked result remains subject to its original audience and the current policy. The local policy can return `identity_unconfirmed` or `participant_access_unconfirmed` with a list of Mattermost `participant_ids`, or a generic `channel_policy_denied` / `channel_policy_unavailable`. The connector verifies the live membership before displaying names.
 
-Only `409 service_scope_changed` rotates a reusable protected session. The new
-session keeps the invocation, but rebuilds only the frozen triggering posts.
+For a new participant-routed corporate request, the connector selects the
+addressed posts and eligible follow-ups before the first admission. It leaves
+unaddressed side comments out of the new input. The history file policy checks
+previously delivered attachments at this point, with current files first.
+An existing session retains its history boundary and file index.
+
+On an ordinary continuation, only `409 service_scope_changed` rotates a
+reusable protected session after a refusal. The new session keeps the
+invocation and rebuilds only the frozen triggering posts.
+This includes a follow-up that the sole human author sent after the first
+answer. The connector checks the original channel, thread and post IDs.
+It reconfirms the audience and checks the tools before submission. For an
+identical corporate assignment, it retains the original confirmation and
+its expiry. Changed text, files, audience or tools cannot reuse that proof.
+A clean retry can only revalidate the initial file selection. Dropping the
+old index does not admit extra files into the request.
 It does not transfer the old payload or file index. First admission and unknown
 memory provenance use the same `trigger_only` builder mode. Accepted metadata
 stores `context_start: {created_at, post_id}`; later builders filter before
@@ -446,6 +460,12 @@ reading files, even if the boundary post has been deleted. Linked-thread
 expansion is disabled. Rejected clarifications from a finished run are not
 transferred automatically for protected workflows; a new mention is required.
 Delivery, outbox, external thread keys and the stock queue remain unchanged.
+
+A [file script update](FILES.md#updating-file-scripts) reserves the original
+posts permanently. After a confirmed scope change, the next independent
+participant request gets its own invocation and a clean history boundary.
+The history file policy still checks previously delivered files. The
+previous session retains its history and file index.
 
 When `channel_only: true` is set in the access binding, the connector requires
 a fixed peer, an empty service list and no harness environment or bot triggers.

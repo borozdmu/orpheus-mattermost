@@ -103,14 +103,16 @@ type ContextSource interface {
 	Files(context.Context, string) ([]mattermost.FileInfo, error)
 }
 type Builder struct {
-	TriggerOnly   bool
-	ContextStart  *ContextStart
-	Source        ContextSource
-	Config        config.Config
-	Workflow      config.Workflow
-	Bot           mattermost.User
-	ThreadPosts   []mattermost.Post
-	FirstAnswerAt time.Time
+	// Only set while rebuilding the exact posts selected by the original admission.
+	frozenFollowUps []string
+	TriggerOnly     bool
+	ContextStart    *ContextStart
+	Source          ContextSource
+	Config          config.Config
+	Workflow        config.Workflow
+	Bot             mattermost.User
+	ThreadPosts     []mattermost.Post
+	FirstAnswerAt   time.Time
 }
 
 type postAuthor struct {
@@ -255,6 +257,23 @@ func (b Builder) BuildMessages(ctx context.Context, key Key, channel mattermost.
 	return b.buildMessages(ctx, key, channel, posts, snapshot, initial, now, nil)
 }
 
+// RebuildTriggers starts a clean session without selecting a new request.
+// The old session proved the first answer and single author. Only its selected
+// posts can continue without another mention. No old context enters the builder.
+func (b Builder) RebuildTriggers(ctx context.Context, key Key, channel mattermost.Channel, posts []mattermost.Post, triggers []string, now time.Time) (Envelope, []InputMessage, error) {
+	if len(posts) == 0 || len(posts) != len(triggers) || channel.ID != key.Channel {
+		return Envelope{}, nil, fmt.Errorf("incomplete frozen request")
+	}
+	for i, post := range posts {
+		if post.ID != triggers[i] || post.ChannelID != key.Channel || post.Root() != key.Root {
+			return Envelope{}, nil, fmt.Errorf("frozen request changed")
+		}
+	}
+	b.TriggerOnly = true
+	b.frozenFollowUps = triggers
+	return b.BuildMessages(ctx, key, channel, posts, Snapshot{}, true, now)
+}
+
 type transferredInput struct {
 	envelope Envelope
 	messages []InputMessage
@@ -331,13 +350,16 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			return Envelope{}, nil, fmt.Errorf("unconfirmed Mattermost author")
 		}
 		trigger := b.Trigger(p, channel, existing, u)
-		if !trigger && threadHuman != nil && !u.IsBot && p.CreateAt > b.FirstAnswerAt.UnixMilli() &&
-			AutoContinueCandidate(p, channel, b.Workflow, b.Bot, b.Config.AutoContinueFrom) {
-			human, err := threadHuman()
-			if err != nil {
-				return Envelope{}, nil, err
+		if !trigger && !u.IsBot && AutoContinueCandidate(p, channel, b.Workflow, b.Bot, b.Config.AutoContinueFrom) {
+			if threadHuman != nil && p.CreateAt > b.FirstAnswerAt.UnixMilli() {
+				human, err := threadHuman()
+				if err != nil {
+					return Envelope{}, nil, err
+				}
+				trigger = p.UserID == human
+			} else if p.ChannelID == key.Channel && p.RootID == key.Root && slices.Contains(b.frozenFollowUps, p.ID) {
+				trigger = true
 			}
-			trigger = p.UserID == human
 		}
 		if trigger {
 			if transferred != nil {
@@ -449,7 +471,7 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			e.LocalFiles = b.Workflow.Access != nil && b.Workflow.Access.LocalFiles
 			e.LocalFilesOriginal = e.LocalFiles && b.Workflow.Access.LocalFilesOriginal
 			e.ContextStart = b.ContextStart
-			if b.TriggerOnly {
+			if b.TriggerOnly && (initial || b.ContextStart == nil || !b.Workflow.ParticipantRouting) {
 				e.ContextStart = &ContextStart{CreatedAt: anchor.CreateAt, PostID: anchor.ID}
 			}
 			for _, p := range triggers[:count] {
@@ -463,6 +485,7 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 				e.Versions = slices.DeleteFunc(slices.Clone(e.Versions), func(v Version) bool { return !frozenPosts[v.ID] })
 				e.Request.Files = slices.Clone(e.Request.Files)
 				e.Request.PreviousIndex = ""
+				e.Request.PreviousBatch = ""
 				e.Request.DeliveredBatches = nil
 			}
 			seen := map[string]bool{}

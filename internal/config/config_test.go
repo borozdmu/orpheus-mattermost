@@ -307,6 +307,44 @@ func TestRevisionTracksInstructionsAndPolicy(t *testing.T) {
 	}
 }
 
+func TestPreviousFileRevisionRequiresSameWorkflow(t *testing.T) {
+	// Captured before the file hooks changed, including the credential-free
+	// local initializer in the second workflow.
+	const old = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	const local = "1:f4484297491322c9796c91659d5e18cf134e129799447fd749034fd2074c3c9d"
+	c, err := example(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := c.Workflows[0]
+	if !w.PreviousFileRevision(old) || w.RetainsRevision(old) || w.PreviousFileRevision(w.EffectiveRevision) || w.PreviousFileRevision(old+"x") {
+		t.Fatal("previous file revision confused with normal admission")
+	}
+	for name, change := range map[string]func(*Workflow){
+		"instructions": func(w *Workflow) { w.Instructions += " changed" },
+		"profile":      func(w *Workflow) { w.Profile = "changed" },
+		"template":     func(w *Workflow) { w.SandboxTemplate = "changed" },
+		"timeout":      func(w *Workflow) { w.HookTimeoutSeconds++ },
+		"limits":       func(w *Workflow) { w.Files.MaxOutputBytes-- },
+		"services":     func(w *Workflow) { w.Services = []string{"changed"} },
+		"revision":     func(w *Workflow) { w.Revision += "a" },
+	} {
+		c.Workflows[0] = w
+		change(&c.Workflows[0])
+		if err := c.validate(); err != nil || c.Workflows[0].PreviousFileRevision(old) {
+			t.Errorf("%s: wrong revision or invalid fixture: %v", name, err)
+		}
+	}
+	c, protected := localProviderWorkflow(t)
+	if err := c.validate(); err != nil || !protected.PreviousFileRevision(local) {
+		t.Fatal("lost unchanged local hooks", err)
+	}
+	protected.Access.IdentityProjection.Subjects["hhhhhhhhhhhhhhhhhhhhhhhhhh"] = SubjectID("43")
+	if err := c.validate(); err != nil || protected.PreviousFileRevision(local) {
+		t.Fatal("changed user mapping retained the previous session", err)
+	}
+}
+
 func TestWorkflowEnvironmentReferences(t *testing.T) {
 	base := workflowText(t)
 	dir := t.TempDir()

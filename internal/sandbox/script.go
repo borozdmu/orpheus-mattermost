@@ -14,6 +14,14 @@ import (
 //go:embed files.py
 var source []byte
 
+// These hashes identify the reviewed predecessor, including the exact commands
+// (not just the Python source). Core independently approves the transition.
+const (
+	PreviousDigest          = "cebe56e3e67ff82974cb7089446bf46924c33a11da02891339e2f1fc50d4d581"
+	PreviousBeforeRunSHA256 = "6ba92c205d2fc289016b84d87ea0cfb4bbf552393cfe66f2c116d928c6a87a1d"
+	PreviousAfterRunSHA256  = "d5b0bf66476d262a1a7a56de62da9232849c513341cb98dae04a9020b18765f9"
+)
+
 // Digest pins sandbox code in the workflow's effective revision.
 func Digest() string { return fmt.Sprintf("%x", sha256.Sum256(source)) }
 

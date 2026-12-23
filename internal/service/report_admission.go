@@ -70,6 +70,7 @@ func (e *Engine) attachFirstReport(ctx context.Context, p *pending, snap convers
 	}
 	p.Session = ""
 	p.Envelope.Request.PreviousIndex = ""
+	p.Envelope.Request.PreviousBatch = ""
 	p.Envelope.Request.DeliveredBatches = nil
 	storage, err := reportStorage(card, "")
 	if err != nil {

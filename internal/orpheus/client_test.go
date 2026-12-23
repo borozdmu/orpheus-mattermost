@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,6 +295,36 @@ func TestLocalPolicySubmitKeepsTransportCredentialsLocal(t *testing.T) {
 		})
 	}
 }
+func TestPreviousFileScriptsPreserveCredentialFreeHooks(t *testing.T) {
+	t.Setenv("ORPHEUS_BASE_URL", "http://orpheus:8080")
+	t.Setenv("WORKFLOWS_DIR", "../../workflows")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := cfg.Workflows[0]
+	const previous = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	// Exercise each per-chat input mode after the workflow revision check.
+	for _, mode := range []config.Access{{LocalServices: true}, {LocalServices: true, LocalFiles: true}, {ConnectorInput: true}, {ConnectorInput: true, LocalFiles: true}} {
+		w.Access = &mode
+		h := conversation.FileHooks{TimeoutSeconds: w.HookTimeoutSeconds,
+			Before:          attachments.Hash([]byte("local command with installers\n")),
+			ConnectorBefore: attachments.Hash([]byte(sandbox.LocalBeforeRun("")))}
+		if mode.LocalFiles {
+			h.After = attachments.Hash([]byte(sandbox.LocalAfterRun()))
+		}
+		s := conversation.Session{Revision: previous, LastRunRevision: previous, Hooks: h, Services: []string{"kord"}, FileScriptRefresh: true}
+		if update, err := FileScriptUpdate(w, s); err != nil || update != nil {
+			t.Fatal("local session requested a transport script", err)
+		}
+		s.Hooks.ConnectorBefore = sandbox.PreviousBeforeRunSHA256
+		s.Hooks.After = sandbox.PreviousAfterRunSHA256
+		if update, err := FileScriptUpdate(w, s); err == nil || update != nil {
+			t.Fatal("local session accepted a transport script")
+		}
+	}
+}
+
 func TestSessionPagination(t *testing.T) {
 	pages := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -304,7 +336,11 @@ func TestSessionPagination(t *testing.T) {
 		if pages == 1 {
 			next = new("next")
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"id": uuid.NewString(), "namespace": "mattermost/assistant", "created_at": time.Now(), "configuration": map[string]any{"limits": map[string]int{"max_session_tokens": 100}}}}, "next_cursor": next})
+		session := map[string]any{"id": uuid.NewString(), "namespace": "mattermost/assistant", "created_at": time.Now(), "configuration": map[string]any{"limits": map[string]int{"max_session_tokens": 100}}}
+		if pages == 2 {
+			session["file_script_attempts"] = []api.FileScriptAttempt{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{session}, "next_cursor": next})
 	}))
 	defer server.Close()
 	c, err := New(config.Config{Orpheus: config.Endpoint{BaseURL: server.URL}, HTTPTimeout: config.Duration(time.Second)}, "token")
@@ -315,17 +351,29 @@ func TestSessionPagination(t *testing.T) {
 	if err != nil || len(sessions) != 2 || pages != 2 {
 		t.Fatal(len(sessions), pages, err)
 	}
+	if sessions[0].FileScriptAttempts != nil || sessions[1].FileScriptAttempts == nil || len(*sessions[1].FileScriptAttempts) != 0 {
+		t.Fatal("empty journal indistinguishable from an old Core")
+	}
 }
 
 func TestSnapshotReadsMessageMetadata(t *testing.T) {
 	key := conversation.Key{Source: "chat", Workflow: "assistant", Channel: strings.Repeat("a", 26), Root: strings.Repeat("b", 26)}
 	envelope := conversation.Envelope{Schema: 1, Source: key.Source, Workflow: key.Workflow, Channel: key.Channel, Root: key.Root, Anchor: strings.Repeat("c", 26), Kind: "initial", TriggerIDs: []string{strings.Repeat("c", 26)}, Render: conversation.Render{Version: 2, MaxChars: 12000}}
+	envelope.Revision = "original"
+	hooks := api.HooksConfiguration{BeforeRun: new("old script plus installers\n"), AfterRun: new("old exporter\n"), TimeoutSeconds: 100}
 	sid, rid := uuid.NewString(), uuid.NewString()
+	attempt := api.FileScriptAttempt{RequestKey: uuid.New(), Anchor: envelope.Anchor, TriggerPostIds: envelope.TriggerIDs, Status: "confirmed"}
+	refused := api.FileScriptAttempt{RequestKey: uuid.New(), Anchor: strings.Repeat("d", 26), TriggerPostIds: []string{strings.Repeat("d", 26)}, Status: "failed", Reason: new(api.FileScriptAttemptReasonServiceScopeChanged)}
 	includeMetadata := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/v1/sessions":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"id": sid, "namespace": key.Namespace(), "external_key": key.External(), "created_at": time.Now(), "configuration": map[string]any{"limits": map[string]int{"max_session_tokens": 1000}}}}})
+			_ = json.NewEncoder(w).Encode(api.SessionPage{Items: []api.Session{{
+				ID: uuid.MustParse(sid), Namespace: new(key.Namespace()), ExternalKey: new(key.External()), CreatedAt: time.Now(),
+				FileScriptRefresh: true, FileScriptBeforeRunSha256: new(sandbox.PreviousBeforeRunSHA256),
+				FileScriptAttempts: &[]api.FileScriptAttempt{attempt, refused},
+				Configuration:      api.Configuration{Hooks: hooks, Sandbox: api.SandboxConfiguration{Services: []api.Service{{Code: "kord"}}}},
+			}}})
 		case strings.HasSuffix(r.URL.Path, "/runs"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"id": rid, "session_id": sid, "number": 1, "status": "completed"}}})
 		case strings.HasSuffix(r.URL.Path, "/history"):
@@ -347,7 +395,20 @@ func TestSnapshotReadsMessageMetadata(t *testing.T) {
 	if err != nil || len(snapshot.Sessions) != 1 || len(snapshot.Sessions[0].Messages) != 1 {
 		t.Fatalf("metadata snapshot missing: %+v %v", snapshot, err)
 	}
-	message := snapshot.Sessions[0].Messages[0]
+	session := snapshot.Sessions[0]
+	if session.FileScriptAttempts == nil || len(*session.FileScriptAttempts) != 2 ||
+		(*session.FileScriptAttempts)[0].RequestKey != attempt.RequestKey ||
+		(*session.FileScriptAttempts)[0].Reason != nil ||
+		!reflect.DeepEqual((*session.FileScriptAttempts)[1], refused) ||
+		!slices.Equal((*session.FileScriptAttempts)[0].TriggerPostIds, envelope.TriggerIDs) {
+		t.Fatal("snapshot lost the script reservation")
+	}
+	if !session.FileScriptRefresh || session.Hooks.ConnectorBefore != sandbox.PreviousBeforeRunSHA256 ||
+		session.Revision != envelope.Revision || session.LastRunRevision != envelope.Revision ||
+		session.Hooks.Before != attachments.Hash([]byte(*hooks.BeforeRun)) || session.Hooks.After != attachments.Hash([]byte(*hooks.AfterRun)) || session.Hooks.TimeoutSeconds != 100 {
+		t.Fatal("lost Core's exact script snapshot")
+	}
+	message := session.Messages[0]
 	decoded, err := conversation.Decode(message.Metadata)
 	if err != nil || decoded.Anchor != envelope.Anchor || message.Text != "clean task" {
 		t.Fatalf("bad input snapshot: %+v %v", message, err)
@@ -722,11 +783,40 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 	t.Setenv("ORPHEUS_AUDIENCE_SECRET", secret)
 	sid := uuid.NewString()
 	calls := []string{}
+	var claim api.FileScriptClaim
+	var claimed uuid.UUID
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		key, parseErr := uuid.Parse(r.Header.Get("Idempotency-Key"))
 		if err != nil || parseErr != nil || !agentcontract.VerifyAssignmentRequest(secret, r.URL.Path, key, sha256.Sum256(body), r.Header.Get(agentcontract.AssignmentRequestHeader)) {
 			t.Error("unsigned admission", err, parseErr)
+		}
+		if r.URL.Path == agentcontract.FileScriptAttemptPath(uuid.MustParse(sid)) {
+			if json.Unmarshal(body, &claim) != nil || claim.Anchor != "request" ||
+				!slices.Equal(claim.TriggerPostIds, []string{"request", "second"}) {
+				t.Error("wrong script reservation")
+			}
+			claimed = key
+			calls = append(calls, r.URL.Path)
+			_ = json.NewEncoder(out).Encode(api.FileScriptDecision{Submit: true})
+			return
+		}
+		var run api.CreateRun
+		if err := json.Unmarshal(body, &run); err != nil || len(run.Messages) != 1 || run.Messages[0].Metadata == nil ||
+			strings.Contains(string(*run.Messages[0].Metadata), "expected_before_run_sha256") {
+			t.Error("invalid input or file scripts in durable metadata")
+		}
+		if len(calls) >= 2 {
+			if key != claimed || claim.RequestSha256 != attachments.Hash(body) {
+				t.Error("run sent without a matching reservation")
+			}
+			if run.FileScripts == nil || run.FileScripts.BeforeRun != sandbox.BeforeRun() || run.FileScripts.AfterRun != sandbox.AfterRun() ||
+				run.FileScripts.ExpectedBeforeRunSha256 != attachments.Hash([]byte("previous command with installers\n")) ||
+				run.FileScripts.ExpectedAfterRunSha256 != sandbox.PreviousAfterRunSHA256 {
+				t.Error("signed update changed its preconditions or commands")
+			}
+		} else if run.FileScripts != nil {
+			t.Error("credential-free session received a script replacement")
 		}
 		calls = append(calls, r.URL.Path)
 		out.WriteHeader(http.StatusAccepted)
@@ -753,8 +843,107 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !slices.Equal(calls, []string{"/api/v1/sessions", "/api/v1/sessions/" + sid + "/runs"}) {
+	w.Access.ConnectorInput, e.ConnectorInput = false, false
+	e.Anchor, e.TriggerIDs = "request", []string{"request", "second"}
+	e.FileScripts = &api.FileScripts{ExpectedBeforeRunSha256: attachments.Hash([]byte("previous command with installers\n")),
+		ExpectedAfterRunSha256: sandbox.PreviousAfterRunSHA256, BeforeRun: sandbox.BeforeRun(), AfterRun: sandbox.AfterRun()}
+	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range [][2]string{{"", ""}, {sid, uuid.NewString()}} {
+		if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, target[0], target[1], ""); err == nil {
+			t.Fatal("script update outside CreateRun")
+		}
+	}
+	if !slices.Equal(calls, []string{"/api/v1/sessions", "/api/v1/sessions/" + sid + "/runs", agentcontract.FileScriptAttemptPath(uuid.MustParse(sid)), "/api/v1/sessions/" + sid + "/runs"}) {
 		t.Fatal(calls)
+	}
+}
+
+func TestFileScriptAttemptRequiresPermission(t *testing.T) {
+	for _, response := range []string{`{"submit":false}`, `{}`, `{"submit":`, "lost", "denied"} {
+		t.Run(response, func(t *testing.T) {
+			sid := uuid.New()
+			var claims, runs atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != agentcontract.FileScriptAttemptPath(sid) {
+					runs.Add(1)
+					out.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				claims.Add(1)
+				if req.Header.Get(agentcontract.AssignmentRequestHeader) != "" {
+					t.Error("signed an unprotected claim")
+				}
+				switch response {
+				case "lost":
+					panic(http.ErrAbortHandler)
+				case "denied":
+					out.WriteHeader(http.StatusConflict)
+				default:
+					_, _ = io.WriteString(out, response)
+				}
+			}))
+			defer server.Close()
+			c, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: server.URL}}, "synthetic")
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := conversation.Envelope{Anchor: "a", TriggerIDs: []string{"a", "b"},
+				FileScripts: &api.FileScripts{BeforeRun: sandbox.BeforeRun(), AfterRun: sandbox.AfterRun()}}
+			_, err = c.Submit(t.Context(), config.Workflow{}, env, []conversation.InputMessage{{Text: "sample"}}, sid.String(), "", "")
+			if err == nil || claims.Load() != 1 || runs.Load() != 0 {
+				t.Fatal("expected exactly one reservation and no run", claims.Load(), runs.Load(), err)
+			}
+		})
+	}
+}
+
+type scriptTransport func(*http.Request) (*http.Response, error)
+
+func (send scriptTransport) Do(req *http.Request) (*http.Response, error) { return send(req) }
+
+func TestFileScriptAttemptOnlyWinnerSendsOnce(t *testing.T) {
+	c, err := New(config.Config{MaxRequestBytes: 1 << 20, Orpheus: config.Endpoint{BaseURL: "https://core.invalid"}}, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := uuid.New()
+	env := conversation.Envelope{Anchor: "a", TriggerIDs: []string{"a", "b"},
+		FileScripts: &api.FileScripts{BeforeRun: sandbox.BeforeRun(), AfterRun: sandbox.AfterRun()}}
+	var claims, runs atomic.Int32
+	c.api.Client = scriptTransport(func(req *http.Request) (*http.Response, error) {
+		defer func() { _ = req.Body.Close() }()
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			return nil, err
+		}
+		if req.GetBody != nil || req.Header.Get("Idempotency-Key") != env.Key().Operation("a", "run", sid.String(), "") {
+			t.Error("rewindable request or different operation key")
+		}
+		if req.URL.Path == agentcontract.FileScriptAttemptPath(sid) {
+			reply := fmt.Sprintf(`{"submit":%t}`, claims.Add(1) == 1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+		}
+		if req.URL.Path != "/api/v1/sessions/"+sid.String()+"/runs" {
+			t.Error("unexpected operation")
+		}
+		runs.Add(1)
+		return nil, io.ErrUnexpectedEOF // Lost response after receiving the body.
+	})
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := c.Submit(t.Context(), config.Workflow{}, env, []conversation.InputMessage{{Text: "sample"}}, sid.String(), "", "")
+			results <- err
+		}()
+	}
+	for range 2 {
+		if <-results == nil {
+			t.Error("lost response treated as acceptance")
+		}
+	}
+	if claims.Load() != 2 || runs.Load() != 1 {
+		t.Fatal("duplicate or missing CreateRun", claims.Load(), runs.Load())
 	}
 }
 

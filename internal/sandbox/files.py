@@ -142,6 +142,28 @@ def index_path(run):
     return f'{BASE}/runs/{run}/input-index.json'
 
 
+def batch_ref(request):
+    checksum = hashlib.sha256(encode(request)).digest()
+    return request['anchor_post_id'] + ':' + base64.urlsafe_b64encode(checksum).decode().rstrip('=')
+
+
+def batch_content(request):
+    return {k: v for k, v in request.items()
+            if k not in ('previous_index', 'previous_batch', 'delivered_batches')}
+
+
+def index_page(request):
+    refs = request.get('delivered_batches') or []
+    batches = [manifest_path(ref.partition(':')[0]) for ref in refs]
+    batches.append(manifest_path(request['anchor_post_id']))
+    page = dict(schema=1, previous=request.get('previous_index', ''), batches=batches)
+    if refs:
+        page['delivered_batches'] = refs
+    if page['previous']:
+        page['previous_batch'] = request.get('previous_batch', '')
+    return page
+
+
 def validate_request(request):
     require(request['schema'] == 1 and request['source_id'] and
             all(valid_id(request[k]) for k in ('channel_id', 'root_id', 'anchor_post_id')),
@@ -234,38 +256,54 @@ class Store:
                 yield
 
     def batch(self, request):
-        frozen = {k: v for k, v in request.items() if k not in ('previous_index', 'delivered_batches')}
-        raw = encode(frozen)
+        raw = encode(request)
         try:
             old = self.load(batch_path(request['anchor_post_id']) + '/request.json', 65536)
-            require(old == frozen, 'batch identity conflict')
+            require(batch_content(old) == batch_content(request), 'batch identity conflict')
         except FileNotFoundError:
             pass
-        return raw, dict(schema=1, source_id=request['source_id'],
-                         anchor_post_id=request['anchor_post_id'], request_hash=digest(raw), files=[])
+        return raw, dict(schema=1, source_id=request['source_id'], anchor_post_id=request['anchor_post_id'],
+                         request_hash=digest(raw), files=[])
 
-    def save_file(self, file, data):
+    def save_file(self, file, data, request_hash):
         require(file['status'] == 'ready' and len(data) == file['size_bytes'] and
                 digest(data) == file['sha256'], 'invalid downloaded file')
         self.write(file['path'], data)
-        self.json(f"{BASE}/input/files/{file['file_id']}/cache.json", file)
+        self.json(f"{BASE}/input/files/{file['file_id']}/cache.json", dict(file, request_hash=request_hash))
 
-    def cached(self, file, info):
+    def file_matches(self, path, size, expected, checksums):
+        with self.parent(path) as (fd, leaf):
+            info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            return False
+        # Reuse the measured digest, never another batch's verdict about it.
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if key not in checksums:
+            data = self.read(path, size)
+            checksums[key] = digest(data) if len(data) == size else None
+        return checksums[key] is not None and checksums[key] == expected
+
+    def cached(self, file, info, checksums, request_hash=None):
         try:
             old = self.load(f"{BASE}/input/files/{file['file_id']}/cache.json", 4096)
+            # A live download has a fresh permission check. History with a
+            # missing verdict needs evidence from this specific batch.
+            if not isinstance(old, dict) or request_hash is not None and old.get('request_hash') != request_hash:
+                return None
             if any(old[k] != file[k] for k in ('path', 'file_id', 'post_id')):
                 return None
             if old['size_bytes'] != info['size'] or old['mime'] != info['mime_type']:
                 return None
-            data = self.read(file['path'], old['size_bytes'])
-            if len(data) == old['size_bytes'] and digest(data) == old['sha256']:
+            if self.file_matches(file['path'], old['size_bytes'], old['sha256'], checksums):
                 return dict(file, size_bytes=old['size_bytes'], mime=old['mime'],
                             sha256=old['sha256'], status='ready')
-        except (FileNotFoundError, ValueError, KeyError):
+        except (FileNotFoundError, ValueError, KeyError, TypeError, RecursionError):
             pass
         return None
 
-    def prepare(self, source, request):
+    def prepare(self, source, request, checksums=None):
+        if checksums is None:
+            checksums = {}
         validate_request(request)
         with self.lock(batch_path(request['anchor_post_id']) + '/.lock'):
             raw, manifest = self.batch(request)
@@ -294,7 +332,7 @@ class Store:
                         elif info['size'] > request['limits']['max_batch_bytes'] - total:
                             file['status'] = 'batch_limit_exceeded'
                         else:
-                            cached = self.cached(file, info)
+                            cached = self.cached(file, info, checksums)
                             if cached:
                                 file = cached
                             else:
@@ -307,7 +345,7 @@ class Store:
                                 else:
                                     file.update(size_bytes=len(data), mime=info['mime_type'],
                                                 sha256=digest(data), status='ready')
-                                    self.save_file(file, data)
+                                    self.save_file(file, data, manifest['request_hash'])
                 if file.get('status') == 'ready':
                     total += file['size_bytes']
                 manifest['files'].append(file)
@@ -335,43 +373,192 @@ class Store:
                             and counts[file['post_id']] <= request['limits']['max_per_post'], 'import exceeds limit')
                     data = stream.read(file['size_bytes'])
                     with self.lock(f"{BASE}/input/files/{file['file_id']}/.lock"):
-                        self.save_file(file, data)
+                        self.save_file(file, data, manifest['request_hash'])
                     total += file['size_bytes']
                 manifest['files'].append(file)
             require(stream.read(1) == b'', 'unexpected import data')
             self.write(batch_path(request['anchor_post_id']) + '/request.json', raw)
             self.json(manifest_path(request['anchor_post_id']), manifest)
 
-    def verify_manifest(self, name, source):
-        parts = name.split('/')
-        require(len(parts) == 6 and valid_id(parts[4]) and name == manifest_path(parts[4]),
-                'invalid batch index path')
-        manifest = self.load(name)
-        require(manifest['schema'] == 1 and manifest['source_id'] == source and
-                manifest['anchor_post_id'] == parts[4], 'invalid input manifest')
-        raw = self.read(batch_path(parts[4]) + '/request.json', 65536)
-        require(digest(raw) == manifest['request_hash'], 'input manifest request mismatch')
+    def verify_manifest(self, request):
+        anchor = request['anchor_post_id']
+        manifest = self.load(manifest_path(anchor))
+        require(manifest['schema'] == 1 and manifest['source_id'] == request['source_id'] and
+                manifest['anchor_post_id'] == anchor, 'invalid input manifest')
+        raw = self.read(batch_path(anchor) + '/request.json', 65536)
+        require(raw == encode(request) and digest(raw) == manifest['request_hash'],
+                'input manifest request mismatch')
 
-    def begin_run(self, run, request):
+    def old_record(self, name):
+        try:
+            value = self.load(name)
+            if isinstance(value, dict):
+                return value
+        except (OSError, ValueError, RecursionError):
+            pass
+        return {}
+
+    def history_batch(self, ref, current, page, issues, checksums):
+        anchor = ref.partition(':')[0]
+        require(valid_id(anchor), 'invalid input batch reference')
+        name = batch_path(anchor) + '/request.json'
+        request = self.old_record(name)
+        manifest = self.old_record(manifest_path(anchor))
+        restore = not self.matches(request, ref)
+        if restore:
+            # Recover a missing request only if the result exactly matches Core.
+            request = batch_content(current)
+            request['anchor_post_id'] = anchor
+            files = manifest.get('files')
+            if not isinstance(files, list) or not all(isinstance(item, dict) for item in files):
+                return None
+            request['files'] = [{k: v for k, v in item.items() if k not in ('status', 'sha256', 'reason')}
+                                for item in files]
+            for key, field in (('previous_index', 'previous'), ('previous_batch', 'previous_batch'),
+                               ('delivered_batches', 'delivered_batches')):
+                if page and page.get(field):
+                    request[key] = page[field]
+            if not self.matches(request, ref):
+                return None
+        # Legacy request.json omitted run links. A matching batch does not
+        # authenticate its predecessor. Leave both original records intact.
+        if request.get('previous_index') and not request.get('previous_batch'):
+            return None
+        validate_request(request)
+        require(all(request.get(k) == current.get(k) for k in ('source_id', 'bot_id', 'channel_id', 'root_id')),
+                'input history identity mismatch')
+        try:
+            # The previous receiver compares the original bytes, not just
+            # the decoded object. Rewrite only after validating the Core link.
+            if restore or self.read(name, 65536) != encode(request):
+                self.json(name, request)
+                print('Mattermost input request restored', file=sys.stderr)
+            self.restore_manifest(request, manifest, issues, checksums)
+        except (OSError, ProtocolError):
+            # The authenticated predecessor still leads to earlier healthy batches.
+            issues.setdefault('unverified_batches', []).append(anchor)
+            print('Mattermost input history incomplete: batch unwritable', file=sys.stderr)
+        return request
+
+    @staticmethod
+    def matches(request, ref):
+        try:
+            return batch_ref(request) == ref
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return False
+
+    def restore_manifest(self, request, manifest, issues, checksums):
+        anchor = request['anchor_post_id']
+        expected = request.get('files') or []
+        files = manifest.get('files')
+        checksum = digest(encode(request))
+        same = (manifest.get('schema') == 1 and manifest.get('source_id') == request['source_id']
+                and manifest.get('anchor_post_id') == anchor and manifest.get('request_hash') == checksum
+                and isinstance(files, list) and len(files) == len(expected))
+        result = []
+        for i, original in enumerate(expected):
+            entry = files[i] if same and isinstance(files[i], dict) else {}
+            if original.get('status') not in (None, '', 'ready'):
+                result.append(original)
+                continue
+            if not all(entry.get(k) == v for k, v in original.items()):
+                entry = {}
+            if entry.get('status') in ('file_limit_exceeded', 'batch_limit_exceeded', 'download_failed',
+                                       'unavailable') and entry.get('reason') != 'cached file unavailable':
+                result.append(entry)
+                continue
+            # Never grant a new download from workspace metadata. Reuse an
+            # existing file only under its accepted path and recorded identity.
+            cached = None
+            try:
+                if (isinstance(entry.get('sha256'), str)
+                        and re.fullmatch('[a-f0-9]{64}', entry['sha256'])):
+                    if self.file_matches(original['path'], original['size_bytes'], entry['sha256'], checksums):
+                        cached = dict(original, status='ready', sha256=entry['sha256'])
+                else:
+                    info = dict(size=original['size_bytes'], mime_type=original['mime'])
+                    cached = self.cached(original, info, checksums, checksum)
+            except (OSError, TypeError, RecursionError):
+                pass
+            if not cached and original['file_id'] not in issues.get('unavailable_files', {}):
+                print(f'Mattermost historical input file {i + 1}: unavailable', file=sys.stderr)
+                issues.setdefault('unavailable_files', {})[original['file_id']] = original['name']
+            if not cached:
+                # Preserve the expected identity even while the bytes are
+                # missing. A later batch may download a different version.
+                cached = dict(original, status='unavailable', reason='cached file unavailable')
+                if isinstance(entry.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', entry['sha256']):
+                    cached['sha256'] = entry['sha256']
+            result.append(cached)
+        if not same or files != result:
+            self.json(manifest_path(anchor), dict(schema=1, source_id=request['source_id'], anchor_post_id=anchor,
+                      request_hash=checksum, files=result))
+            print('Mattermost input manifest restored', file=sys.stderr)
+
+    def input_pages(self, run, request, issues, checksums):
+        name, seen, pages = index_path(run), set(), []
+
+        def historical(ref, page):
+            try:
+                old = self.history_batch(ref, request, page, issues, checksums)
+                if old:
+                    return old
+            except (OSError, ProtocolError):
+                pass
+            issues.setdefault('unverified_batches', []).append(ref.partition(':')[0])
+            print('Mattermost input history incomplete: batch unavailable', file=sys.stderr)
+            return None
+
+        while True:
+            page = index_page(request)
+            previous = page['previous']
+            for ref in page.get('delivered_batches', []):
+                historical(ref, None)
+            unavailable = {manifest_path(key) for key in issues.get('unverified_batches', ())}
+            page['batches'] = [batch for batch in page['batches'] if batch not in unavailable]
+            if previous:
+                parts = previous.split('/')
+                require(len(parts) == 5 and valid_run(parts[3]) and previous == index_path(parts[3])
+                        and previous not in seen and previous != name and request.get('previous_batch'),
+                        'invalid input index chain')
+            pages.append((name, page))
+            if not previous:
+                break
+            seen.add(name)
+            name = previous
+            request = historical(page['previous_batch'], self.old_record(name))
+            if not request:
+                break
+        return pages
+
+    def begin_run(self, run, request, checksums=None):
         require(valid_run(run), 'invalid run ID')
-        previous, seen = request.get('previous_index', ''), set()
-        while previous:
-            parts = previous.split('/')
-            require(len(parts) == 5 and valid_run(parts[3]) and previous == index_path(parts[3])
-                    and previous not in seen, 'invalid input index chain')
-            seen.add(previous)
-            page = self.load(previous)
-            require(page['schema'] == 1, 'invalid input index')
-            for batch in page['batches']:
-                self.verify_manifest(batch, request['source_id'])
-            previous = page.get('previous', '')
-        batches = (request.get('delivered_batches') or []) + [manifest_path(request['anchor_post_id'])]
-        for batch in batches:
-            self.verify_manifest(batch, request['source_id'])
-        self.json(index_path(run), dict(schema=1, previous=request.get('previous_index', ''), batches=batches))
+        self.verify_manifest(request)
+        issues = {}
+        pages = self.input_pages(run, request, issues, checksums if checksums is not None else {})
+        if 'unavailable_files' in issues:
+            issues['unavailable_files'] = [dict(file_id=key, name=name)
+                                           for key, name in issues['unavailable_files'].items()]
+        # Publish only verified links. An unwritable old page cannot hide
+        # its confirmed batches or prevent a new run from starting.
+        previous, carry = '', []
+        for name, page in reversed(pages):
+            page['previous'] = previous
+            page['batches'] = carry + page['batches']
+            if name == index_path(run):
+                self.json(name, page)
+            elif self.old_record(name) != page:
+                try:
+                    self.json(name, page)
+                except (ProtocolError, OSError):
+                    print('Mattermost input index unavailable: retaining verified batches', file=sys.stderr)
+                    carry = page['batches']
+                    continue
+                print('Mattermost input index restored', file=sys.stderr)
+            previous, carry = name, []
         outbox = f'{BASE}/output/{run}/outbox'
         self.mkdir(outbox)
-        self.json(BASE + '/current-run.json', dict(run_id=run, input_index=index_path(run), outbox=outbox))
+        self.json(BASE + '/current-run.json', dict(run_id=run, input_index=index_path(run), outbox=outbox, **issues))
 
     def walk(self, name):
         # Keep the directory FD open throughout iteration, including recursive descent.
@@ -629,15 +816,16 @@ def main(command):
             require(request['source_id'] == os.environ['MM_SOURCE_ID'] and
                     request['channel_id'] == os.environ['MM_CHANNEL_ID'], 'input request identity mismatch')
         if command == 'prepare-input':
+            checksums = {}
             with step('agent_memory_context'):
                 prepare_agent_memory(store)
             with step('input_preparation'):
-                report = store.prepare(source, request)
+                report = store.prepare(source, request, checksums)
                 for index, file in enumerate(report['files']):
                     if file.get('reason'):
                         print(f"Mattermost input file {index + 1}: {file['reason']}", file=sys.stderr)
             with step('run_initialization'):
-                store.begin_run(os.environ['ORPHEUS_RUN_ID'], request)
+                store.begin_run(os.environ['ORPHEUS_RUN_ID'], request, checksums)
         elif command == 'export-output':
             with step('output_export'):
                 output = store.export_output(source, dict(source_id=request['source_id'], bot_id=bot['id'],
