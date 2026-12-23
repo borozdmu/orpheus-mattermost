@@ -240,6 +240,16 @@ the current thread do not expand it again. Repeated files reuse a path keyed by
 file ID; missing or changed copies are restored. Linked images use the same local
 image viewing path as images in the main thread.
 
+The current request and its direct link targets take priority over the
+thread root and other history. The file handler uses the same priority
+when spending `max_batch_bytes`. Posts remain in conversation order and
+files within each post retain their order and `max_per_post` limit.
+
+Repeated links count once toward `max_links`. When the approximate history
+budget runs out, the connector drops neighboring posts first. It checks
+the encoded request, message count and file manifest before keeping the
+exact targets and the eligible root. Protected workflows never expand links.
+
 ## Reload and operation
 
 `SIGHUP` reloads the workflow directory atomically. A bad file leaves the active

@@ -672,3 +672,348 @@ func TestSingleHumanContinuesOpenAndPrivateThreadsWithoutMention(t *testing.T) {
 		t.Fatal("disabled workflow continued without a mention", env.TriggerIDs, err)
 	}
 }
+
+func TestCompactSelectelContext(t *testing.T) {
+	const url = "https://chat.example.com/team/pl/"
+	for _, tc := range []struct {
+		name                  string
+		budget                int
+		rootSize, requestSize int
+	}{
+		{"long root and mandatory request", 256, 2000, 1000},
+		{"direct targets exceed remaining history", 1200, 100, 100},
+		{"only mandatory input exceeds history", 256, 0, 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, k, source := builder(t)
+			b.Workflow.InitialContextTokens = tc.budget
+			root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: "@orpheus Selectel: compare three models. " + strings.Repeat("x", tc.rootSize) + "Use RUB including VAT. " + url + id(4)}
+			same := mattermost.Post{ID: id(4), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1100, Message: "Exact region: ru-3", FileIDs: []string{id(41)}}
+			other := mattermost.Post{ID: id(5), RootID: k.Root, ChannelID: k.Channel, UserID: id(7), CreateAt: 1200, Message: "UNRELATED", FileIDs: []string{id(51)}}
+			linked := mattermost.Post{ID: id(6), RootID: id(60), ChannelID: id(61), UserID: id(3), CreateAt: 900, Message: "Price list " + strings.Repeat("y", 4000), FileIDs: []string{id(62)}}
+			neighbor := mattermost.Post{ID: id(60), ChannelID: id(61), UserID: id(7), CreateAt: 800, Message: "UNRELATED LINKED ROOT", FileIDs: []string{id(63)}}
+			trigger := mattermost.Post{ID: id(8), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000, Message: "@orpheus " + strings.Repeat("z", tc.requestSize) + " finish " + url + linked.ID}
+			posts := []mattermost.Post{root, same, other, trigger}
+			if tc.rootSize == 0 {
+				trigger.Message += " " + url + same.ID
+				posts = []mattermost.Post{trigger}
+			}
+			for _, post := range []mattermost.Post{root, same, other, linked, neighbor, trigger} {
+				source.posts[post.ID] = post
+			}
+			old := Envelope{Schema: 1, Anchor: k.Root, Kind: "initial", TriggerIDs: []string{k.Root}, Versions: []Version{PostVersion(root)}, Render: Render{Version: 1, MaxChars: 12000}}
+			raw, err := json.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			history := Snapshot{Sessions: []Session{{Messages: []Message{{Role: "user", Delivery: "delivered", Metadata: raw}}}}}
+			channel := mattermost.Channel{ID: k.Channel, Type: "O"}
+			env, body, err := buildJoined(b, t.Context(), k, channel, posts, history, true, time.Unix(10, 0))
+			if err != nil || len(env.TriggerIDs) != 1 || env.Anchor != trigger.ID || env.TriggerIDs[0] != trigger.ID {
+				t.Fatal("expected only the new request", env.TriggerIDs, err)
+			}
+			for _, p := range []mattermost.Post{root, trigger, same, linked} {
+				if p.ID == root.ID && tc.rootSize == 0 {
+					continue
+				}
+				if strings.Count(body, p.Message) != 1 {
+					t.Errorf("missing or repeated post %s", p.ID)
+				}
+			}
+			if strings.Contains(body, "UNRELATED") || strings.Contains(body, "context_limit_exceeded") || len(env.Request.Files) != 2 {
+				t.Errorf("unexpected context: neighbor=%v, limit=%v, files=%d", strings.Contains(body, "UNRELATED"), strings.Contains(body, "context_limit_exceeded"), len(env.Request.Files))
+			}
+			for _, p := range []mattermost.Post{same, linked} {
+				if strings.Count(body, "\"file_id\":\""+p.FileIDs[0]+"\"") != 1 {
+					t.Errorf("expected exactly one file reference for post %s", p.ID)
+				}
+			}
+			raw, err = json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			history.Sessions[0].Messages = append(history.Sessions[0].Messages, Message{Role: "user", Delivery: "delivered", Metadata: raw})
+			if _, again, err := b.BuildMessages(t.Context(), k, channel, posts, history, true, time.Unix(10, 0)); err != nil || len(again) != 0 {
+				t.Fatal("accepted input was replayed", err)
+			}
+		})
+	}
+}
+
+func TestCompactContextKeepsLimitsAndScope(t *testing.T) {
+	const url = "https://chat.example.com/team/pl/"
+	for _, tc := range []struct {
+		name                           string
+		protected, disabled, oversized bool
+	}{
+		{name: "root exceeds transport"},
+		{name: "protected", protected: true},
+		{name: "links disabled", disabled: true},
+		{name: "request exceeds transport", oversized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, k, s := builder(t)
+			b.Workflow.InitialContextTokens = 256
+			b.Config.MaxRequestBytes = 20000
+			if tc.protected {
+				b.Workflow.Access = &config.Access{Namespace: "participant"}
+				b.TriggerOnly = true
+			}
+			if tc.disabled {
+				b.Workflow.Links.Enabled = new(false)
+			}
+			root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: strings.Repeat("x", 32000)}
+			target := mattermost.Post{ID: id(5), ChannelID: id(7), UserID: id(3), CreateAt: 1000, Message: "EXACT", FileIDs: []string{id(51)}}
+			deleted := mattermost.Post{ID: id(6), ChannelID: id(7), UserID: id(4), DeleteAt: 1500, Message: "DELETED", FileIDs: []string{id(61)}}
+			trigger := mattermost.Post{ID: id(8), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000, Message: "@orpheus " + url + target.ID + " " + url + deleted.ID + " " + url + id(80) + " https://foreign.example/pl/" + id(81)}
+			if tc.oversized {
+				trigger.Message += strings.Repeat("x", 32000)
+			}
+			s.posts[target.ID], s.posts[deleted.ID] = target, deleted
+			env, body, err := buildJoined(b, t.Context(), k, mattermost.Channel{ID: k.Channel, Type: "O"}, []mattermost.Post{root, trigger}, Snapshot{}, true, time.Unix(10, 0))
+			if tc.oversized {
+				if err == nil || err.Error() != "input_too_large" {
+					t.Fatal("mandatory input was cut", err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(body, trigger.Message) || strings.Contains(body, root.Message) || strings.Contains(body, "DELETED") || strings.Contains(body, "[Linked post "+id(81)) {
+				t.Fatal("wrong request or scope", err)
+			}
+			if tc.protected || tc.disabled {
+				if len(env.Request.Files) > 0 || s.threads != 0 || strings.Contains(body, "EXACT") || strings.Contains(body, "[Linked post") {
+					t.Fatal("unexpected expansion")
+				}
+				return
+			}
+			if !strings.Contains(body, "EXACT") || len(env.Request.Files) != 1 || env.Request.Files[0].FileID != target.FileIDs[0] || strings.Count(body, ": unavailable]") != 2 {
+				t.Fatal("oversized root displaced a permitted reference or missing links were not reported")
+			}
+		})
+	}
+}
+
+func TestCurrentLinksBeforeHistory(t *testing.T) {
+	const url = "https://chat.example.com/team/pl/"
+	for _, tc := range []struct {
+		name          string
+		limit, budget int
+		batch         bool
+	}{
+		{"five links in restored root", 5, 1200, false},
+		{"one allowed link", 1, 1200, false},
+		{"two messages with a repeated link", 2, 10000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, k, s := builder(t)
+			b.Workflow.InitialContextTokens = tc.budget
+			b.Workflow.Links.MaxLinks = tc.limit
+			b.Workflow.MessageBatchWindow = config.Duration(time.Second)
+			root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: "Original terms: VAT " + strings.Repeat("x", 4200)}
+			for i := range 5 {
+				old := mattermost.Post{ID: id(100 + i), ChannelID: k.Channel, UserID: id(3), CreateAt: 800, Message: "Old rate", FileIDs: []string{id(200 + i)}}
+				s.posts[old.ID] = old
+				root.Message += " " + url + old.ID
+			}
+			rate := mattermost.Post{ID: id(80), ChannelID: k.Channel, UserID: id(3), CreateAt: 1600, Message: "Current rate", FileIDs: []string{id(81)}}
+			question := mattermost.Post{ID: id(8), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000, Message: "@orpheus use " + url + rate.ID, FileIDs: []string{id(82)}}
+			s.posts[rate.ID] = rate
+			posts := []mattermost.Post{root, question}
+			if tc.batch {
+				extra := mattermost.Post{ID: id(90), ChannelID: k.Channel, UserID: id(3), CreateAt: 1700, Message: "New region", FileIDs: []string{id(91)}}
+				s.posts[extra.ID] = extra
+				posts = append(posts, mattermost.Post{ID: id(9), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2100, Message: "@orpheus compare " + url + rate.ID + " " + url + extra.ID})
+			}
+			for _, p := range posts {
+				s.posts[p.ID] = p
+			}
+			env, body, err := buildJoined(b, t.Context(), k, mattermost.Channel{ID: k.Channel, Type: "O"}, posts, Snapshot{}, true, time.Unix(10, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(env.TriggerIDs) != len(posts)-1 || env.Anchor != question.ID || !strings.Contains(body, root.Message) || strings.Count(body, rate.Message) != 1 {
+				t.Fatal("lost the original terms, the current request or its linked rate")
+			}
+			if s.threads != tc.limit || len(env.Request.Files) != tc.limit+1 || strings.Count(body, "Old rate") != tc.limit-len(env.TriggerIDs) {
+				t.Fatalf("unexpected link budget: threads=%d files=%d", s.threads, len(env.Request.Files))
+			}
+			want := map[string]string{id(81): rate.ID, id(82): question.ID}
+			if tc.batch {
+				want[id(91)] = id(90)
+			}
+			for _, f := range env.Request.Files {
+				if origin, ok := want[f.FileID]; ok && f.PostID == origin {
+					delete(want, f.FileID)
+				}
+			}
+			if len(want) != 0 {
+				t.Fatal("missing or misbound files", want)
+			}
+		})
+	}
+}
+
+func TestCurrentAttachmentBudget(t *testing.T) {
+	const url = "https://chat.example.com/team/pl/"
+	for _, tc := range []struct {
+		name       string
+		tokens     int
+		sameThread bool
+	}{
+		{"restored root", 256, false},
+		{"full thread", 10000, false},
+		{"target already in main thread", 10000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, k, s := builder(t)
+			b.Workflow.InitialContextTokens = tc.tokens
+			b.Workflow.Files.MaxBatchBytes = 6 // Two current files of three bytes each.
+			b.Workflow.Files.MaxPerPost = 1
+			root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: "First terms", FileIDs: []string{id(10)}}
+			other := mattermost.Post{ID: id(20), ChannelID: id(7), UserID: id(3), CreateAt: 1100, Message: "Earlier", FileIDs: []string{id(21)}}
+			target := mattermost.Post{ID: id(23), RootID: other.ID, ChannelID: other.ChannelID, UserID: id(3), CreateAt: 1200, Message: "Current tariff", FileIDs: []string{id(24)}}
+			ask := mattermost.Post{ID: id(30), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000, Message: "@orpheus now " + url + target.ID, FileIDs: []string{id(31), id(32)}}
+			posts := []mattermost.Post{root}
+			if tc.sameThread {
+				target.RootID, target.ChannelID = k.Root, k.Channel
+				posts = append(posts, target)
+			}
+			posts = append(posts, ask)
+			for _, p := range []mattermost.Post{root, other, target, ask} {
+				s.posts[p.ID] = p
+			}
+			e, msgs, err := b.BuildMessages(t.Context(), k, mattermost.Channel{ID: k.Channel, Type: "O"}, posts, Snapshot{}, true, time.Unix(10, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := e.Request.Files
+			if len(files) < 4 || files[0].FileID != id(31) || files[0].Status != "" ||
+				files[1].FileID != id(32) || files[1].Status != "file_limit_exceeded" ||
+				files[2].FileID != id(24) || files[2].PostID != target.ID || files[2].Status != "" ||
+				files[3].FileID != id(10) || files[0].Size+files[2].Size != e.Request.Limits.MaxBatchBytes {
+				t.Fatalf("wrong file order or per-post limits: %+v", files)
+			}
+			if msgs[len(msgs)-1].PostID != ask.ID || len(e.TriggerIDs) != 1 || e.Anchor != ask.ID {
+				t.Fatal("file priority changed the request")
+			}
+		})
+	}
+}
+
+func TestCurrentLinkEncodedBudget(t *testing.T) {
+	const url = "https://chat.example.com/team/pl/"
+	for _, tc := range []struct {
+		name, root, extra     string
+		keepRoot, extraDirect bool
+	}{
+		{"fits above estimate", strings.Repeat("x", 10400), "", true, false},
+		{"drop root before direct link", strings.Repeat("x", 13000), "", false, false},
+		{"escaping overflows", strings.Repeat("<", 2300), "", false, false},
+		{"unusable first target", strings.Repeat("x", 4200), strings.Repeat("<", 3000), true, true},
+		{"history link competes with root", strings.Repeat("x", 4200), strings.Repeat("<", 2000), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, k, s := builder(t)
+			b.Config.MaxRequestBytes = 20000
+			b.Workflow.InitialContextTokens = 1200
+			root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: "Original terms " + tc.root}
+			rate := mattermost.Post{ID: id(23), ChannelID: id(20), UserID: id(3), CreateAt: 1100, Message: "Current tariff", FileIDs: []string{id(24)}}
+			ask := mattermost.Post{ID: id(30), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000, Message: "@orpheus now ", FileIDs: []string{id(31)}}
+			if tc.extra != "" {
+				huge := mattermost.Post{ID: id(41), ChannelID: id(20), UserID: id(3), CreateAt: 1050, Message: tc.extra, FileIDs: []string{id(42)}}
+				s.posts[huge.ID] = huge
+				if tc.extraDirect {
+					ask.Message += url + huge.ID + " "
+				} else {
+					root.Message += " " + url + huge.ID
+				}
+			}
+			ask.Message += url + rate.ID
+			for _, p := range []mattermost.Post{root, rate, ask} {
+				s.posts[p.ID] = p
+			}
+			e, msgs, err := b.BuildMessages(t.Context(), k, mattermost.Channel{ID: k.Channel, Type: "O"}, []mattermost.Post{root, ask}, Snapshot{}, true, time.Unix(10, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fit, err := FitsInput(msgs, e, b.Config.MaxRequestBytes)
+			if err != nil || !fit || len(e.Request.Files) != 2 || e.Request.Files[0].FileID != id(31) || e.Request.Files[1].FileID != id(24) {
+				t.Fatalf("missing current files or oversized input: fit=%v files=%v err=%v", fit, e.Request.Files, err)
+			}
+			var body string
+			for _, m := range msgs {
+				body += m.Text
+			}
+			if tc.extraDirect && !strings.Contains(body, "context_limit_exceeded") {
+				t.Fatal("missing notice for oversized direct target")
+			}
+			if strings.Contains(body, root.Message) != tc.keepRoot || strings.Count(body, rate.Message) != 1 || strings.Count(body, ask.Message) != 1 || msgs[len(msgs)-1].PostID != ask.ID {
+				t.Fatal("wrong root, target or order")
+			}
+		})
+	}
+}
+
+func TestCurrentLinkMessageCount(t *testing.T) {
+	b, k, s := builder(t)
+	b.Workflow.MessageBatchWindow = config.Duration(time.Second)
+	b.Workflow.InitialContextTokens = 1200
+	b.Config.MaxRequestBytes = 1 << 20
+	root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: "Original", FileIDs: []string{id(10)}}
+	target := mattermost.Post{ID: id(23), ChannelID: id(20), UserID: id(3), CreateAt: 1100, Message: "Current tariff", FileIDs: []string{id(24)}}
+	s.posts[root.ID], s.posts[target.ID] = root, target
+	posts := []mattermost.Post{root}
+	for i := range maxInputMessages - 1 {
+		post := mattermost.Post{ID: id(1000 + i), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000 + int64(i), Message: "@orpheus follow-up"}
+		if i == 0 {
+			post.Message += " https://chat.example.com/team/pl/" + target.ID
+			post.FileIDs = []string{id(31)}
+		}
+		s.posts[post.ID] = post
+		posts = append(posts, post)
+	}
+	e, msgs, err := b.BuildMessages(t.Context(), k, mattermost.Channel{ID: k.Channel, Type: "O"}, posts, Snapshot{}, true, time.Unix(10, 0))
+	if err != nil || len(msgs) != maxInputMessages || len(e.TriggerIDs) != len(posts)-1 || msgs[0].PostID != target.ID || msgs[len(msgs)-1].PostID != posts[len(posts)-1].ID {
+		t.Fatalf("lost current input at the message limit: messages=%d triggers=%d err=%v", len(msgs), len(e.TriggerIDs), err)
+	}
+	if len(e.Request.Files) != 2 || e.Request.Files[0].FileID != id(31) || e.Request.Files[1].FileID != id(24) ||
+		len(e.ContextIDs) != 0 || len(e.Versions) != len(msgs) {
+		t.Fatal("omitted root still present in metadata, or current file lost")
+	}
+}
+
+func TestCurrentLinkManifestLimit(t *testing.T) {
+	b, k, s := builder(t)
+	b.Workflow.InitialContextTokens = 1200
+	b.Workflow.Files.MaxPerPost = 80
+	b.Config.MaxRequestBytes = 1 << 20
+	root := mattermost.Post{ID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 1000, Message: "Original"}
+	rate := mattermost.Post{ID: id(23), ChannelID: id(20), UserID: id(3), CreateAt: 1100, Message: "Current tariff"}
+	ask := mattermost.Post{ID: id(30), RootID: k.Root, ChannelID: k.Channel, UserID: id(3), CreateAt: 2000, Message: "@orpheus now https://chat.example.com/team/pl/" + rate.ID}
+	for i := range b.Workflow.Files.MaxPerPost {
+		ask.FileIDs = append(ask.FileIDs, id(3000+i))
+		root.FileIDs = append(root.FileIDs, id(1000+i))
+		rate.FileIDs = append(rate.FileIDs, id(2000+i))
+	}
+	for _, p := range []mattermost.Post{root, rate, ask} {
+		s.posts[p.ID] = p
+	}
+	e, msgs, err := b.BuildMessages(t.Context(), k, mattermost.Channel{ID: k.Channel, Type: "O"}, []mattermost.Post{root, ask}, Snapshot{}, true, time.Unix(10, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(e.Request)
+	if err != nil || len(raw) >= 60<<10 || len(e.Request.Files) != len(ask.FileIDs)+len(rate.FileIDs) || len(e.Versions) != 2 || len(e.ContextIDs) != 0 || len(msgs) < 2 {
+		t.Fatalf("unexpected manifest: %d bytes, %d files, %d posts", len(raw), len(e.Request.Files), len(e.Versions))
+	}
+	for i, f := range e.Request.Files[:len(ask.FileIDs)] {
+		if f.PostID != ask.ID || f.FileID != ask.FileIDs[i] || f.Status != "" {
+			t.Fatal("missing or reordered question file", i)
+		}
+	}
+	for i, f := range e.Request.Files[len(ask.FileIDs):] {
+		if f.PostID != rate.ID || f.FileID != rate.FileIDs[i] || f.Status != "" {
+			t.Fatal("missing or reordered target file", i)
+		}
+	}
+}
