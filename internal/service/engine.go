@@ -856,7 +856,19 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		initial = false
 	}
-	rejected := p.Rejected(w.RetainsRevision)
+	rejected := p.Rejected(func(r delivery.Receipt) bool {
+		// Provider permanently binds an invocation to its original assignment.
+		// A new workflow revision cannot resolve that conflict. Only consume
+		// the exact rejected post versions, never a new message or an edit.
+		if w.ParticipantRouting && r.Revision != "" {
+			for _, id := range r.TriggerIDs {
+				if r.RunID == rejectionID(id, r.Revision, rejectionText("service_credentials_conflict"), r.InputHash) {
+					return true
+				}
+			}
+		}
+		return w.RetainsRevision(r.Revision)
+	})
 	var known map[string]bool
 	if len(held) != 0 {
 		// Preserve already accepted history as context. Never fold an
@@ -1484,7 +1496,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			actor, authors := triggerAuthors(p)
 			err = e.accessNotice(ctx, p.Workflow, publisher, p.Envelope, actor, authors, &audienceDenial{code: code}, "")
 		} else {
-			err = e.reject(ctx, publisher, p.Envelope, p.Messages, "Orpheus rejected the request: "+code+". Check the request or configuration.")
+			err = e.reject(ctx, publisher, p.Envelope, p.Messages, rejectionText(code))
 		}
 		if err == nil {
 			e.clear(key)
@@ -1493,6 +1505,14 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	}
 	return err
 }
+func rejectionText(code string) string {
+	return "Orpheus rejected the request: " + code + ". Check the request or configuration."
+}
+
+func rejectionID(anchor, revision, reason, inputHash string) string {
+	return anchor + ":" + attachments.ObjectHash([3]string{revision, reason, inputHash})
+}
+
 func (e *Engine) reject(ctx context.Context, p *delivery.Publisher, env conversation.Envelope, messages []conversation.InputMessage, reason string) error {
 	trace := e.trace(p.Key, env.TriggerIDs...)
 	trace.log("route", "denied", "input_rejected")
@@ -1502,8 +1522,8 @@ func (e *Engine) reject(ctx context.Context, p *delivery.Publisher, env conversa
 	text := joinedInput(messages)
 	inputHash := attachments.Hash([]byte(text))
 	// Each configuration attempt owns its receipt, including a different rejection.
-	identity, _ := json.Marshal([3]string{env.Revision, reason, inputHash})
-	parts := delivery.Parts(p.Key, "", env.Anchor+":"+attachments.Hash(identity), "input_rejected", reason, env.Render, nil)
+	identity := rejectionID(env.Anchor, env.Revision, reason, inputHash)
+	parts := delivery.Parts(p.Key, "", identity, "input_rejected", reason, env.Render, nil)
 	for _, part := range parts {
 		part.Receipt.TriggerIDs = env.TriggerIDs
 		for _, v := range env.Versions {

@@ -44,7 +44,7 @@ func TestMappingNoticeInThreadWithoutGrants(t *testing.T) {
 		}
 	}
 	p := delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID}
-	if err := p.Refresh(t.Context()); err != nil || !p.Rejected(func(rev string) bool { return rev == w.EffectiveRevision })[key.Root] {
+	if err := p.Refresh(t.Context()); err != nil || !p.Rejected(func(r delivery.Receipt) bool { return r.Revision == w.EffectiveRevision })[key.Root] {
 		t.Fatal("rejection missing after refresh")
 	}
 	w.Access.IdentityProjection.Subjects[actor] = config.SubjectID(`42`)
