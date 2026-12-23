@@ -159,17 +159,14 @@ func signCorporateAssignment(p *pending, predecessor *agentcontract.Assignment) 
 	return nil
 }
 func (e *Engine) confirmCorporate(ctx context.Context, a agentcontract.Assignment) error {
+	return e.confirmForThread(ctx, a, nil)
+}
+func (e *Engine) confirmForThread(ctx context.Context, a agentcontract.Assignment, occurrence *registeredOccurrence) error {
 	denied := errors.New("audience unconfirmed")
 	if a.Delivery.Connector != "mattermost" || a.Delivery.Source != e.SourceID {
 		return denied
 	}
-	e.corporateMu.RLock()
-	cfg := e.Config
-	if e.corporateConfig != nil {
-		cfg = *e.corporateConfig
-	}
-	w, err := cfg.Route(a.Delivery.Chat, a.Audience.ChannelType)
-	e.corporateMu.RUnlock()
+	w, err := e.corporateRoute(a.Delivery.Chat, a.Audience.ChannelType)
 	if err != nil || w == nil || w.Draining || w.AgentID != a.Agent || w.Access == nil || !w.Access.VerifyAccountCards {
 		return denied
 	}
@@ -178,21 +175,38 @@ func (e *Engine) confirmCorporate(ctx context.Context, a agentcontract.Assignmen
 	if err != nil {
 		return errors.Join(denied, err)
 	}
-	if audienceRevision(*w, roster) != a.Confirmation.Revision {
+	revision := audienceRevision(*w, roster)
+	current := a
+	if occurrence != nil && occurrence.participants() {
+		if !w.ParticipantRouting || !slices.Contains(w.Services, "kord") || !occurrence.matches(a, time.Now()) ||
+			w.Mattermost.Source(e.Bot.ID) != e.SourceID || !e.scheduleRoot(ctx, a.Delivery.Chat, occurrence.RootID) {
+			return denied
+		}
+		resolved, err := resolveLiveHumans(ctx, *w.Access, roster)
+		if err != nil {
+			return denied
+		}
+		w.Access = &resolved
+		current.ProviderContext, _, err = projectAccess(resolved, roster, a.Author.ID)
+		if err != nil {
+			return denied
+		}
+		revision += occurrence.launchSuffix()
+	}
+	if revision != a.Confirmation.Revision {
 		return denied
 	}
 	readers, err := corporateReaders(*w, roster)
 	if err != nil {
 		return denied
 	}
-	copy := a
-	copy.Readers = readers
+	current.Readers = readers
 	descriptor, err := e.describeAudience(ctx, *w, key, roster)
 	if err != nil {
 		return errors.Join(denied, err)
 	}
-	copy.Audience = descriptor
-	if copy.Digest() != a.Digest() {
+	current.Audience = descriptor
+	if current.Digest() != a.Digest() {
 		return denied
 	}
 	return nil
@@ -202,12 +216,30 @@ func (e *Engine) confirmCorporate(ctx context.Context, a agentcontract.Assignmen
 // immutable assignment and native destination without contacting the account
 // directory or reading today's members. Admission handles the next request.
 func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
+	a, err := e.participantAssignment(w, key, env)
+	if err != nil {
+		return err
+	}
+	ch, err := e.MM.Channel(ctx, key.Channel)
+	if err != nil {
+		return err
+	}
+	if !ch.ActiveLocal(key.Channel) || ch.Type != a.Audience.ChannelType ||
+		(ch.Type == "O" && (len(a.Audience.Groups) != 1 || ch.TeamID != a.Audience.Groups[0].TeamID)) {
+		return delivery.ErrBinding
+	}
+	return nil
+}
+
+// A schedule registration and a publication use the same signed input.
+// Registration only proves the existing thread, without reading the chat.
+func (e *Engine) participantAssignment(w config.Workflow, key conversation.Key, env conversation.Envelope) (agentcontract.Assignment, error) {
 	access, proof := env.AccessContext, env.AccessProof
 	if access == nil || access.Assignment == nil || proof == nil || env.Report != nil ||
 		env.Key() != key || env.Workflow != w.ID || env.Source != e.SourceID ||
 		w.Access == nil || w.Access.BotID != e.Bot.ID || w.Mattermost.Source(e.Bot.ID) != e.SourceID ||
 		access.InvocationID != key.Invocation(env.Anchor) || env.Revision == "" {
-		return delivery.ErrBinding
+		return agentcontract.Assignment{}, delivery.ErrBinding
 	}
 	a, err := agentcontract.Decode(*access.Assignment)
 	bound := w
@@ -219,17 +251,9 @@ func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key c
 		a.Author.Namespace != access.Subject.Namespace || a.Audience.ChannelID != key.Channel ||
 		a.Delivery != (agentcontract.Route{Connector: "mattermost", Source: key.Source, Chat: key.Channel, Thread: key.Root, Message: env.Anchor}) ||
 		frozenAssignmentContext(env, w, a) != nil {
-		return delivery.ErrBinding
+		return agentcontract.Assignment{}, delivery.ErrBinding
 	}
-	ch, err := e.MM.Channel(ctx, key.Channel)
-	if err != nil {
-		return err
-	}
-	if !ch.ActiveLocal(key.Channel) || ch.Type != a.Audience.ChannelType ||
-		(ch.Type == "O" && (len(a.Audience.Groups) != 1 || ch.TeamID != a.Audience.Groups[0].TeamID)) {
-		return delivery.ErrBinding
-	}
-	return nil
+	return a, nil
 }
 
 // confirmBotOutput authenticates the historical assignment and compares it
@@ -285,10 +309,23 @@ func (e *Engine) confirmBotOutput(ctx context.Context, env conversation.Envelope
 // confirmExternal serves Core. A scheduled assignment is valid only while its
 // approved occurrence is registered and current.
 func (e *Engine) confirmExternal(ctx context.Context, a agentcontract.Assignment) error {
-	if !currentSchedule(a, e.SourceID, time.Now()) {
+	ctx = scheduleTrace(ctx, a.Delivery.Thread, a.Delivery.Message)
+	if a.ScheduledText == nil {
+		if !currentSchedule(a, e.SourceID, time.Now()) {
+			return errScheduleUnconfirmed
+		}
+		return e.confirmCorporate(ctx, a)
+	}
+	sid, err := uuid.Parse(a.ScheduledText.ScheduleID)
+	if err != nil {
 		return errScheduleUnconfirmed
 	}
-	return e.confirmCorporate(scheduleTrace(ctx, a.Delivery.Thread, a.Delivery.Message), a)
+	p, err := readOccurrence(scheduleRegistryDir, sid, a.InvocationID)
+	if err != nil || !p.participants() || !p.matches(a, time.Now()) ||
+		e.confirmForThread(ctx, a, &p) != nil || !p.stillPublished(scheduleRegistryDir) {
+		return errScheduleUnconfirmed
+	}
+	return nil
 }
 
 func (e *Engine) setCorporateConfig(cfg config.Config) {
