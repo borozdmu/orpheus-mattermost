@@ -149,7 +149,7 @@ func (p *Publisher) CompleteNotice(kind, run string) bool {
 	}
 	return false
 }
-func (p *Publisher) Rejected(retained func(string) bool) map[string]bool {
+func (p *Publisher) Rejected(retained func(Receipt) bool) map[string]bool {
 	ids := map[string]bool{}
 	current := map[string]mattermost.Post{}
 	for _, post := range p.Posts {
@@ -160,7 +160,7 @@ func (p *Publisher) Rejected(retained func(string) bool) map[string]bool {
 		if !ok || r.Hash != attachments.Hash([]byte(post.Message)) {
 			continue
 		}
-		if r.MessageID != "input_unmapped" && (r.MessageID != "input_rejected" || r.InputHash == "" || !retained(r.Revision)) {
+		if r.MessageID != "input_unmapped" && (r.MessageID != "input_rejected" || r.InputHash == "" || !retained(r)) {
 			continue
 		}
 		for _, v := range r.InputVersions {

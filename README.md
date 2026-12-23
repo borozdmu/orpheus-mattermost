@@ -22,6 +22,10 @@ workspace files. WebSocket and SSE events accelerate reconciliation; REST replay
 restores work after disconnects and restarts. When a protected workflow changes its access
 projection, replay skips missing posts from completed runs under the retired
 projection and continues processing the thread. Existing delivery receipts stay intact.
+On participant routes, a confirmed credential conflict remains terminal for
+the exact rejected post versions after a workflow update. The connector checks
+the original bot receipt and the input versions. New posts still go through
+normal admission. Configuration errors can be retried after a correction.
 
 The connector sends each rendered Mattermost post as a separate item in `messages`.
 Its [front matter](docs/CONFIGURATION.md#message-context) includes the author's
