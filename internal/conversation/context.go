@@ -485,6 +485,7 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 				e.Versions = slices.DeleteFunc(slices.Clone(e.Versions), func(v Version) bool { return !frozenPosts[v.ID] })
 				e.Request.Files = slices.Clone(e.Request.Files)
 				e.Request.PreviousIndex = ""
+				e.Request.PreviousBatch = ""
 				e.Request.DeliveredBatches = nil
 			}
 			seen := map[string]bool{}

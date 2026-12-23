@@ -11,11 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -159,7 +161,8 @@ func TestActiveAuthorFilteredBeforeFiles(t *testing.T) {
 		t.Fatal("excluded trigger did not remain pending")
 	}
 }
-func TestScopeChangeKeepsAdmittedSingleHumanFollowUp(t *testing.T) {
+func participantFollowUp(t *testing.T, update bool) (*Engine, *accessAPI, *accessSource, conversation.Key, config.Workflow) {
+	t.Helper()
 	e, a, mm, _, key, w := protectedFixture(t)
 	corporateDirectory(t)
 	w.Services = []string{"kord"}
@@ -182,12 +185,21 @@ func TestScopeChangeKeepsAdmittedSingleHumanFollowUp(t *testing.T) {
 	w.StartOnMention = new(true)
 	w.AutoContinueSingleHumanThreads = new(true)
 	e.Config.AutoContinueFrom = time.UnixMilli(1)
-	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+	initial := w
+	if update {
+		initial.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	}
+	if err := e.Thread(t.Context(), initial, key, mm.channel, true); err != nil {
 		t.Fatal(err)
 	}
 	completeAccessRun(a)
 	s := &a.snapshot.Sessions[0]
 	s.ExternalKey = key.External()
+	if update {
+		s.FileScriptRefresh = true
+		s.FileScriptAttempts = &[]api.FileScriptAttempt{}
+		s.Hooks = conversation.FileHooks{Before: sandbox.PreviousBeforeRunSHA256, ConnectorBefore: sandbox.PreviousBeforeRunSHA256, After: sandbox.PreviousAfterRunSHA256, TimeoutSeconds: w.HookTimeoutSeconds}
+	}
 	s.Services = slices.Clone(a.attempts[0].Workflow.Services)
 	r := &s.Runs[0]
 	r.FinalMessageID = "answer"
@@ -200,6 +212,113 @@ func TestScopeChangeKeepsAdmittedSingleHumanFollowUp(t *testing.T) {
 	mm.posts = append(mm.posts, mattermost.Post{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbb", UserID: e.Bot.ID, ChannelID: key.Channel, RootID: key.Root, Message: "Private prior answer", CreateAt: 2000, Props: map[string]json.RawMessage{delivery.Property: raw}})
 	const followUp = "ssssssssssssssssssssssssss"
 	appendAccessPost(mm, key, followUp, mm.audience[1], "add the formulas", 4000, currentFile)
+	return e, a, mm, key, w
+}
+
+func TestScriptScopeChangeRequiresCoreReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clean bool
+	}{
+		{"same process", true}, {"restart", true}, {"lost reply with receipt", true},
+		{"memory only", false}, {"old failed", false}, {"lost reply", false}, {"unknown reason", false},
+		{"pending", false}, {"sending", false}, {"confirmed", false}, {"foreign session", false},
+		{"foreign thread", false}, {"stale predecessor", false}, {"another anchor", false},
+		{"accepted post", false}, {"anchor missing from batch", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, a, mm, key, w := participantFollowUp(t, true)
+			s := &a.snapshot.Sessions[0]
+			prev := s.Latest().ID
+			a.failure = &orpheus.Error{Status: 409, Code: "service_scope_changed"}
+			if strings.HasPrefix(tc.name, "lost reply") {
+				a.failure = errors.New("response lost")
+			}
+			if err := e.Thread(t.Context(), w, key, mm.channel, true); err == nil || len(a.attempts) != 2 || len(a.submitted) != 1 {
+				t.Fatal("script update retried or accepted", err)
+			}
+			failed := a.attempts[1]
+			if failed.Session != s.ID || failed.Envelope.FileScripts == nil || len(failed.Envelope.Request.Files) != 2 || failed.Predecessor != prev {
+				t.Fatal("expected a file script change on the original session")
+			}
+			anchor := failed.Envelope.Anchor
+			claim := api.FileScriptAttempt{
+				RequestKey: uuid.MustParse(key.Operation(anchor, "run", s.ID, prev)),
+				Anchor:     anchor, TriggerPostIds: slices.Clone(failed.Envelope.TriggerIDs),
+				Status: api.FileScriptAttemptStatusFailed, Reason: new(api.FileScriptAttemptReasonServiceScopeChanged),
+			}
+			switch tc.name {
+			case "memory only", "old failed", "lost reply":
+				claim.Reason = nil
+			case "unknown reason":
+				claim.Reason = new(api.FileScriptAttemptReason("other"))
+			case "pending", "sending", "confirmed":
+				claim.Status = api.FileScriptAttemptStatus(tc.name)
+			case "foreign session":
+				claim.RequestKey = uuid.MustParse(key.Operation(anchor, "run", uuid.NewString(), prev))
+			case "foreign thread":
+				other := key
+				other.Root = strings.Repeat("z", 26)
+				claim.RequestKey = uuid.MustParse(other.Operation(anchor, "run", s.ID, prev))
+			case "stale predecessor":
+				claim.RequestKey = uuid.MustParse(key.Operation(anchor, "run", s.ID, uuid.NewString()))
+			case "another anchor":
+				claim.Anchor = strings.Repeat("j", 26)
+				claim.TriggerPostIds = append(claim.TriggerPostIds, claim.Anchor)
+			case "accepted post":
+				claim.TriggerPostIds = append(claim.TriggerPostIds, mm.posts[0].ID)
+			case "anchor missing from batch":
+				claim.TriggerPostIds = []string{strings.Repeat("j", 26)}
+			}
+			*s.FileScriptAttempts = []api.FileScriptAttempt{claim}
+			originalHistory := slices.Clone(s.Messages)
+			if tc.name != "same process" && tc.name != "memory only" {
+				e = &Engine{Config: e.Config, MM: e.MM, API: a, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
+			}
+			if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil || len(a.attempts) != 2 || len(a.submitted) != 1 {
+				t.Fatal("reserved input was replayed", err)
+			}
+			before := mm.reads
+			id, file := strings.Repeat("u", 26), strings.Repeat("n", 26)
+			appendAccessPost(mm, key, id, mm.audience[1], "independent follow-up", 8500, file)
+			if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil || len(a.attempts) != 3 || len(a.submitted) != 2 {
+				t.Fatal("independent input not submitted exactly once", err)
+			}
+			p := a.attempts[2]
+			env := p.Envelope
+			if mm.reads <= before || !slices.Equal(env.TriggerIDs, []string{id}) || env.Anchor != id ||
+				env.AccessContext.InvocationID != key.Invocation(id) || env.AccessContext.Assignment == nil || p.Predecessor != prev ||
+				!reflect.DeepEqual(env.AccessProof, failed.Envelope.AccessProof) || !reflect.DeepEqual(env.AccessContext.ScopeContext, failed.Envelope.AccessContext.ScopeContext) ||
+				!slices.Equal(p.Workflow.Services, failed.Workflow.Services) || len(p.Messages) != 1 ||
+				!strings.Contains(joinedInput(p.Messages), "independent follow-up") || strings.Contains(joinedInput(p.Messages), "add the formulas") {
+				t.Fatal("lost authority or mixed inputs")
+			}
+			if files := env.Request.Files; len(files) != 2 || files[0].FileID != file || files[1].FileID != mm.posts[0].FileIDs[0] {
+				t.Fatal("expected fresh and delivered files only")
+			}
+			if !tc.clean {
+				if p.Session != s.ID || env.FileScripts == nil {
+					t.Fatal("unconfirmed scope change moved a request")
+				}
+				return
+			}
+			if p.Session != "" || p.Run != "" || env.FileScripts != nil || env.Request.PreviousIndex != "" || env.Request.PreviousBatch != "" ||
+				len(env.Request.DeliveredBatches) != 0 || env.ContextStart == nil || env.ContextStart.PostID != id || len(a.snapshot.Sessions) != 2 {
+				t.Fatal("independent input reused the incompatible session")
+			}
+			if old := a.snapshot.Sessions[0]; len(old.Runs) != 1 || old.Latest().ID != prev ||
+				!reflect.DeepEqual(old.Messages, originalHistory) || !reflect.DeepEqual(*old.FileScriptAttempts, []api.FileScriptAttempt{claim}) {
+				t.Fatal("old history, run or claim changed")
+			}
+		})
+	}
+}
+
+func TestScopeChangeKeepsAdmittedSingleHumanFollowUp(t *testing.T) {
+	e, a, mm, key, w := participantFollowUp(t, false)
+	r := a.snapshot.Sessions[0].Latest()
+	last := mm.posts[len(mm.posts)-1]
+	priorFile, currentFile, followUp := mm.posts[0].FileIDs[0], last.FileIDs[0], last.ID
 	a.failure = &orpheus.Error{Status: 409, Code: "service_scope_changed"}
 	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
 		t.Fatal(err)

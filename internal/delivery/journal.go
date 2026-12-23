@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -120,6 +121,113 @@ func (p *Publisher) preflightFailure(ctx context.Context, r Receipt, cause error
 	}
 	_, _ = p.transition(ctx, r, uuid.New(), action, "")
 	return cause
+}
+
+// A repair is a separate post with its own Core attempt and reply ID.
+func (p *Publisher) localReceipt(key Receipt) (mattermost.Post, Receipt, error) {
+	var found mattermost.Post
+	var receipt Receipt
+	for _, post := range p.Posts {
+		r, ok := p.receipt(post)
+		if !ok || !sameKey(r, key) {
+			continue
+		}
+		if found.ID != "" || !config.ValidID(post.ID) || r.Parts < 1 || r.Hash != attachments.Hash([]byte(post.Message)) {
+			return mattermost.Post{}, Receipt{}, ErrConflict
+		}
+		found, receipt = post, r
+	}
+	if p.Journal != nil {
+		prior, ok := p.prior(key)
+		if found.ID == "" {
+			if ok && prior.Status != "failed" {
+				return mattermost.Post{}, Receipt{}, ErrUnconfirmed
+			}
+			return mattermost.Post{}, Receipt{}, nil
+		}
+		if !ok || prior.Parts != receipt.Parts || prior.Part != receipt.Part {
+			return mattermost.Post{}, Receipt{}, ErrUnconfirmed
+		}
+		if prior.Status == "sending" || prior.Status == "uncertain" {
+			// Publish can settle a visible unconfirmed attempt without a new POST.
+			return mattermost.Post{}, Receipt{}, nil
+		}
+		if prior.Status != "confirmed" || prior.ReplyID == nil || *prior.ReplyID != found.ID {
+			return mattermost.Post{}, Receipt{}, ErrUnconfirmed
+		}
+	}
+	return found, receipt, nil
+}
+
+// ValidOriginalFile checks metadata shared by upload and receipt lookups.
+// Mattermost may omit channel_id, in which case the post still binds it.
+func ValidOriginalFile(info mattermost.FileInfo, channel string) bool {
+	return config.ValidID(info.ID) && (info.ChannelID == "" || info.ChannelID == channel) &&
+		(info.DeleteAt == nil || *info.DeleteAt == 0)
+}
+
+func (p *Publisher) localFileLinked(ctx context.Context, post mattermost.Post, id string) (bool, error) {
+	if !slices.Contains(post.FileIDs, id) {
+		return false, nil
+	}
+	info, err := p.MM.File(ctx, id)
+	if err != nil || info.ID != id || info.PostID != post.ID || !ValidOriginalFile(info, p.Key.Channel) {
+		return false, ErrUnconfirmed
+	}
+	return true, nil
+}
+
+// ConfirmedLocalFiles binds each original to a distinct live attachment on
+// the answer or its own repair. An unrelated post cannot complete the set.
+func (p *Publisher) ConfirmedLocalFiles(ctx context.Context, sid, rid, mid string) ([]attachments.Artifact, error) {
+	if mid == "" {
+		mid = "attachments_only"
+	}
+	key := Receipt{Source: p.Key.Source, Workflow: p.Key.Workflow, SessionID: sid, RunID: rid, MessageID: mid}
+	post, answer, err := p.localReceipt(key)
+	if err == nil && post.ID == "" && p.Journal == nil {
+		// A legacy thread read can briefly omit a committed post. Recheck
+		// before requesting the originals or issuing any upload.
+		fresh := *p
+		if err := fresh.Refresh(ctx); err != nil {
+			return nil, ErrUnconfirmed
+		}
+		post, answer, err = fresh.localReceipt(key)
+		if post.ID != "" {
+			p.Posts = fresh.Posts
+		}
+	}
+	if err != nil || post.ID == "" {
+		return nil, err
+	}
+	files := slices.Clone(answer.Attachments)
+	seen := make(map[string]bool, len(files))
+	for i, file := range files {
+		linked, err := p.localFileLinked(ctx, post, file.FileID)
+		if err != nil {
+			return nil, err
+		}
+		if !linked {
+			key.MessageID = "attachment_repair:" + mid + ":" + file.ArtifactID
+			repair, receipt, err := p.localReceipt(key)
+			if err != nil || repair.ID == "" {
+				return nil, err
+			}
+			if receipt.Parts != 1 || !sameArtifacts(receipt.Attachments, files[i:i+1]) {
+				return nil, ErrConflict
+			}
+			file = receipt.Attachments[0]
+			if ok, err := p.localFileLinked(ctx, repair, file.FileID); err != nil || !ok {
+				return nil, err
+			}
+			files[i] = file
+		}
+		if seen[file.FileID] {
+			return nil, ErrConflict
+		}
+		seen[file.FileID] = true
+	}
+	return files, nil
 }
 
 // Local files are uploaded before Publish. Respect the same first-part

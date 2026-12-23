@@ -3,6 +3,7 @@ package attachments
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -37,8 +38,18 @@ type Request struct {
 	Files            []InputFile  `json:"files"`
 	Limits           config.Files `json:"limits"`
 	PreviousIndex    string       `json:"previous_index,omitempty"`
+	PreviousBatch    string       `json:"previous_batch,omitempty"`
 	DeliveredBatches []string     `json:"delivered_batches,omitempty"`
 }
+
+// BatchRef binds a batch and its preceding links to the request accepted by
+// Core. The reference fits in the space of the old manifest path.
+func (r Request) BatchRef() string {
+	raw, _ := json.Marshal(r)
+	sum := sha256.Sum256(raw)
+	return r.AnchorID + ":" + base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
 type Manifest struct {
 	Schema      int         `json:"schema"`
 	SourceID    string      `json:"source_id"`

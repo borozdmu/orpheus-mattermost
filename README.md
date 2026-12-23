@@ -12,7 +12,9 @@
 A Go connector for Mattermost. It requires Orpheus `v0.6.0` or newer.
 It routes thread messages,
 prepares conversation context and attachments, delivers clarifications to running
-agents, and publishes progress, answers, and output files.
+agents, and publishes progress, answers, and output files. For local original
+documents, the receiver [confirms delivery](docs/FILES.md#original-document-receipts)
+only after checking the published post and every attached file.
 
 The connector has no local database: Orpheus records accepted inputs and execution
 history, Mattermost stores source posts and delivery receipts, and AgentBox keeps
@@ -100,6 +102,17 @@ model access. See [voice configuration](docs/CONFIGURATION.md#voice-input).
 The application does not read `.env` itself; Docker
 Compose supplies it. See [configuration](docs/CONFIGURATION.md) and the
 [sandbox file protocol](docs/FILES.md).
+
+Before a new run, the file hook checks the input history against the
+requests accepted by Orpheus. It reports unavailable files and unverified
+batches in `current-run.json` and keeps verified input available. Recovery
+does not download an attachment or send a message.
+
+An [approved file script update](docs/FILES.md#updating-file-scripts)
+keeps the existing session and workspace. Deploy Core with the approved
+transition and the submission journal first. The next eligible task applies
+it during admission. The receiver checks the journal across restarts before
+selecting any input for that thread.
 
 Suggested workflow text:
 
@@ -428,10 +441,14 @@ and the invocation ID. An edited, deleted, automated or file-bearing root
 cannot be restored this way. Preserve attachments in the source and verify
 their separate access policy. Never automatically resubmit previous jobs.
 
-If the core reports a changed data scope, the connector rebuilds a clean
-session from the selected posts. A follow-up already admitted under the
-single-author rule keeps its place without another mention. The connector
-checks the audience and available tools again. See [protected sessions](docs/CONFIGURATION.md).
+If Core reports a changed data scope on an ordinary continuation, the
+connector starts a clean session from the selected posts. A follow-up
+admitted under the single-author rule keeps its place without another mention.
+During a [file script update](docs/FILES.md#updating-file-scripts), Core
+reserves those posts against replay. A confirmed scope change in that
+reservation lets the next independent participant request start clean,
+including after a restart. The connector checks the audience and available
+tools again. See [protected sessions](docs/CONFIGURATION.md).
 
 For a workflow with `retry_thread_access: true`, an explicit 403
 `service_access_denied` on a new run in a previously accepted thread

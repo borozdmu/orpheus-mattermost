@@ -443,8 +443,9 @@ unaddressed side comments out of the new input. The history file policy checks
 previously delivered attachments at this point, with current files first.
 An existing session retains its history boundary and file index.
 
-Only `409 service_scope_changed` rotates a reusable protected session. The new
-session keeps the invocation, but rebuilds only the frozen triggering posts.
+On an ordinary continuation, only `409 service_scope_changed` rotates a
+reusable protected session after a refusal. The new session keeps the
+invocation and rebuilds only the frozen triggering posts.
 This includes a follow-up that the sole human author sent after the first
 answer. The connector checks the original channel, thread and post IDs.
 It reconfirms the audience and checks the tools before submission. For an
@@ -459,6 +460,12 @@ reading files, even if the boundary post has been deleted. Linked-thread
 expansion is disabled. Rejected clarifications from a finished run are not
 transferred automatically for protected workflows; a new mention is required.
 Delivery, outbox, external thread keys and the stock queue remain unchanged.
+
+A [file script update](FILES.md#updating-file-scripts) reserves the original
+posts permanently. After a confirmed scope change, the next independent
+participant request gets its own invocation and a clean history boundary.
+The history file policy still checks previously delivered files. The
+previous session retains its history and file index.
 
 When `channel_only: true` is set in the access binding, the connector requires
 a fixed peer, an empty service list and no harness environment or bot triggers.

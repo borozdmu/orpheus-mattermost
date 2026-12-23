@@ -71,6 +71,9 @@ func (k Key) Invocation(anchor string) uuid.UUID {
 }
 
 type Envelope struct {
+	// FileScripts belongs to this outgoing CreateRun only. Never accept it
+	// from message metadata or include executable code in history.
+	FileScripts    *api.FileScripts `json:"-"`
 	Report         *reportjob.Stage `json:"report_job,omitzero"`
 	ConnectorInput bool             `json:"connector_input,omitzero"`
 	LocalFiles     bool             `json:"local_files,omitzero"`
@@ -164,7 +167,20 @@ func (r Run) Terminal() bool {
 	return r.Status == "completed" || r.Status == "failed" || r.Status == "cancelled"
 }
 
+// FileHooks keeps only fingerprints of the commands returned by Core. The
+// before-run command may include service installers owned by Core.
+type FileHooks struct {
+	Before, After   string
+	ConnectorBefore string
+	TimeoutSeconds  int
+	Other           bool
+}
+
 type Session struct {
+	// A missing journal is different from a supported, empty journal.
+	FileScriptAttempts *[]api.FileScriptAttempt
+	FileScriptRefresh  bool
+	Hooks              FileHooks
 	// Services are the immutable service codes accepted by Core for this session.
 	Services []string
 	Profile  string
@@ -182,7 +198,8 @@ type Session struct {
 	Workspace         string
 	TotalTokens       int64
 	MaxTokens         int64
-	Revision          string
+	Revision          string // first accepted input, including after a file script change
+	LastRunRevision   string // latest run's initial input, never a clarification
 	Runs              []Run
 	Messages          []Message
 }
