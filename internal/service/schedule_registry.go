@@ -9,16 +9,19 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 )
 
@@ -33,11 +36,24 @@ type occurrenceRegistry struct {
 }
 
 func registryFile(dir, name string) ([]byte, error) {
+	return boundedRegistryFile(dir, name, 8192)
+}
+
+func boundedRegistryFile(dir, name string, maximum int64) ([]byte, error) {
 	d, err := os.Lstat(dir)
 	if err != nil || !d.IsDir() || d.Sys().(*syscall.Stat_t).Uid != 0 || d.Mode().Perm()&0022 != 0 {
 		return nil, errScheduleUnconfirmed
 	}
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, errScheduleUnconfirmed
+	}
+	defer func() { _ = root.Close() }()
+	pinned, err := root.Stat(".")
+	if err != nil || !os.SameFile(d, pinned) {
+		return nil, errScheduleUnconfirmed
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, errScheduleUnconfirmed
 	}
@@ -46,16 +62,39 @@ func registryFile(dir, name string) ([]byte, error) {
 	if err != nil || !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Uid != 0 || st.Mode().Perm()&0027 != 0 || st.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return nil, errScheduleUnconfirmed
 	}
-	b, err := io.ReadAll(io.LimitReader(f, 8193))
-	if err != nil || len(b) > 8192 {
+	b, err := io.ReadAll(io.LimitReader(f, maximum+1))
+	if err != nil || int64(len(b)) > maximum || int64(len(b)) != st.Size() {
+		return nil, errScheduleUnconfirmed
+	}
+	current, err := root.Lstat(name)
+	if err != nil || !os.SameFile(st, current) || st.Mode() != current.Mode() || current.Size() != st.Size() ||
+		current.Sys().(*syscall.Stat_t).Nlink != 1 || !current.ModTime().Equal(st.ModTime()) {
+		return nil, errScheduleUnconfirmed
+	}
+	again, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(d, again) || again.Mode().Perm()&0022 != 0 {
 		return nil, errScheduleUnconfirmed
 	}
 	return b, nil
 }
 
 func (v occurrenceRegistry) approved(r *http.Request) (registeredOccurrence, error) {
+	return v.lookup(r, false)
+}
+
+func (v occurrenceRegistry) callerCurrent() bool {
+	token, err := registryFile(v.path, "caller.key")
+	return err == nil && subtle.ConstantTimeCompare([]byte(strings.TrimSuffix(string(token), "\n")), []byte(v.token)) == 1
+}
+
+func (p registeredOccurrence) stillPublished(path string) bool {
+	current, err := readOccurrence(path, p.Schedule, p.Occurrence)
+	return err == nil && reflect.DeepEqual(current, p) && p.current(time.Now())
+}
+
+func (v occurrenceRegistry) lookup(r *http.Request, final bool) (registeredOccurrence, error) {
 	var empty registeredOccurrence
-	if r.Method != http.MethodPost || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+v.token)) != 1 || r.URL.RawQuery != "" || r.ContentLength != 0 {
+	if r.Method != http.MethodPost || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+v.token)) != 1 || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.ForceQuery || len(r.TransferEncoding) != 0 || len(r.Header.Values("Content-Encoding")) != 0 || (!final && r.ContentLength != 0) || (final && (r.ContentLength <= 0 || r.ContentLength > agentcontract.MaxScheduledEnvelopeBytes)) {
 		return empty, errScheduleUnconfirmed
 	}
 	s, err := uuid.Parse(r.PathValue("schedule"))
@@ -66,15 +105,61 @@ func (v occurrenceRegistry) approved(r *http.Request) (registeredOccurrence, err
 	if err != nil || o == uuid.Nil || o.String() != r.PathValue("occurrence") {
 		return empty, errScheduleUnconfirmed
 	}
-	raw, err := registryFile(v.path, s.String()+".json")
-	if err != nil {
+	if !v.callerCurrent() {
 		return empty, errScheduleUnconfirmed
 	}
+	return readOccurrence(v.path, s, o)
+}
+
+func readOccurrence(path string, s, o uuid.UUID) (registeredOccurrence, error) {
+	const maxRecord = 6*agentcontract.MaxScheduledBriefBytes + 128*1024 // Space JSON envelope including escapes.
+	raw, err := boundedRegistryFile(path, s.String()+".json", maxRecord)
+	if err != nil {
+		return registeredOccurrence{}, errScheduleUnconfirmed
+	}
+	return decodeOccurrence(raw, s, o)
+}
+
+func decodeOccurrence(raw []byte, s, o uuid.UUID) (registeredOccurrence, error) {
 	var p registeredOccurrence
-	if json.Unmarshal(raw, &p) != nil || p.Schedule != s || p.Occurrence != o || o == s {
-		return empty, errScheduleUnconfirmed
+	if jsonv2.Unmarshal(raw, &p, jsonv2.RejectUnknownMembers(true)) != nil || p.Schedule != s || p.Occurrence != o || s == o || s == uuid.Nil || o == uuid.Nil {
+		return registeredOccurrence{}, errScheduleUnconfirmed
+	}
+	if p.participants() {
+		fields, ok := exactFields(raw, "Schedule", "Occurrence", "Source", "Agent", "Actor", "Principal", "Slot", "Text", "Chat",
+			"WorkspaceID", "RenderedPrefix", "AuthorizedAt", "ValidUntil", "root_id", "audience_mode", "DispatchKey", "CoreLaunch")
+		if !ok || !occurrenceSource.MatchString(p.Source) || !config.ValidID(p.Chat) || !config.ValidID(p.Actor) ||
+			!config.ValidID(p.RootID) || p.WorkspaceID == uuid.Nil || p.DispatchKey == uuid.Nil || !p.validLaunch() ||
+			p.Slot.IsZero() || p.AuthorizedAt.Before(p.Slot) || !p.ValidUntil.After(p.AuthorizedAt) || p.ValidUntil.After(p.AuthorizedAt.Add(5*time.Minute)) {
+			return registeredOccurrence{}, errScheduleUnconfirmed
+		}
+		launch, ok := exactFields(fields["CoreLaunch"], "operator", "profile", "model", "template", "context_sha256", "metadata_sha256")
+		if !ok {
+			return registeredOccurrence{}, errScheduleUnconfirmed
+		}
+		// Only the six operator fields come from Box. The receiver binds
+		// the invocation, workspace and signed assignment itself.
+		if _, ok := exactFields(launch["operator"], "key_id", "instance_id", "generation_id", "deployment_id", "operator_binding_id", "policy_agent"); !ok {
+			return registeredOccurrence{}, errScheduleUnconfirmed
+		}
+	} else if len(raw) > 8192 || p.AudienceMode != "" || p.CoreLaunch != nil || p.RootID != "" || p.WorkspaceID != uuid.Nil ||
+		p.DispatchKey != uuid.Nil || !p.AuthorizedAt.IsZero() || !p.ValidUntil.IsZero() || p.RenderedPrefix != "" {
+		return registeredOccurrence{}, errScheduleUnconfirmed
 	}
 	return p, nil
+}
+
+func (p registeredOccurrence) matches(a agentcontract.Assignment, now time.Time) bool {
+	if !p.current(now) || a.Delivery.Source != p.Source || a.Delivery.Connector != "mattermost" || a.Delivery.Chat != p.Chat ||
+		a.Delivery.Thread != "space-schedule:"+p.Schedule.String() || a.Delivery.Message != "space-occurrence:"+p.Occurrence.String() ||
+		a.InvocationID != p.Occurrence || a.Agent != p.Agent || a.Author.ID != p.Actor || a.Author.PrincipalID != p.Principal || a.Author.BotID != "" {
+		return false
+	}
+	if p.participants() {
+		return a.ScheduledText != nil && *a.ScheduledText == p.marker() && a.ContinuousRun && a.Text == p.RenderedPrefix+p.Text &&
+			!a.Confirmation.ObservedAt.Before(p.AuthorizedAt) && strings.HasSuffix(a.Confirmation.Revision, p.launchSuffix())
+	}
+	return a.ScheduledText == nil && p.Revision == a.Confirmation.Revision && p.Text == a.Text
 }
 
 // scheduleHandler is nil when the operator did not mount the registry.
@@ -90,7 +175,22 @@ func scheduleHandler(lookup func(string) *Engine) (http.Handler, error) {
 	if len(token) < 32 || len(token) > 128 || strings.ContainsAny(token, " \r\n\t") {
 		return nil, errScheduleUnconfirmed
 	}
-	return privateScheduleHandler(occurrenceRegistry{scheduleRegistryDir, token}.approved, lookup), nil
+	registry := occurrenceRegistry{scheduleRegistryDir, token}
+	witness := privateScheduleHandler(registry, lookup)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/assignment-request") {
+			witness.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		response, err := registry.proof(r, lookup)
+		if err != nil {
+			http.Error(w, "schedule unconfirmed", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}), nil
 }
 
 // A scheduled confirmation also expires when its registration is removed or
@@ -108,12 +208,8 @@ func currentSchedule(a agentcontract.Assignment, source string, now time.Time) b
 	if err != nil || a.Delivery.Message != prefix+o.String() || a.InvocationID != o {
 		return false
 	}
-	raw, err := registryFile(scheduleRegistryDir, s.String()+".json")
-	if err != nil {
-		return false
-	}
-	var p registeredOccurrence
-	return json.Unmarshal(raw, &p) == nil && p.Schedule == s && p.Occurrence == o && p.Source == source && p.Chat == a.Delivery.Chat && p.Agent == a.Agent && p.Actor == a.Author.ID && p.Principal == a.Author.PrincipalID && p.Revision == a.Confirmation.Revision && p.Text == a.Text && !now.Before(p.Slot) && now.Before(p.Slot.Add(5*time.Minute))
+	p, err := readOccurrence(scheduleRegistryDir, s, o)
+	return err == nil && p.Source == source && p.matches(a, now)
 }
 
 // Core confirms a scheduled assignment without a probe header. Derive the
@@ -138,4 +234,27 @@ func scheduleTrace(ctx context.Context, thread, message string) context.Context 
 		return ctx
 	}
 	return context.WithValue(ctx, directoryProbeKey{}, occurrenceTrace(o))
+}
+
+// The Core verification key lives outside the Space publication directory.
+// A schedule registrar cannot choose a key, source or workspace through HTTP.
+var occurrenceSource = regexp.MustCompile("^[0-9a-f]{32}$")
+var occurrenceID = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+
+func enrollOccurrence(ctx context.Context, hint agentcontract.OccurrenceWitnessProof) (agentcontract.OccurrenceWitnessConfig, error) {
+	var denied agentcontract.OccurrenceWitnessConfig
+	sid, e1 := uuid.Parse(hint.ScheduleID)
+	oid, e2 := uuid.Parse(hint.OccurrenceID)
+	if e1 != nil || e2 != nil || !occurrenceID.MatchString(hint.KeyID) {
+		return denied, errScheduleUnconfirmed
+	}
+	p, err := readOccurrence(scheduleRegistryDir, sid, oid)
+	if err != nil || !p.participants() || !p.current(time.Now()) || !occurrenceSource.MatchString(p.Source) {
+		return denied, errScheduleUnconfirmed
+	}
+	key, err := registryFile(addressDirectory, p.Source+"."+p.WorkspaceID.String()+"."+hint.KeyID+".witness.key")
+	if err != nil || len(key) != 32 || string(key) == os.Getenv("ORPHEUS_AUDIENCE_SECRET") || ctx.Err() != nil {
+		return denied, errScheduleUnconfirmed
+	}
+	return agentcontract.OccurrenceWitnessConfig{Source: p.Source, WorkspaceID: p.WorkspaceID.String(), KeyID: hint.KeyID, Key: [32]byte(key)}, nil
 }
