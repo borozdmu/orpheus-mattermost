@@ -467,7 +467,12 @@ may use `@bot /model` or send `/model` in a direct message. The receiver
 checks the entire current audience before showing or changing a selection.
 The catalog hides GPT versions below 6.0 and includes other model families. An explicit selection must match a configured profile and effort for this agent. The choice applies to the next task in the channel, including existing threads. A running task keeps its model.
 
-Если ядро отклонит несовместимую модель до запуска, бот предложит выбрать другую через `/model` и отправить вопрос заново. Предыдущие вложения сохраняются. Приёмник сам вопрос не повторяет.
+If Core rejects an incompatible selection, the bot asks the user to choose
+another model with `/model` and send a fresh request. Attachments stay intact.
+After a restart, the receiver reconciles Core's `model_refusals` with the
+original post versions and delivery receipts. Only a missing notice can be
+retried. A new question remains eligible. Before rolling back, check that
+the receiver and Core can still reconcile any outstanding refusals.
 
 ### История при объединении сценариев
 

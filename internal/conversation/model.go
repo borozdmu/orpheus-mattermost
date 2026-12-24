@@ -60,6 +60,11 @@ type Render struct {
 	MaxChars   int  `json:"max_chars"`
 	Commentary bool `json:"commentary"`
 }
+
+func NewRender(w config.Workflow) Render {
+	return Render{renderVersion, w.MaxPostChars, w.SendCommentary != nil && *w.SendCommentary}
+}
+
 type ContextStart struct {
 	CreatedAt int64  `json:"created_at"`
 	PostID    string `json:"post_id"`
@@ -182,6 +187,7 @@ type FileHooks struct {
 type Session struct {
 	// A missing journal is different from a supported, empty journal.
 	FileScriptAttempts *[]api.FileScriptAttempt
+	ModelRefusals      *[]api.ModelRefusal
 	FileScriptRefresh  bool
 	Hooks              FileHooks
 	// Services are the immutable service codes accepted by Core for this session.

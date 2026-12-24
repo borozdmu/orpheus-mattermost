@@ -662,7 +662,7 @@ func (e *Engine) Thread(ctx context.Context, w config.Workflow, key conversation
 	return e.reconcile(ctx, w, key, channel, inScope, snapshot)
 }
 
-func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversation.Key, channel mattermost.Channel, inScope bool, snapshot conversation.Snapshot) error {
+func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversation.Key, channel mattermost.Channel, inScope bool, snapshot conversation.Snapshot) (result error) {
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
@@ -756,6 +756,15 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		return nil
 	}
 	held := reservedScriptPosts(snapshot)
+	refused, noticeErr := e.recoverModelRefusals(ctx, w, p, snapshot)
+	if noticeErr != nil {
+		// Keep the notice retryable without blocking independent input.
+		defer func() {
+			if result == nil {
+				result = noticeErr
+			}
+		}()
+	}
 	if frozen, ok := e.get(key); ok {
 		if frozen.reportParent != nil {
 			for _, s := range snapshot.Sessions {
@@ -776,6 +785,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		switch {
 		case accepted(frozen, snapshot):
+			e.clear(key)
+		case slices.ContainsFunc(frozen.Envelope.Versions, func(v conversation.Version) bool {
+			return refused[v] && slices.Contains(frozen.Envelope.TriggerIDs, v.ID)
+		}):
+			// A refused version may still be frozen after a lost Core reply.
+			// Rebuild the remaining input from the current thread below.
 			e.clear(key)
 		case frozen.terminalRejection != "":
 			// Core already refused this input. Resume only the notice, even
@@ -891,7 +906,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
-		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username)
+		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
+			len(refused) != 0 && refused[conversation.PostVersion(post)]
 	})
 	posts, err = e.modelCommands(ctx, w, channel, p, posts)
 	if err != nil || len(posts) == 0 {
@@ -1535,7 +1551,9 @@ var terminalRejections = []string{"service_credentials_conflict", "incompatible_
 
 func rejectionText(code string) string {
 	if code == "incompatible_model_profile" {
-		return "Выбранная модель несовместима с этим разговором. Задание не запущено. Выберите другую модель через /model и отправьте запрос заново. В канале перед командой упомяните бота."
+		// A single part at the minimum supported post size keeps the notice
+		// identity stable across restarts with a different size limit.
+		return "Модель не подходит. Смените её через /model и повторите вопрос."
 	}
 	return "Orpheus rejected the request: " + code + ". Check the request or configuration."
 }
@@ -1545,13 +1563,15 @@ func rejectionID(anchor, revision, reason, inputHash string) string {
 }
 
 func (e *Engine) reject(ctx context.Context, p *delivery.Publisher, env conversation.Envelope, messages []conversation.InputMessage, reason string) error {
+	return e.rejectWithHash(ctx, p, env, attachments.Hash([]byte(joinedInput(messages))), reason)
+}
+
+func (e *Engine) rejectWithHash(ctx context.Context, p *delivery.Publisher, env conversation.Envelope, inputHash, reason string) error {
 	trace := e.trace(p.Key, env.TriggerIDs...)
 	trace.log("route", "denied", "input_rejected")
 	prior := p.Observe
 	p.Observe = trace.observe
 	defer func() { p.Observe = prior }()
-	text := joinedInput(messages)
-	inputHash := attachments.Hash([]byte(text))
 	// Each configuration attempt owns its receipt, including a different rejection.
 	identity := rejectionID(env.Anchor, env.Revision, reason, inputHash)
 	parts := delivery.Parts(p.Key, "", identity, "input_rejected", reason, env.Render, nil)

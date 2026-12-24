@@ -129,6 +129,7 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 			hooks.ConnectorBefore = ptr(s.FileScriptBeforeRunSha256)
 			result = append(result, conversation.Session{
 				FileScriptAttempts: s.FileScriptAttempts,
+				ModelRefusals:      s.ModelRefusals,
 				FileScriptRefresh:  s.FileScriptRefresh, Hooks: hooks,
 				Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(),
 				Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(),

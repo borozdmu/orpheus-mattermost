@@ -7,9 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	api "github.com/orpheus-agents/orpheus/client"
 
+	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 )
@@ -390,6 +393,208 @@ func testModelNoticeFailures(t *testing.T, agent string) {
 	}
 }
 
+func modelRefusalFor(t *testing.T, attempt pending) api.ModelRefusal {
+	t.Helper()
+	env := attempt.Envelope
+	refusal := api.ModelRefusal{
+		RequestKey: uuid.MustParse(env.Key().Operation(env.Anchor, "run", attempt.Session, attempt.Predecessor)),
+		Anchor:     env.Anchor, Revision: env.Revision, InputHash: attachments.Hash([]byte(joinedInput(attempt.Messages))),
+	}
+	for _, id := range env.TriggerIDs {
+		i := slices.IndexFunc(env.Versions, func(v conversation.Version) bool { return v.ID == id })
+		if i < 0 {
+			t.Fatal("missing trigger version")
+		}
+		v := env.Versions[i]
+		refusal.Versions = append(refusal.Versions, api.RefusedVersion{ID: id, EditAt: v.EditedAt, Sha256: v.Hash})
+	}
+	return refusal
+}
+
+func TestIncompatibleModelProcessLoss(t *testing.T) {
+	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist"} {
+		for _, scenario := range []string{"no receipt", "file update", "lost reply", "deleted sandbox", "changed revision", "changed post size"} {
+			t.Run(agent+"/"+scenario, func(t *testing.T) {
+				update := scenario == "file update"
+				e, core, mm, key, w := participantFollowUpFor(t, update, agent)
+				w.ParticipantModels = true
+				if scenario == "changed post size" {
+					w.MaxPostChars = 64
+				}
+				source := withSelectedModel(mm, w.Profile)
+				e.MM = missingModelNotice{source, core, scenario}
+				core.failure = &orpheus.Error{Status: 422, Code: "incompatible_model_profile"}
+				poll := func() error { return e.Thread(t.Context(), w, key, mm.channel, true) }
+				if err := poll(); err == nil || len(core.attempts) != 2 || len(core.submitted) != 1 {
+					t.Fatal("expected a model refusal and an unconfirmed notice", err)
+				}
+				first := core.attempts[1]
+				env := first.Envelope
+				s := &core.snapshot.Sessions[0]
+				if first.Session != s.ID || env.ModelProfile == nil || *env.ModelProfile != w.Profile+"--new" ||
+					(env.FileScripts != nil) != update || len(env.Request.Files) != 2 {
+					t.Fatal("unexpected initial model change or file selection")
+				}
+				refusal := modelRefusalFor(t, first)
+				s.ModelRefusals = &[]api.ModelRefusal{refusal}
+				if update {
+					*s.FileScriptAttempts = []api.FileScriptAttempt{{
+						RequestKey: refusal.RequestKey, Anchor: env.Anchor,
+						TriggerPostIds: slices.Clone(env.TriggerIDs), Status: api.FileScriptAttemptStatusFailed,
+					}}
+				}
+				if scenario == "deleted sandbox" {
+					s.SandboxState = "deleted"
+				}
+				if scenario == "changed revision" {
+					w.EffectiveRevision += "-new"
+				}
+				id := rejectionID(env.Anchor, env.Revision, rejectionText("incompatible_model_profile"), refusal.InputHash)
+				confirmed := func() bool {
+					p := delivery.Publisher{Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+					return p.CompleteNotice("input_rejected", id) && p.Rejected(func(r delivery.Receipt) bool {
+						return r.RunID == id && r.InputHash == refusal.InputHash && r.Revision == env.Revision
+					})[env.Anchor]
+				}
+				if confirmed() != (scenario == "lost reply") {
+					t.Fatal("unexpected notice persistence before restart")
+				}
+				// Drop all receiver state. The journal and the original Mattermost
+				// posts must settle this input before any new admission.
+				before := mm.calls
+				want := 1
+				if scenario == "lost reply" {
+					want = 0
+				} else if scenario == "changed post size" {
+					parts := delivery.Split(rejectionText("incompatible_model_profile"), w.MaxPostChars)
+					if len(parts) != 1 {
+						t.Fatal("model refusal must fit in one post even at the smallest supported size")
+					}
+					w.MaxPostChars = 12000
+				}
+				e = &Engine{Config: e.Config, MM: source, API: core, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
+				for range 2 {
+					if err := poll(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(core.attempts) != 2 || len(core.submitted) != 1 || !confirmed() || mm.calls-before != want {
+					t.Fatalf("repeated Submit calls=%d, new runs=%d, new posts=%d, confirmed=%t", len(core.attempts)-2, len(core.submitted)-1, mm.calls-before, confirmed())
+				}
+				next, file := strings.Repeat("n", 26), strings.Repeat("v", 26)
+				appendAccessPost(mm, key, next, mm.audience[1], "@orpheus independent", 6000, file)
+				if err := poll(); err != nil || len(core.attempts) != 3 || len(core.submitted) != 2 {
+					t.Fatal("independent question blocked", err)
+				}
+				got := core.submitted[1].Envelope
+				if !slices.Equal(got.TriggerIDs, []string{next}) || got.AccessContext == nil || got.AccessContext.Assignment == nil ||
+					got.AccessContext.InvocationID == env.AccessContext.InvocationID || len(got.Request.Files) == 0 || got.Request.Files[0].FileID != file {
+					t.Fatal("wrong input, attachment or protected assignment")
+				}
+			})
+		}
+	}
+}
+
+func TestIncompatibleModelRefusalBinding(t *testing.T) {
+	e, core, mm, key, w := participantFollowUp(t, false)
+	v := conversation.PostVersion(mm.posts[len(mm.posts)-1])
+	w.ParticipantModels = true
+	e.MM = withSelectedModel(mm, w.Profile)
+	core.failure = errors.New("lost Core reply")
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err == nil || len(core.attempts) != 2 {
+		t.Fatal("expected an unconfirmed submission", err)
+	}
+	s := core.snapshot.Sessions[0]
+	s.SandboxState = "deleted"
+	refusal := modelRefusalFor(t, core.attempts[1])
+	s.ModelRefusals = &[]api.ModelRefusal{refusal}
+	p := delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	snapshot := conversation.Snapshot{Sessions: []conversation.Session{s, {ID: uuid.NewString(), ExternalKey: key.External()}}}
+	before := mm.calls
+	foreign := key
+	foreign.Root = strings.Repeat("x", 26)
+	snapshot.Sessions[0].ExternalKey = foreign.External()
+	if refused, err := e.recoverModelRefusals(t.Context(), w, &p, snapshot); err != nil || len(refused) != 0 || mm.calls != before {
+		t.Fatal("foreign thread consumed input", err)
+	}
+	snapshot.Sessions[0].ExternalKey = key.External()
+	(*s.ModelRefusals)[0].RequestKey = uuid.New()
+	if refused, err := e.recoverModelRefusals(t.Context(), w, &p, snapshot); err != nil || len(refused) != 0 || mm.calls != before {
+		t.Fatal("foreign request consumed input", err)
+	}
+	(*s.ModelRefusals)[0] = refusal
+	if refused, err := e.recoverModelRefusals(t.Context(), w, &p, snapshot); err != nil || !refused[v] || mm.calls != before+1 {
+		t.Fatal("refusal lost with the earlier sandbox", err)
+	}
+}
+
+func TestIncompatibleModelLostCoreReplyBeforeBatchEdit(t *testing.T) {
+	e, core, mm, key, w := participantFollowUp(t, false)
+	w.ParticipantModels = true
+	e.MM = withSelectedModel(mm, w.Profile)
+	original := mm.posts[len(mm.posts)-1]
+	second := strings.Repeat("t", 26)
+	appendAccessPost(mm, key, second, original.UserID, "@orpheus second question", original.CreateAt, strings.Repeat("k", 26))
+	index := len(mm.posts) - 1
+	core.failure = errors.New("lost Core reply")
+	poll := func() error { return e.Thread(t.Context(), w, key, mm.channel, true) }
+	if err := poll(); err == nil || len(core.attempts) != 2 || len(core.attempts[1].Envelope.TriggerIDs) != 2 {
+		t.Fatal("expected a frozen two-post submission", err)
+	}
+	refusal := modelRefusalFor(t, core.attempts[1])
+	core.snapshot.Sessions[0].ModelRefusals = &[]api.ModelRefusal{refusal}
+	// A replacement file changes the content hash even at the same edit time.
+	file := strings.Repeat("v", 26)
+	mm.posts[index].FileIDs = []string{file}
+	if err := poll(); err != nil || len(core.attempts) != 3 || len(core.submitted) != 2 {
+		t.Fatal("edited part of a refused batch was lost", err)
+	}
+	got := core.submitted[1]
+	if !slices.Equal(got.Envelope.TriggerIDs, []string{second}) || strings.Contains(joinedInput(got.Messages), original.Message) ||
+		len(got.Envelope.Request.Files) != 2 || got.Envelope.Request.Files[0].FileID != file || got.Envelope.Request.Files[1].PostID != key.Root {
+		t.Fatal("replayed the unchanged post or lost the replacement or historical file")
+	}
+}
+
+func TestIncompatibleModelNoticeRecoveryChecksAccess(t *testing.T) {
+	e, core, mm, key, w := participantFollowUp(t, false)
+	w.ParticipantModels = true
+	source := withSelectedModel(mm, w.Profile)
+	e.MM = missingModelNotice{source, core, "create"}
+	core.failure = &orpheus.Error{Status: 422, Code: "incompatible_model_profile"}
+	poll := func() error { return e.Thread(t.Context(), w, key, mm.channel, true) }
+	if err := poll(); err == nil || len(core.attempts) != 2 {
+		t.Fatal("expected unconfirmed refusal", err)
+	}
+	refusal := modelRefusalFor(t, core.attempts[1])
+	s := &core.snapshot.Sessions[0]
+	s.ModelRefusals = &[]api.ModelRefusal{refusal}
+	before := mm.calls
+	e = &Engine{Config: e.Config, MM: source, API: core, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
+	mm.fail = true
+	if err := poll(); err == nil || mm.calls != before || len(core.attempts) != 2 {
+		t.Fatal("failed audience check did not stop publication or replay", err)
+	}
+	mm.fail = false
+	e.MM = missingModelNotice{source, core, "create"}
+	next := strings.Repeat("n", 26)
+	appendAccessPost(mm, key, next, mm.audience[1], "@orpheus independent", 6000, strings.Repeat("v", 26))
+	if err := poll(); err == nil || len(core.attempts) != 3 || len(core.submitted) != 2 ||
+		!slices.Equal(core.submitted[1].Envelope.TriggerIDs, []string{next}) {
+		t.Fatal("notice failure blocked independent input or replayed a refusal", err)
+	}
+	// The receipt now refers to an earlier run in the same session.
+	e.MM = source
+	if err := poll(); err != nil || len(core.attempts) != 3 {
+		t.Fatal("old notice was not recoverable after a new run", err)
+	}
+	p := delivery.Publisher{Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	if !p.CompleteNotice("input_rejected", rejectionID(refusal.Anchor, refusal.Revision, rejectionText("incompatible_model_profile"), refusal.InputHash)) {
+		t.Fatal("old notice was lost after a new run")
+	}
+}
+
 func TestIncompatibleModelAllowsEditedQuestionWithOriginalFile(t *testing.T) {
 	e, core, mm, key, w := participantFollowUp(t, false)
 	w.ParticipantModels = true
@@ -399,6 +604,9 @@ func TestIncompatibleModelAllowsEditedQuestionWithOriginalFile(t *testing.T) {
 	if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
 		t.Fatal(err)
 	}
+	refusal := modelRefusalFor(t, core.attempts[1])
+	core.snapshot.Sessions[0].ModelRefusals = &[]api.ModelRefusal{refusal}
+	e = &Engine{Config: e.Config, MM: mm, API: core, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
 	mm.posts[idx].EditAt = 6000
 	mm.posts[idx].Message = "@orpheus corrected question"
 	for range 2 {

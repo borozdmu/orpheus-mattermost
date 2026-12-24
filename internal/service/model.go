@@ -21,6 +21,85 @@ type chatModels interface {
 	SaveModelSetting(context.Context, string, string, string, mattermost.ModelSetting) error
 }
 
+// Each refusal belongs to a CreateRun on this exact thread. The session
+// may have advanced to a later run or lost its sandbox since the refusal.
+func refusedModelInput(key conversation.Key, s conversation.Session, r api.ModelRefusal) (conversation.Envelope, bool) {
+	var env conversation.Envelope
+	if s.ExternalKey != key.External() || r.Revision == "" || !localArtifactPattern.MatchString(r.InputHash) ||
+		len(r.Versions) == 0 || r.Versions[0].ID != r.Anchor || !slices.ContainsFunc(s.Runs, func(run conversation.Run) bool {
+		return run.SessionID == s.ID && r.RequestKey.String() == key.Operation(r.Anchor, "run", s.ID, run.ID)
+	}) {
+		return env, false
+	}
+	env.Anchor, env.Revision = r.Anchor, r.Revision
+	for _, v := range r.Versions {
+		if !config.ValidID(v.ID) || v.EditAt < 0 || !localArtifactPattern.MatchString(v.Sha256) || slices.Contains(env.TriggerIDs, v.ID) {
+			return conversation.Envelope{}, false
+		}
+		env.TriggerIDs = append(env.TriggerIDs, v.ID)
+		env.Versions = append(env.Versions, conversation.Version{ID: v.ID, EditedAt: v.EditAt, Hash: v.Sha256})
+	}
+	return env, true
+}
+
+func (e *Engine) recoverModelRefusals(ctx context.Context, w config.Workflow, p *delivery.Publisher, snapshot conversation.Snapshot) (map[conversation.Version]bool, error) {
+	var refused map[conversation.Version]bool
+	var current map[conversation.Version]string
+	var noticeErr error
+	reason := rejectionText("incompatible_model_profile")
+	for _, s := range snapshot.Sessions {
+		if s.ModelRefusals == nil || len(*s.ModelRefusals) == 0 {
+			continue
+		}
+		if refused == nil {
+			refused = make(map[conversation.Version]bool)
+			current = make(map[conversation.Version]string)
+			for _, post := range p.Posts {
+				if post.ChannelID != p.Key.Channel || post.Root() != p.Key.Root || post.UserID == e.Bot.ID || post.DeleteAt != 0 ||
+					post.CreateAt < w.AdmissionFrom().UnixMilli() || w.AdmissionCheckpoint != nil && !w.AdmissionCheckpoint.Allows(post.ID, post.CreateAt) {
+					continue
+				}
+				current[conversation.PostVersion(post)] = post.UserID
+			}
+		}
+		for _, record := range *s.ModelRefusals {
+			env, valid := refusedModelInput(p.Key, s, record)
+			if !valid {
+				continue
+			}
+			var authors []string
+			for _, v := range env.Versions {
+				refused[v] = true
+				if author := current[v]; author != "" {
+					authors = append(authors, author)
+				}
+			}
+			id := rejectionID(env.Anchor, env.Revision, reason, record.InputHash)
+			if len(authors) == 0 || noticeErr != nil || p.CompleteNotice("input_rejected", id) {
+				continue
+			}
+			// A receipt is not a grant. Only the original protected route
+			// may publish this control notice to a confirmed audience.
+			if !w.ParticipantRouting || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != e.Bot.ID ||
+				p.Key.Source != e.SourceID || p.Key.Workflow != w.ID {
+				noticeErr = errors.New("protected model refusal binding mismatch")
+				continue
+			}
+			audience, _, err := e.confirmAudience(ctx, w, p.Key)
+			if err != nil {
+				noticeErr = err
+				continue
+			}
+			if slices.ContainsFunc(authors, func(id string) bool { return !slices.Contains(audience, id) || w.Access.ReceiveOnly(id) }) {
+				continue
+			}
+			env.Render = conversation.NewRender(w)
+			noticeErr = e.rejectWithHash(ctx, p, env, record.InputHash, reason)
+		}
+	}
+	return refused, noticeErr
+}
+
 func modelArgs(p mattermost.Post, channel mattermost.Channel, bot mattermost.User) ([]string, bool) {
 	if p.ChannelID != channel.ID || p.UserID == bot.ID || p.DeleteAt != 0 || p.Type != "" || p.Props["from_webhook"] != nil {
 		return nil, false
