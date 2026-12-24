@@ -463,9 +463,10 @@ func TestIncompatibleModelProcessLoss(t *testing.T) {
 				// posts must settle this input before any new admission.
 				before := mm.calls
 				want := 1
-				if scenario == "lost reply" {
+				switch scenario {
+				case "lost reply":
 					want = 0
-				} else if scenario == "changed post size" {
+				case "changed post size":
 					parts := delivery.Split(rejectionText("incompatible_model_profile"), w.MaxPostChars)
 					if len(parts) != 1 {
 						t.Fatal("model refusal must fit in one post even at the smallest supported size")
