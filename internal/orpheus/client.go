@@ -133,7 +133,8 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 				Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(),
 				Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(),
 				AllowMultipleRuns: s.AllowMultipleRuns, ExternalKey: ptr(s.ExternalKey), CreatedAt: s.CreatedAt,
-				SandboxID: ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState),
+				SandboxTemplate: s.Configuration.Sandbox.Template,
+				SandboxID:       ptr(s.Sandbox.ID), SandboxState: string(s.Sandbox.State), SandboxLastState: ptr(s.Sandbox.LastKnownState),
 				Workspace: ptr(s.Sandbox.Workspace), TotalTokens: s.Usage.TotalTokens, MaxTokens: s.Configuration.Limits.MaxSessionTokens,
 			})
 		}
@@ -390,7 +391,20 @@ func sessionHooks(w config.Workflow) *api.HooksInput {
 		}
 		return h
 	}
-	return &api.HooksInput{BeforeRun: new(sandbox.BeforeRun()), AfterRun: new(sandbox.AfterRun()), TimeoutSeconds: &w.HookTimeoutSeconds}
+	before, after := fileCommands(w.SkillBundleSHA256)
+	return &api.HooksInput{BeforeRun: &before, AfterRun: &after, TimeoutSeconds: &w.HookTimeoutSeconds}
+}
+
+// Box hashes the manifest bytes. Both commands carry the same identifier,
+// including when a fresh sandbox already has the target skills.
+func fileCommands(digest string) (before, after string) {
+	before, after = sandbox.BeforeRun(), sandbox.AfterRun()
+	if digest != "" {
+		line := "\n# orpheus-skills-sha256=" + digest + "\n"
+		before = strings.Replace(before, "\n", line, 1)
+		after = strings.Replace(after, "\n", line, 1)
+	}
+	return before, after
 }
 
 // FileScriptUpdate is only for a new run in a session with the same workflow
@@ -399,8 +413,19 @@ func sessionHooks(w config.Workflow) *api.HooksInput {
 func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScripts, error) {
 	// On an approved return the first revision can already be the target,
 	// while the last admitted run used the predecessor.
-	previousRun := w.PreviousFileRevision(s.LastRunRevision)
-	if !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !previousRun) {
+	canReplace := w.PreviousFileRevision(s.LastRunRevision)
+	sourceBefore, sourceAfter := sandbox.PreviousBeforeRunSHA256, sandbox.PreviousAfterRunSHA256
+	if w.SkillBundleSHA256 != "" {
+		digest, previous, ok := w.SkillSource(s.SandboxTemplate, s.Revision, s.LastRunRevision)
+		if !ok {
+			return nil, errors.New("unconfirmed Mattermost skill transition")
+		}
+		if !previous {
+			before, after := fileCommands(digest)
+			sourceBefore, sourceAfter = attachments.Hash([]byte(before)), attachments.Hash([]byte(after))
+		}
+		canReplace = true
+	} else if !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !canReplace) {
 		return nil, nil
 	}
 	h := s.Hooks
@@ -425,10 +450,11 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 	}
 	current := fileHooks(api.HooksConfiguration{BeforeRun: want.BeforeRun, AfterRun: want.AfterRun})
 	local := w.Access.LocalPolicy() || w.Access != nil && w.Access.ConnectorInput
-	if h.After == current.After && before == current.Before && (local || s.LastRunRevision == w.EffectiveRevision) {
+	// A confirmed pair on an older physical template is already current.
+	if h.After == current.After && before == current.Before && (local || s.LastRunRevision == w.EffectiveRevision || w.SkillBundleSHA256 != "") {
 		return nil, nil
 	}
-	if local || !previousRun || h.After != sandbox.PreviousAfterRunSHA256 || before != sandbox.PreviousBeforeRunSHA256 {
+	if local || !canReplace || h.After != sourceAfter || before != sourceBefore {
 		return nil, errors.New("unknown Mattermost file scripts")
 	}
 	if !s.FileScriptRefresh || s.FileScriptAttempts == nil {
@@ -460,6 +486,11 @@ func (c *Client) claimFileScriptAttempt(sid uuid.UUID, key string, e conversatio
 		req.GetBody = nil
 		res, err := c.api.ClaimFileScriptAttempt(ctx, sid, &api.ClaimFileScriptAttemptParams{IdempotencyKey: id}, claim, sign) //nolint:bodyclose // decode closes the response.
 		decision, err := decode[api.FileScriptDecision](res, err)
+		// A refused reservation is distinct from a lost reply or submit=false
+		// (another caller may already own the request).
+		if failure, ok := errors.AsType[*Error](err); ok && failure.Status == http.StatusConflict && failure.Code == "file_script_attempt_conflict" {
+			return failure
+		}
 		if err != nil || res.StatusCode != http.StatusOK || !decision.Submit {
 			return errors.New("file script submission not authorized by Orpheus")
 		}
@@ -511,9 +542,12 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		envFrom = []string{}
 	}
 	connectorInput := w.Access != nil && w.Access.ConnectorInput
-	if e.FileScripts != nil && (sessionID == "" || runID != "" || e.Report != nil || localPolicy || connectorInput ||
-		e.FileScripts.BeforeRun != sandbox.BeforeRun() || e.FileScripts.AfterRun != sandbox.AfterRun()) {
-		return conversation.Accepted{}, errors.New("invalid file script update target")
+	if e.FileScripts != nil {
+		before, after := fileCommands(w.SkillBundleSHA256)
+		if sessionID == "" || runID != "" || e.Report != nil || localPolicy || connectorInput ||
+			e.FileScripts.BeforeRun != before || e.FileScripts.AfterRun != after {
+			return conversation.Accepted{}, errors.New("invalid file script update target")
+		}
 	}
 	if e.ConnectorInput != connectorInput {
 		return conversation.Accepted{}, errors.New("connector input mode changed")

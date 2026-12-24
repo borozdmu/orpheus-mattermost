@@ -783,8 +783,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			// Only Core history can settle an uncertain script transition.
 			// Do not resubmit it, or move its input to another workspace.
 			return errors.New("file script update for Mattermost not confirmed by Orpheus")
-		case (frozen.Workflow.ParticipantRouting || w.ParticipantRouting) &&
-			!w.RetainsRevision(frozen.Workflow.EffectiveRevision):
+		case (frozen.Workflow.ParticipantRouting || w.ParticipantRouting || frozen.Workflow.SkillBundleSHA256 != "" || w.SkillBundleSHA256 != "") &&
+			(!w.RetainsRevision(frozen.Workflow.EffectiveRevision) || !slices.Equal(frozen.Workflow.CompatibleSandboxTemplates, w.CompatibleSandboxTemplates)):
 			// A missing receipt cannot settle an uncertain request. Never send
 			// an unattempted old service selection after a configuration change.
 			if !frozen.toolAttempted {
@@ -796,6 +796,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			if frozen.Run == "" && frozen.Session != "" {
 				for _, session := range snapshot.Sessions {
 					if session.ID == frozen.Session && !canContinue(frozen.Workflow, session) {
+						if !frozen.toolAttempted && frozen.Workflow.SkillBundleSHA256 != "" && session.ExternalKey == key.External() && session.SandboxUnavailable() {
+							// Only the preparation was frozen. Keep the original posts queued.
+							e.clear(key)
+							e.queued(key, len(frozen.Envelope.TriggerIDs))
+							return nil
+						}
 						targetLost = true
 					}
 				}
@@ -844,10 +850,18 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if run.Status != "running" {
 			return nil
 		}
-		if current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) {
-			// The session retains the first admission's revision. Only a
-			// later run already admitted with this release can take input.
-			if !w.PreviousFileRevision(current.Revision) || current.LastRunRevision != w.EffectiveRevision {
+		if w.SkillBundleSHA256 != "" || config.SkillDigest(current.LastRunRevision) != "" ||
+			current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) {
+			// A clarification cannot update a workspace. Verify the last run
+			// already owns this release and the exact target commands.
+			if current.LastRunRevision != w.EffectiveRevision {
+				return nil
+			}
+			if w.SkillBundleSHA256 != "" {
+				if !canContinue(w, *current) {
+					return nil
+				}
+			} else if !w.PreviousFileRevision(current.Revision) {
 				return nil
 			}
 			if update, err := orpheus.FileScriptUpdate(w, *current); err != nil || update != nil {
@@ -857,17 +871,23 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		initial = false
 	}
 	rejected := p.Rejected(func(r delivery.Receipt) bool {
-		// Provider permanently binds an invocation to its original assignment.
-		// A new workflow revision cannot resolve that conflict. Only consume
-		// the exact rejected post versions, never a new message or an edit.
-		if w.ParticipantRouting && r.Revision != "" {
-			for _, id := range r.TriggerIDs {
-				if r.RunID == rejectionID(id, r.Revision, rejectionText("service_credentials_conflict"), r.InputHash) {
-					return true
-				}
+		if w.RetainsRevision(r.Revision) {
+			return true
+		}
+		// A refused reservation leaves no journal entry. A rollback must
+		// still honor the bot's receipt for the exact rejected post versions.
+		skill := config.SkillDigest(r.Revision) != ""
+		for _, id := range r.TriggerIDs {
+			if skill && (r.RunID == rejectionID(id, r.Revision, rejectionText("file_script_attempt_conflict"), r.InputHash) ||
+				r.RunID == rejectionID(id, r.Revision, rejectionText("session_unavailable"), r.InputHash)) {
+				return true
+			}
+			// Provider permanently binds an invocation to its original assignment.
+			if w.ParticipantRouting && r.Revision != "" && r.RunID == rejectionID(id, r.Revision, rejectionText("service_credentials_conflict"), r.InputHash) {
+				return true
 			}
 		}
-		return w.RetainsRevision(r.Revision)
+		return false
 	})
 	var known map[string]bool
 	if len(held) != 0 {
@@ -1224,6 +1244,13 @@ func canContinue(w config.Workflow, s conversation.Session) bool {
 	if w.OrdinaryUse() || !s.Reusable(s.Revision) {
 		return false
 	}
+	if w.SkillBundleSHA256 != "" {
+		_, _, ok := w.SkillSource(s.SandboxTemplate, s.Revision, s.LastRunRevision)
+		return ok
+	}
+	if config.SkillDigest(s.LastRunRevision) != "" {
+		return false
+	}
 	return w.RetainsRevision(s.Revision) || w.PreviousFileRevision(s.Revision) &&
 		(w.PreviousFileRevision(s.LastRunRevision) || s.LastRunRevision == w.EffectiveRevision)
 }
@@ -1383,6 +1410,25 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return nil
 		}
 	}
+	// Preparation and audience checks can outlive a paused sandbox. Only
+	// before the first attempt may we discard the plan and reread the post.
+	if !p.toolAttempted && p.Workflow.SkillBundleSHA256 != "" && p.Session != "" && p.Run == "" && p.Envelope.Report == nil {
+		sessions, err := e.API.Sessions(ctx, key.Namespace(), key.External())
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(sessions, func(s conversation.Session) bool {
+			return s.ID == p.Session && s.ExternalKey == key.External()
+		})
+		if i < 0 {
+			return errors.New("Mattermost skill session not confirmed by Orpheus")
+		}
+		if sessions[i].SandboxUnavailable() {
+			e.clear(key)
+			e.queued(key, len(p.Envelope.TriggerIDs))
+			return nil
+		}
+	}
 	p.toolAttempted = true
 	e.set(key, p)
 	var err error
@@ -1401,7 +1447,14 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		}
 		return nil
 	}
-	trace.log(submissionResult(orpheus.Code(err)))
+	failure, known := errors.AsType[*orpheus.Error](err)
+	refusedUpdate := known && failure.Status == 409 && p.Workflow.SkillBundleSHA256 != "" && p.Envelope.FileScripts != nil &&
+		(failure.Code == "session_unavailable" || failure.Code == "file_script_attempt_conflict")
+	if refusedUpdate {
+		trace.log("run", "failed", failure.Code)
+	} else {
+		trace.log(submissionResult(orpheus.Code(err)))
+	}
 	if orpheus.Code(err) == "run_not_accepting_messages" || errors.Is(err, agentbox.ErrRunEnded) {
 		// Keep the frozen input until history proves whether it was accepted.
 		return nil
@@ -1487,6 +1540,11 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		}
 	}
 	switch code := orpheus.Code(err); code {
+	case "session_unavailable", "file_script_attempt_conflict":
+		if !refusedUpdate {
+			return err
+		}
+		fallthrough
 	case "service_access_denied", "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "input_subject_denied", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "unknown_template", "unknown_service":
 		publisher := &delivery.Publisher{MM: e.MM, Key: key, BotID: e.Bot.ID}
 		if readErr := publisher.Refresh(ctx); readErr != nil {
@@ -1506,6 +1564,12 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	return err
 }
 func rejectionText(code string) string {
+	switch code {
+	case "session_unavailable":
+		return "Прежняя рабочая среда недоступна. Я не смог начать задание. Упомяните меня в новом сообщении и приложите нужные файлы заново."
+	case "file_script_attempt_conflict":
+		return "Во время обновления я не смог принять этот вопрос. Упомяните меня в новом сообщении, чтобы задать его ещё раз."
+	}
 	return "Orpheus rejected the request: " + code + ". Check the request or configuration."
 }
 

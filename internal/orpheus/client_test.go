@@ -39,7 +39,7 @@ func TestSessionReadsImmutableServiceCodes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(api.SessionPage{Items: []api.Session{{
 			ID: uuid.New(), Namespace: new("mattermost/assistant"),
-			Configuration: api.Configuration{Sandbox: api.SandboxConfiguration{Services: []api.Service{
+			Configuration: api.Configuration{Sandbox: api.SandboxConfiguration{Template: "original", Services: []api.Service{
 				{Code: "kord", Name: "Kord source"},
 				{Code: "marketing-google", Name: "Unrelated service"},
 			}}},
@@ -51,7 +51,7 @@ func TestSessionReadsImmutableServiceCodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := client.Sessions(t.Context(), "mattermost/assistant", "")
-	if err != nil || len(got) != 1 || !slices.Equal(got[0].Services, []string{"kord", "marketing-google"}) {
+	if err != nil || len(got) != 1 || got[0].SandboxTemplate != "original" || !slices.Equal(got[0].Services, []string{"kord", "marketing-google"}) {
 		t.Fatal("accepted service metadata lost", err)
 	}
 }
@@ -779,6 +779,14 @@ func TestSignedConnectorInputWithLocalFilesInstallsLocalExport(t *testing.T) {
 }
 
 func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
+	for name, digest := range map[string]string{"files": "", "skills": strings.Repeat("a", 64)} {
+		t.Run(name, func(t *testing.T) { checkSignedAdmissions(t, digest) })
+	}
+}
+
+func checkSignedAdmissions(t *testing.T, digest string) {
+	t.Helper()
+	before, after := fileCommands(digest)
 	secret := strings.Repeat("x", 40)
 	t.Setenv("ORPHEUS_AUDIENCE_SECRET", secret)
 	sid := uuid.NewString()
@@ -810,7 +818,7 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 			if key != claimed || claim.RequestSha256 != attachments.Hash(body) {
 				t.Error("run sent without a matching reservation")
 			}
-			if run.FileScripts == nil || run.FileScripts.BeforeRun != sandbox.BeforeRun() || run.FileScripts.AfterRun != sandbox.AfterRun() ||
+			if run.FileScripts == nil || run.FileScripts.BeforeRun != before || run.FileScripts.AfterRun != after ||
 				run.FileScripts.ExpectedBeforeRunSha256 != attachments.Hash([]byte("previous command with installers\n")) ||
 				run.FileScripts.ExpectedAfterRunSha256 != sandbox.PreviousAfterRunSHA256 {
 				t.Error("signed update changed its preconditions or commands")
@@ -844,9 +852,10 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 		}
 	}
 	w.Access.ConnectorInput, e.ConnectorInput = false, false
+	w.SkillBundleSHA256 = digest
 	e.Anchor, e.TriggerIDs = "request", []string{"request", "second"}
 	e.FileScripts = &api.FileScripts{ExpectedBeforeRunSha256: attachments.Hash([]byte("previous command with installers\n")),
-		ExpectedAfterRunSha256: sandbox.PreviousAfterRunSHA256, BeforeRun: sandbox.BeforeRun(), AfterRun: sandbox.AfterRun()}
+		ExpectedAfterRunSha256: sandbox.PreviousAfterRunSHA256, BeforeRun: before, AfterRun: after}
 	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -854,6 +863,10 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 		if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, target[0], target[1], ""); err == nil {
 			t.Fatal("script update outside CreateRun")
 		}
+	}
+	e.FileScripts.AfterRun += "# changed"
+	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", ""); err == nil {
+		t.Fatal("sent a modified pair")
 	}
 	if !slices.Equal(calls, []string{"/api/v1/sessions", "/api/v1/sessions/" + sid + "/runs", agentcontract.FileScriptAttemptPath(uuid.MustParse(sid)), "/api/v1/sessions/" + sid + "/runs"}) {
 		t.Fatal(calls)
