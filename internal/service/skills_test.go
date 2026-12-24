@@ -355,31 +355,33 @@ func (m *skillNoticeFault) Create(ctx context.Context, post mattermost.CreatePos
 }
 
 func TestSkillNoticeRetry(t *testing.T) {
-	for _, code := range []string{"session_unavailable", "file_script_attempt_conflict"} {
-		for _, failure := range []string{"read", "send"} {
-			t.Run(code+"/"+failure, func(t *testing.T) {
-				e, core, mm, key, next := skillFollowUp(t, "finance")
-				fault := &skillNoticeFault{mm, core, failure}
-				e.MM = fault
-				poll := func() error { return e.Thread(t.Context(), next, key, mm.channel, true) }
-				calls, id := mm.calls, mm.posts[len(mm.posts)-1].ID
-				core.failure = &orpheus.Error{Status: 409, Code: code}
-				if err := poll(); err == nil || fault.fault != "" || len(core.attempts) != 2 {
-					t.Fatal("notice failure not observed", err)
-				}
-				s := &core.snapshot.Sessions[0]
-				s.SandboxState = "deleted"
-				if code == "session_unavailable" {
-					*s.FileScriptAttempts = []api.FileScriptAttempt{{Anchor: id, TriggerPostIds: []string{id}, Status: api.FileScriptAttemptStatusFailed}}
-				}
-				if err := poll(); err != nil || mm.calls != calls+1 || len(core.attempts) != 2 || mm.posts[len(mm.posts)-1].Message != rejectionText(code) {
-					t.Fatal("notice lost or input replayed", err)
-				}
-				appendAccessPost(mm, key, strings.Repeat("x", 26), mm.audience[1], "@orpheus independent", 7000)
-				if err := poll(); err != nil || len(core.attempts) != 3 || core.attempts[2].Envelope.Anchor != strings.Repeat("x", 26) {
-					t.Fatal("new question blocked", err)
-				}
-			})
+	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist"} {
+		for _, code := range []string{"session_unavailable", "file_script_attempt_conflict"} {
+			for _, failure := range []string{"read", "send"} {
+				t.Run(agent+"/"+code+"/"+failure, func(t *testing.T) {
+					e, core, mm, key, next := skillFollowUp(t, agent)
+					fault := &skillNoticeFault{mm, core, failure}
+					e.MM = fault
+					poll := func() error { return e.Thread(t.Context(), next, key, mm.channel, true) }
+					calls, id := mm.calls, mm.posts[len(mm.posts)-1].ID
+					core.failure = &orpheus.Error{Status: 409, Code: code}
+					if err := poll(); err == nil || fault.fault != "" || len(core.attempts) != 2 {
+						t.Fatal("notice failure not observed", err)
+					}
+					s := &core.snapshot.Sessions[0]
+					s.SandboxState = "deleted"
+					if code == "session_unavailable" {
+						*s.FileScriptAttempts = []api.FileScriptAttempt{{Anchor: id, TriggerPostIds: []string{id}, Status: api.FileScriptAttemptStatusFailed}}
+					}
+					if err := poll(); err != nil || mm.calls != calls+1 || len(core.attempts) != 2 || mm.posts[len(mm.posts)-1].Message != rejectionText(code) {
+						t.Fatal("notice lost or input replayed", err)
+					}
+					appendAccessPost(mm, key, strings.Repeat("x", 26), mm.audience[1], "@orpheus independent", 7000)
+					if err := poll(); err != nil || len(core.attempts) != 3 || core.attempts[2].Envelope.Anchor != strings.Repeat("x", 26) {
+						t.Fatal("new question blocked", err)
+					}
+				})
+			}
 		}
 	}
 }

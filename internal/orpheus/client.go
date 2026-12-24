@@ -129,6 +129,7 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 			hooks.ConnectorBefore = ptr(s.FileScriptBeforeRunSha256)
 			result = append(result, conversation.Session{
 				FileScriptAttempts: s.FileScriptAttempts,
+				ModelRefusals:      s.ModelRefusals,
 				FileScriptRefresh:  s.FileScriptRefresh, Hooks: hooks,
 				Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(),
 				Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(),
@@ -627,7 +628,7 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	case sessionID != "":
 		operation = "run"
 		key = e.Key().Operation(e.Anchor, "run", sessionID, predecessor)
-		runBody = api.CreateRun{AccessContext: access, Messages: input, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint, FileScripts: e.FileScripts}
+		runBody = api.CreateRun{ModelProfile: e.ModelProfile, AccessContext: access, Messages: input, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint, FileScripts: e.FileScripts}
 		request = runBody
 	default:
 		operation = "session"

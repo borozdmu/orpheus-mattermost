@@ -327,6 +327,8 @@ func TestPreviousFileScriptsPreserveCredentialFreeHooks(t *testing.T) {
 
 func TestSessionPagination(t *testing.T) {
 	pages := 0
+	requestKey := uuid.New()
+	anchor := strings.Repeat("x", 26)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pages++
 		if pages == 2 && r.URL.Query().Get("cursor") != "next" {
@@ -339,6 +341,10 @@ func TestSessionPagination(t *testing.T) {
 		session := map[string]any{"id": uuid.NewString(), "namespace": "mattermost/assistant", "created_at": time.Now(), "configuration": map[string]any{"limits": map[string]int{"max_session_tokens": 100}}}
 		if pages == 2 {
 			session["file_script_attempts"] = []api.FileScriptAttempt{}
+			session["model_refusals"] = []any{map[string]any{
+				"request_key": requestKey, "anchor": anchor, "revision": "old", "input_hash": strings.Repeat("a", 64),
+				"versions": []any{map[string]any{"id": anchor, "edit_at": 1234, "sha256": strings.Repeat("b", 64)}},
+			}}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{session}, "next_cursor": next})
 	}))
@@ -353,6 +359,13 @@ func TestSessionPagination(t *testing.T) {
 	}
 	if sessions[0].FileScriptAttempts != nil || sessions[1].FileScriptAttempts == nil || len(*sessions[1].FileScriptAttempts) != 0 {
 		t.Fatal("empty journal indistinguishable from an old Core")
+	}
+	want := []api.ModelRefusal{{
+		RequestKey: requestKey, Anchor: anchor, Revision: "old", InputHash: strings.Repeat("a", 64),
+		Versions: []api.RefusedVersion{{ID: anchor, EditAt: 1234, Sha256: strings.Repeat("b", 64)}},
+	}}
+	if sessions[0].ModelRefusals != nil || !reflect.DeepEqual(sessions[1].ModelRefusals, &want) {
+		t.Fatal("model refusal lost or attached to the wrong session")
 	}
 }
 
@@ -531,11 +544,16 @@ func TestSubmitSeparatesSessionAndRunEnvironment(t *testing.T) {
 		{refs: []string{"WORKER_TOKEN_A"}, services: []string{"gitlab"}},
 	} {
 		refs, services := selection.refs, selection.services
+		var selected *string
+		if len(refs) != 0 {
+			selected = new("test--new")
+		}
 		for _, operation := range []string{"session", "run", "message"} {
 			t.Run(operation+strconv.Itoa(len(refs))+strconv.Itoa(len(services)), func(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var body struct {
-						AllowMultipleRuns *bool `json:"allow_multiple_runs"`
+						AllowMultipleRuns *bool   `json:"allow_multiple_runs"`
+						ModelProfile      *string `json:"model_profile"`
 						Messages          []struct {
 							Text     string         `json:"text"`
 							Metadata map[string]any `json:"metadata"`
@@ -554,6 +572,16 @@ func TestSubmitSeparatesSessionAndRunEnvironment(t *testing.T) {
 					}
 					if len(body.Messages) != 2 || body.Messages[0].Text != "first" || body.Messages[0].Metadata != nil || body.Messages[1].Text != "hello" || body.Messages[1].Metadata == nil {
 						t.Error("batch order, text or metadata changed")
+					}
+					if operation == "run" && selected != nil {
+						if body.ModelProfile == nil || *body.ModelProfile != *selected {
+							t.Error("selected model missing on next run")
+						}
+					} else if body.ModelProfile != nil {
+						t.Error("unexpected model override")
+					}
+					if _, ok := body.Messages[1].Metadata["model_profile"]; ok {
+						t.Error("model override in message metadata")
 					}
 					if operation == "session" {
 						if body.AllowMultipleRuns == nil || !*body.AllowMultipleRuns {
@@ -594,7 +622,7 @@ func TestSubmitSeparatesSessionAndRunEnvironment(t *testing.T) {
 				if operation == "message" {
 					runID = uuid.NewString()
 				}
-				if _, err := client.Submit(t.Context(), workflow, conversation.Envelope{}, []conversation.InputMessage{{Text: "first"}, {Text: "hello"}}, sessionID, runID, ""); err != nil {
+				if _, err := client.Submit(t.Context(), workflow, conversation.Envelope{ModelProfile: selected}, []conversation.InputMessage{{Text: "first"}, {Text: "hello"}}, sessionID, runID, ""); err != nil {
 					t.Fatal(err)
 				}
 			})

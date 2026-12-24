@@ -57,12 +57,13 @@ type Sandbox interface {
 }
 
 type pending struct {
-	toolAttempted    bool
-	priorThreadInput bool
-	accessRetryUntil time.Time
-	accessRefused    bool
-	reportParent     *acceptedReport
-	VoicePrepared    bool
+	toolAttempted     bool
+	priorThreadInput  bool
+	accessRetryUntil  time.Time
+	accessRefused     bool
+	terminalRejection string
+	reportParent      *acceptedReport
+	VoicePrepared     bool
 
 	Channel                   mattermost.Channel
 	TriggerPosts              []mattermost.Post
@@ -661,7 +662,7 @@ func (e *Engine) Thread(ctx context.Context, w config.Workflow, key conversation
 	return e.reconcile(ctx, w, key, channel, inScope, snapshot)
 }
 
-func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversation.Key, channel mattermost.Channel, inScope bool, snapshot conversation.Snapshot) error {
+func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversation.Key, channel mattermost.Channel, inScope bool, snapshot conversation.Snapshot) (result error) {
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
@@ -755,6 +756,15 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		return nil
 	}
 	held := reservedScriptPosts(snapshot)
+	refused, noticeErr := e.recoverModelRefusals(ctx, w, p, snapshot)
+	if noticeErr != nil {
+		// Keep the notice retryable without blocking independent input.
+		defer func() {
+			if result == nil {
+				result = noticeErr
+			}
+		}()
+	}
 	if frozen, ok := e.get(key); ok {
 		if frozen.reportParent != nil {
 			for _, s := range snapshot.Sessions {
@@ -775,6 +785,19 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		switch {
 		case accepted(frozen, snapshot):
+			e.clear(key)
+		case slices.ContainsFunc(frozen.Envelope.Versions, func(v conversation.Version) bool {
+			return refused[v] && slices.Contains(frozen.Envelope.TriggerIDs, v.ID)
+		}):
+			// A refused version may still be frozen after a lost Core reply.
+			// Rebuild the remaining input from the current thread below.
+			e.clear(key)
+		case frozen.terminalRejection != "":
+			// Core already refused this input. Resume only the notice, even
+			// across a file update or a revision change. Then admit new posts.
+			if err := e.reject(ctx, p, frozen.Envelope, frozen.Messages, frozen.terminalRejection); err != nil {
+				return err
+			}
 			e.clear(key)
 		case held.overlaps(frozen.Envelope):
 			// Core now owns the attempt. Rebuild only independent inputs.
@@ -874,17 +897,19 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if w.RetainsRevision(r.Revision) {
 			return true
 		}
-		// A refused reservation leaves no journal entry. A rollback must
-		// still honor the bot's receipt for the exact rejected post versions.
-		skill := config.SkillDigest(r.Revision) != ""
+		// Keep only exact post versions with a final refusal across revisions.
 		for _, id := range r.TriggerIDs {
-			if skill && (r.RunID == rejectionID(id, r.Revision, rejectionText("file_script_attempt_conflict"), r.InputHash) ||
-				r.RunID == rejectionID(id, r.Revision, rejectionText("session_unavailable"), r.InputHash)) {
-				return true
-			}
-			// Provider permanently binds an invocation to its original assignment.
-			if w.ParticipantRouting && r.Revision != "" && r.RunID == rejectionID(id, r.Revision, rejectionText("service_credentials_conflict"), r.InputHash) {
-				return true
+			for _, code := range terminalRejections {
+				if code == "session_unavailable" || code == "file_script_attempt_conflict" {
+					if config.SkillDigest(r.Revision) == "" {
+						continue
+					}
+				} else if !w.ParticipantRouting || r.Revision == "" {
+					continue
+				}
+				if r.RunID == rejectionID(id, r.Revision, rejectionText(code), r.InputHash) {
+					return true
+				}
 			}
 		}
 		return false
@@ -902,7 +927,8 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
-		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username)
+		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
+			len(refused) != 0 && refused[conversation.PostVersion(post)]
 	})
 	posts, err = e.modelCommands(ctx, w, channel, p, posts)
 	if err != nil || len(posts) == 0 {
@@ -1078,22 +1104,33 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	}
 	// The complete linked index is bounded by the transport budget; payload is
 	// frozen before the first POST, including the renderer and workflow revision.
-	if !w.OrdinaryUse() && initial && latest != nil && modelcommand.InFamily(w.Profile, latest.Profile) {
-		w.Profile = latest.Profile
-	} else if !w.OrdinaryUse() && initial && latest == nil {
+	// Freeze the preference that preceded this request, not one posted later
+	// while it was queued. Never retarget an active run or a frozen retry.
+	modelChosen := false
+	if !w.OrdinaryUse() && run == nil && (w.ParticipantModels || latest == nil) {
 		if store, ok := e.MM.(chatModels); ok {
+			anchor := key.Root
+			if w.ParticipantModels {
+				anchor = env.Anchor
+			}
 			for _, post := range p.Posts {
-				if post.ID != key.Root {
+				if post.ID != anchor {
 					continue
 				}
 				settings, err := store.ModelSettings(ctx, e.Bot.ID, key.Channel)
 				if err != nil {
 					return err
 				}
-				w.Profile = selectedChatModel(settings, w.Profile, post.CreateAt, post.ID)
+				w.Profile, modelChosen = selectedChatModel(settings, w.Profile, post.CreateAt, post.ID)
+				if modelChosen && !initial {
+					env.ModelProfile = new(w.Profile)
+				}
 				break
 			}
 		}
+	}
+	if !modelChosen && !w.OrdinaryUse() && initial && latest != nil && modelcommand.InFamily(w.Profile, latest.Profile) {
+		w.Profile = latest.Profile
 	}
 	var liveFileAccess config.Access
 	frozen := pending{Workflow: w, Envelope: env, Messages: messages, Predecessor: predecessor}
@@ -1192,7 +1229,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					slices.Sort(desired)
 					if previous == nil || !slices.Equal(actual, desired) || !slices.Equal(previous.AudienceSubjects, proof.AudienceSubjects) ||
 						scriptScopeChanged(frozen, latest, known) {
-						if modelcommand.InFamily(w.Profile, latest.Profile) {
+						if !modelChosen && modelcommand.InFamily(w.Profile, latest.Profile) {
 							frozen.Workflow.Profile = latest.Profile
 						}
 						fresh, buildErr := e.cleanPending(ctx, frozen)
@@ -1545,7 +1582,12 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return err
 		}
 		fallthrough
-	case "service_access_denied", "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "input_subject_denied", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "unknown_template", "unknown_service":
+	case "service_access_denied", "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "input_subject_denied", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "incompatible_model_profile", "unknown_template", "unknown_service":
+		if slices.Contains(terminalRejections, code) {
+			// Even the thread read can fail before the receipt is written.
+			p.terminalRejection = rejectionText(code)
+			e.set(key, p)
+		}
 		publisher := &delivery.Publisher{MM: e.MM, Key: key, BotID: e.Bot.ID}
 		if readErr := publisher.Refresh(ctx); readErr != nil {
 			return readErr
@@ -1563,12 +1605,19 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	}
 	return err
 }
+
+var terminalRejections = []string{"service_credentials_conflict", "incompatible_model_profile", "session_unavailable", "file_script_attempt_conflict"}
+
 func rejectionText(code string) string {
 	switch code {
 	case "session_unavailable":
-		return "Прежняя рабочая среда недоступна. Я не смог начать задание. Упомяните меня в новом сообщении и приложите нужные файлы заново."
+		return "Среда недоступна. Упомяните меня снова и приложите файлы."
 	case "file_script_attempt_conflict":
-		return "Во время обновления я не смог принять этот вопрос. Упомяните меня в новом сообщении, чтобы задать его ещё раз."
+		return "Вопрос не принят при обновлении. Упомяните меня снова."
+	case "incompatible_model_profile":
+		// A single part at the minimum supported post size keeps the notice
+		// identity stable across restarts with a different size limit.
+		return "Модель не подходит. Смените её через /model и повторите вопрос."
 	}
 	return "Orpheus rejected the request: " + code + ". Check the request or configuration."
 }
@@ -1578,13 +1627,15 @@ func rejectionID(anchor, revision, reason, inputHash string) string {
 }
 
 func (e *Engine) reject(ctx context.Context, p *delivery.Publisher, env conversation.Envelope, messages []conversation.InputMessage, reason string) error {
+	return e.rejectWithHash(ctx, p, env, attachments.Hash([]byte(joinedInput(messages))), reason)
+}
+
+func (e *Engine) rejectWithHash(ctx context.Context, p *delivery.Publisher, env conversation.Envelope, inputHash, reason string) error {
 	trace := e.trace(p.Key, env.TriggerIDs...)
 	trace.log("route", "denied", "input_rejected")
 	prior := p.Observe
 	p.Observe = trace.observe
 	defer func() { p.Observe = prior }()
-	text := joinedInput(messages)
-	inputHash := attachments.Hash([]byte(text))
 	// Each configuration attempt owns its receipt, including a different rejection.
 	identity := rejectionID(env.Anchor, env.Revision, reason, inputHash)
 	parts := delivery.Parts(p.Key, "", identity, "input_rejected", reason, env.Render, nil)

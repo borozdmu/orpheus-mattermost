@@ -466,7 +466,7 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			}
 			chosen := initialContext(eligible, mandatory, key.Root, budget)
 			delete(mandatory, deferred)
-			e := Envelope{Schema: 1, Source: key.Source, Workflow: key.Workflow, Revision: b.Workflow.EffectiveRevision, Channel: key.Channel, Root: key.Root, Anchor: anchor.ID, WindowEnd: cutoff, Kind: "initial", Render: Render{renderVersion, b.Workflow.MaxPostChars, *b.Workflow.SendCommentary}}
+			e := Envelope{Schema: 1, Source: key.Source, Workflow: key.Workflow, Revision: b.Workflow.EffectiveRevision, Channel: key.Channel, Root: key.Root, Anchor: anchor.ID, WindowEnd: cutoff, Kind: "initial", Render: NewRender(b.Workflow)}
 			e.ConnectorInput = b.Workflow.Access != nil && b.Workflow.Access.ConnectorInput
 			e.LocalFiles = b.Workflow.Access != nil && b.Workflow.Access.LocalFiles
 			e.LocalFilesOriginal = e.LocalFiles && b.Workflow.Access.LocalFilesOriginal
