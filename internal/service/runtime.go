@@ -205,19 +205,13 @@ func (j *scheduled) note(id string) {
 }
 func (r *Runtime) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(r.Logger, r.Engine.confirmExternal, r.Engine.confirmReportStage))
-	schedules, err := scheduleHandler(func(source string) *Engine {
+	registerSchedules(mux, r.Logger, func(source string) *Runtime {
 		if r.Engine.SourceID == source {
-			return r.Engine
+			return r
 		}
 		return nil
 	})
-	if err != nil && r.Logger != nil {
-		r.Logger.Error("schedule witness disabled", "error", err)
-	}
-	if schedules != nil {
-		mux.Handle("POST /internal/schedules/{schedule}/occurrences/{occurrence}", schedules)
-	}
+	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(r.Logger, r.Engine.confirmExternal, r.Engine.confirmReportStage))
 	health := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 	mux.HandleFunc("GET /health", health)
 	mux.HandleFunc("GET /healthz", health)

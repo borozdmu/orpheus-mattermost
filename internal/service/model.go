@@ -102,7 +102,11 @@ func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Work
 	current := selectedChatModel(settings, w.Profile, post.CreateAt, post.ID)
 	var profile, reply string
 	if w.ParticipantModels {
-		profile, reply = modelcommand.SelectGPT(items, w.Profile, current, args, 6)
+		profile, reply = modelcommand.SelectGPT(items, w.Profile, current, args)
+		if profile != "" {
+			// Existing threads keep their original profile in this receiver.
+			reply = "Настройка модели для новых разговоров сохранена."
+		}
 	} else {
 		profile, reply = modelcommand.Select(items, w.Profile, current, args)
 	}

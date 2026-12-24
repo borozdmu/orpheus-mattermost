@@ -391,6 +391,62 @@ An unreadable catalog logs `service_catalog_unavailable`. The connector never
 infers permissions from the installed catalog or retries an uncertain submission
 with a different service set.
 
+### Personal schedules on participant routes
+
+Provider asks the receiver for the original conversation at
+`/internal/schedule-audience/v1` and for a signed route at
+`/internal/schedule-route-proof/v2`. Both use the local schedule relay.
+The receiver identifies the active Core assignment, author, chat and root
+post. The caller cannot choose a thread. A direct message has one human
+reader, the author, and the authenticated bot. Work confirms the installation
+separately. The receiver neither grants membership nor requires Telegram.
+
+The read-only directory `/run/orpheus-schedule-audience` holds per-source
+`<source>.request.key`, `<source>.response.key` and `<source>.proof.key` (distinct
+hex-encoded keys and Ed25519 seed). Core uses a separate binary key at
+`<source>.<workspace>.<key-id>.witness.key`. Keep both directories root-owned
+and grant the receiver read access only to its own files.
+
+For each new occurrence Box must publish the approved registration in
+`/run/approved-schedule-occurrences`. The receiver checks the original root,
+current participants and owner. It returns an assignment, then signs the
+exact Core session request at the occurrence's `/assignment-request` endpoint.
+Core independently confirms the signed assignment. A changed registration
+or missing approval stops confirmation. Legacy schedules keep their pinned
+reader list and workflow revision. These endpoints create no jobs and send
+no messages.
+
+### Current readers for a completed schedule
+
+Before each text part, Provider asks the receiver for
+`POST /internal/v1/schedule-delivery/audience` through a private local relay.
+The relay must preserve the exact request and response bytes, localhost host,
+and `X-Schedule-Delivery-MAC` header. The request names the workspace,
+schedule, occurrence and payload digest. It cannot supply an owner, route,
+reader list or final message.
+
+Box must publish the same protected accepted-pair record as for Telegram at
+`/run/approved-schedule-deliveries/<occurrence>.json` with an empty
+`FileJobID`. Keep the original occurrence registration available for the
+comparison. Use distinct hex keys in `/run/orpheus-schedule-audience` named
+`<source>.<workspace>.delivery.request.key` and
+`<source>.<workspace>.delivery.response.key`. A missing record or key blocks
+the response.
+
+For participant schedules the joint snapshot starts at the original Box
+registration's `AuthorizedAt`. The receiver checks the freshness of the
+Mattermost membership read separately. Its launch revision binds the issuer
+key, dispatch, slot, Core settings and original root.
+
+After a restart the receiver reads the completed Core message and checks the
+current channel, root, readers and employee accounts again. It compares the
+entire assignment at the original snapshot time with the `AssignmentDigest`
+in the protected Box record. The delivery approval has its own expiry and
+cannot renew the launch. A different issuer or audience, a missing original
+registration or an unreproducible digest stops delivery. No new assignment
+or run is requested. Provider checks current rights. Only Box can send the
+message and record its receipt.
+
 ### Keep an admitted run through delivery
 
 For ordinary signed participant requests, the receiver signs both Core admission

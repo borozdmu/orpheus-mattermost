@@ -78,6 +78,14 @@ func (m *Manager) Init(ctx context.Context) error {
 }
 func (m *Manager) Handler() http.Handler {
 	mux := http.NewServeMux()
+	registerSchedules(mux, m.Logger, func(source string) *Runtime {
+		for _, c := range m.connections {
+			if c.runtime.Engine.SourceID == source {
+				return c.runtime
+			}
+		}
+		return nil
+	})
 	mux.HandleFunc("GET /mattermost-report/v1/jobs/{job}/{action}", m.reportHTTP)
 	mux.HandleFunc("POST /mattermost-report/v1/jobs/{job}/{action}", m.reportHTTP)
 	lookup := func(report bool) func(context.Context, agentcontract.Assignment) error {
@@ -95,20 +103,6 @@ func (m *Manager) Handler() http.Handler {
 		}
 	}
 	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(m.Logger, lookup(false), lookup(true)))
-	schedules, err := scheduleHandler(func(source string) *Engine {
-		for _, c := range m.connections {
-			if c.runtime.Engine.SourceID == source {
-				return c.runtime.Engine
-			}
-		}
-		return nil
-	})
-	if err != nil && m.Logger != nil {
-		m.Logger.Error("schedule witness disabled", "error", err)
-	}
-	if schedules != nil {
-		mux.Handle("POST /internal/schedules/{schedule}/occurrences/{occurrence}", schedules)
-	}
 	health := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 	ready := func(w http.ResponseWriter, _ *http.Request) {
 		for _, c := range m.connections {
