@@ -133,7 +133,7 @@ func TestParticipantModelsRequireConfirmedAudience(t *testing.T) {
 		t.Fatal(reply, err)
 	}
 	reply, err = e.modelReply(t.Context(), store, w, mm.channel, post, []string{"gpt-5.9", "default"})
-	if strings.Contains(reply, "gpt-5.9") {
+	if strings.Contains(reply, "gpt-5.9") || !strings.Contains(reply, "следующего задания") || store.settings[post.ID].Reply != reply {
 		t.Fatal(reply)
 	}
 	if err != nil || store.writes != 1 {

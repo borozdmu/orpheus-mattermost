@@ -215,8 +215,26 @@ func (c *Client) Run(ctx context.Context, sid, rid string) (conversation.Run, er
 	if e != nil {
 		return conversation.Run{}, e
 	}
-	v, e := decode[api.Run](c.api.GetRun(ctx, s, r)) //nolint:bodyclose // decode owns and closes the response body.
+	v, e := c.nativeRun(ctx, s, r)
 	return run(v), e
+}
+
+func (c *Client) nativeRun(ctx context.Context, sid, rid uuid.UUID) (api.Run, error) {
+	return decode[api.Run](c.api.GetRun(ctx, sid, rid)) //nolint:bodyclose // decode owns and closes the response body.
+}
+
+// CompletedScheduleText reads only the final assistant message of this exact
+// accepted run. No message-history fallback or subsequent run is eligible.
+func (c *Client) CompletedScheduleText(ctx context.Context, sid, rid uuid.UUID) (string, error) {
+	r, err := c.nativeRun(ctx, sid, rid)
+	m := r.FinalMessage
+	if err != nil || r.ID != rid || r.SessionID != sid || r.Status != api.RunStatusCompleted ||
+		r.FinishedAt == nil || r.FinishedAt.IsZero() || r.CancelRequestedAt != nil || r.StopReason != nil ||
+		r.StopMethod != nil || r.Error != nil || m == nil || m.ID == uuid.Nil || m.Role != api.Assistant ||
+		m.SessionID != sid || m.RunID != rid || m.Text == "" {
+		return "", errors.New("schedule result unconfirmed")
+	}
+	return m.Text, nil
 }
 func (c *Client) History(ctx context.Context, id string) ([]conversation.Message, error) {
 	sid, err := uuid.Parse(id)
