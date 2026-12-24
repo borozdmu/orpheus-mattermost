@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
@@ -465,15 +466,64 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 		BeforeRun: *want.BeforeRun, AfterRun: *want.AfterRun}, nil
 }
 
+var (
+	skillRevisionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}:[0-9a-f]{64}:skills:[0-9a-f]{64}$`)
+	postHashPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// Match Core's modelReceipt and modelInputHash. Only Core can set the reason.
+func skillRefusalInput(key string, w config.Workflow, e conversation.Envelope, a agentcontract.Assignment, input []api.TextMessage) (*api.ModelRefusal, error) {
+	invalid := errors.New("cannot confirm Mattermost skill update input")
+	id, err := uuid.Parse(key)
+	route := agentcontract.Route{Connector: "mattermost", Source: e.Source, Chat: e.Channel, Thread: e.Root, Message: e.Anchor}
+	if err != nil || id == uuid.Nil || !w.RetainsRevision(e.Revision) || !skillRevisionPattern.MatchString(e.Revision) ||
+		config.SkillDigest(e.Revision) != w.SkillBundleSHA256 || len(e.TriggerIDs) == 0 || e.TriggerIDs[0] != e.Anchor ||
+		e.AccessContext == nil || a.InvocationID != e.AccessContext.InvocationID || a.Delivery != route {
+		return nil, invalid
+	}
+	r := &api.ModelRefusal{RequestKey: id, Anchor: e.Anchor, Revision: e.Revision, Versions: make([]api.RefusedVersion, len(e.TriggerIDs))}
+	positions := make(map[string]int, len(e.TriggerIDs))
+	for i, post := range e.TriggerIDs {
+		if _, duplicate := positions[post]; duplicate || !config.ValidID(post) {
+			return nil, invalid
+		}
+		positions[post] = i
+	}
+	for _, v := range e.Versions {
+		i, trigger := positions[v.ID]
+		if !trigger {
+			continue
+		}
+		if r.Versions[i].ID != "" || v.EditedAt < 0 || !postHashPattern.MatchString(v.Hash) {
+			return nil, invalid
+		}
+		r.Versions[i] = api.RefusedVersion{ID: v.ID, EditAt: v.EditedAt, Sha256: v.Hash}
+	}
+	for _, v := range r.Versions {
+		if v.ID == "" {
+			return nil, invalid
+		}
+	}
+	h := sha256.New()
+	for _, m := range input {
+		if !utf8.ValidString(m.Text) {
+			return nil, invalid
+		}
+		_, _ = io.WriteString(h, m.Text)
+	}
+	r.InputHash = hex.EncodeToString(h.Sum(nil))
+	return r, nil
+}
+
 // Run last, after CreateRun has been encoded and signed. Only the transaction
 // creating the reservation may authorize this exact request, once.
-func (c *Client) claimFileScriptAttempt(sid uuid.UUID, key string, e conversation.Envelope, body []byte) api.RequestEditorFn {
+func (c *Client) claimFileScriptAttempt(sid uuid.UUID, key string, e conversation.Envelope, body []byte, refusal *api.ModelRefusal) api.RequestEditorFn {
 	return func(ctx context.Context, req *http.Request) error {
 		id, err := uuid.Parse(key)
 		if err != nil || req.Header.Get("Idempotency-Key") != key || e.Anchor == "" || !slices.Contains(e.TriggerIDs, e.Anchor) {
 			return errors.New("invalid file script submission")
 		}
-		claim := api.FileScriptClaim{Anchor: e.Anchor, TriggerPostIds: e.TriggerIDs, RequestSha256: attachments.Hash(body)}
+		claim := api.FileScriptClaim{Anchor: e.Anchor, TriggerPostIds: e.TriggerIDs, RequestSha256: attachments.Hash(body), RefusalInput: refusal}
 		sign := func(_ context.Context, attempt *http.Request) error {
 			if e.AccessContext != nil && e.AccessContext.Assignment != nil {
 				if err := agentcontract.SignFileScriptAttemptRequest(attempt, os.Getenv("ORPHEUS_AUDIENCE_SECRET"), sid); err != nil {
@@ -678,10 +728,21 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	}
 	var result api.Accepted
 	var editors []api.RequestEditorFn
+	var refusal *api.ModelRefusal
+	skillUpdate := w.ParticipantRouting && w.SkillBundleSHA256 != "" && runBody.FileScripts != nil
+	if skillUpdate && (access == nil || access.Assignment == nil || predecessor == "") {
+		return conversation.Accepted{}, errors.New("missing Mattermost skill update assignment or previous run")
+	}
 	if w.ParticipantRouting && e.Report == nil && access != nil && access.Assignment != nil {
 		a, err := agentcontract.Decode(*access.Assignment)
 		if err != nil {
 			return conversation.Accepted{}, err
+		}
+		if skillUpdate {
+			refusal, err = skillRefusalInput(key, w, e, a, input)
+			if err != nil {
+				return conversation.Accepted{}, err
+			}
 		}
 		if a.ContinuousRun {
 			editors = append(editors, func(_ context.Context, req *http.Request) error {
@@ -748,8 +809,14 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 			result, err = decode[api.Accepted](c.api.CreateRun(ctx, sid, params, runBody, editors...)) //nolint:bodyclose // decode owns and closes the response body.
 			break
 		}
-		editors = append(editors, c.claimFileScriptAttempt(sid, key, e, b))
-		result, err = decode[api.Accepted](c.api.CreateRunWithBody(ctx, sid, params, "application/json", bytes.NewReader(b), editors...)) //nolint:bodyclose // decode owns and closes the response body.
+		editors = append(editors, c.claimFileScriptAttempt(sid, key, e, b, refusal))
+		res, sendErr := c.api.CreateRunWithBody(ctx, sid, params, "application/json", bytes.NewReader(b), editors...) //nolint:bodyclose // decode closes the response.
+		result, err = decode[api.Accepted](res, sendErr)
+		// A conflict from CreateRun can race the first submission. Only the
+		// reservation editor can report this code as a definitive refusal.
+		if res != nil && res.StatusCode == http.StatusConflict && Code(err) == "file_script_attempt_conflict" {
+			return conversation.Accepted{}, errors.New("file script submission outcome not confirmed by Orpheus")
+		}
 	case "message":
 		sid, parseErr := uuid.Parse(sessionID)
 		if parseErr != nil {

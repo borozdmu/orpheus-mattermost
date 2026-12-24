@@ -150,6 +150,15 @@ its own manifest and digest. Include the outgoing template in the compatible
 list and keep the original physical templates eligible. Reconcile pending
 attempts before switching releases. Removing the digest cannot undo an update.
 
+A signed skill transition includes the input digest and ordered post versions
+in the reservation. Core alone determines the final refusal. On restart,
+match the original session, request and post versions before recovering a
+missing notice. Recheck the audience before delivery. A failed reservation
+by itself never permits a retry. If Core also confirms loss of the sandbox
+for that exact reservation, an edit still requires a valid grant. A changed
+request cannot use the grant for the original post. Ask the author to send
+a new message. Keep a compatible receiver while reconciling pending notices.
+
 Suggested workflow text:
 
 > Do not edit input files in place. If you need to attach a result, read

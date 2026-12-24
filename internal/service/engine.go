@@ -555,18 +555,37 @@ func joinedInput(messages []conversation.InputMessage) string {
 	return out.String()
 }
 
-// A reservation never proves acceptance. All statuses, including failed,
-// exclude the original trigger posts from automatic submission. A new
-// batch or a deleted sandbox can change the request key but not those IDs.
+// A reservation never proves acceptance. Keep unresolved posts out of every batch.
 type scriptReservations map[string]bool
 
-func reservedScriptPosts(snapshot conversation.Snapshot) scriptReservations {
+// A terminal refusal covers exact versions. All other reservations still
+// block by post ID, including any incomplete or uncertain attempt.
+func versionedSkillRefusal(key conversation.Key, s conversation.Session, attempt api.FileScriptAttempt) bool {
+	if attempt.Status != api.FileScriptAttemptStatusFailed || attempt.Reason != nil || s.ModelRefusals == nil || !s.SandboxUnavailable() {
+		return false
+	}
+	for _, r := range *s.ModelRefusals {
+		if r.RequestKey != attempt.RequestKey || r.Anchor != attempt.Anchor || r.Reason == nil || *r.Reason != "session_unavailable" || refusalNotice(r) == "" {
+			continue
+		}
+		env, ok := refusedModelInput(key, s, r)
+		if ok && slices.Equal(env.TriggerIDs, attempt.TriggerPostIds) {
+			return true
+		}
+	}
+	return false
+}
+
+func reservedScriptPosts(key conversation.Key, snapshot conversation.Snapshot) scriptReservations {
 	held := scriptReservations{}
 	for _, s := range snapshot.Sessions {
 		if s.FileScriptAttempts == nil {
 			continue
 		}
 		for _, attempt := range *s.FileScriptAttempts {
+			if versionedSkillRefusal(key, s, attempt) {
+				continue
+			}
 			// A partial list must not release the reserved anchor.
 			if attempt.Anchor != "" {
 				held[attempt.Anchor] = true
@@ -755,7 +774,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		traceFrom(ctx).log("queue", "waiting", "draining")
 		return nil
 	}
-	held := reservedScriptPosts(snapshot)
+	held := reservedScriptPosts(key, snapshot)
 	refused, noticeErr := e.recoverModelRefusals(ctx, w, p, snapshot)
 	if noticeErr != nil {
 		// Keep the notice retryable without blocking independent input.
@@ -1458,7 +1477,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return s.ID == p.Session && s.ExternalKey == key.External()
 		})
 		if i < 0 {
-			return errors.New("Mattermost skill session not confirmed by Orpheus")
+			return errors.New("skill session not confirmed by Orpheus")
 		}
 		if sessions[i].SandboxUnavailable() {
 			e.clear(key)
@@ -1611,9 +1630,9 @@ var terminalRejections = []string{"service_credentials_conflict", "incompatible_
 func rejectionText(code string) string {
 	switch code {
 	case "session_unavailable":
-		return "Среда недоступна. Упомяните меня снова и приложите файлы."
+		return "Среда недоступна. Пришлите вопрос и файлы новым сообщением."
 	case "file_script_attempt_conflict":
-		return "Вопрос не принят при обновлении. Упомяните меня снова."
+		return "Не удалось принять вопрос. Пришлите его новым сообщением."
 	case "incompatible_model_profile":
 		// A single part at the minimum supported post size keeps the notice
 		// identity stable across restarts with a different size limit.

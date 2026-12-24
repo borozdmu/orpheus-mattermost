@@ -19,6 +19,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -815,6 +816,8 @@ func TestContinuousAssignmentSignsBothAdmissions(t *testing.T) {
 func checkSignedAdmissions(t *testing.T, digest string) {
 	t.Helper()
 	before, after := fileCommands(digest)
+	first, second := strings.Repeat("a", 26), strings.Repeat("b", 26)
+	thread := conversation.Key{Source: "source", Workflow: "finance", Channel: "room", Root: "root"}
 	secret := strings.Repeat("x", 40)
 	t.Setenv("ORPHEUS_AUDIENCE_SECRET", secret)
 	sid := uuid.NewString()
@@ -828,8 +831,8 @@ func checkSignedAdmissions(t *testing.T, digest string) {
 			t.Error("unsigned admission", err, parseErr)
 		}
 		if r.URL.Path == agentcontract.FileScriptAttemptPath(uuid.MustParse(sid)) {
-			if json.Unmarshal(body, &claim) != nil || claim.Anchor != "request" ||
-				!slices.Equal(claim.TriggerPostIds, []string{"request", "second"}) {
+			if json.Unmarshal(body, &claim) != nil || claim.Anchor != first ||
+				!slices.Equal(claim.TriggerPostIds, []string{first, second}) {
 				t.Error("wrong script reservation")
 			}
 			claimed = key
@@ -865,7 +868,7 @@ func checkSignedAdmissions(t *testing.T, digest string) {
 	}
 	w := config.Workflow{AgentID: "finance", ParticipantRouting: true, Access: &config.Access{ConnectorInput: true}, Services: []string{"kord"}, Mattermost: config.Endpoint{TokenEnv: "PRIVATE_BOT_TOKEN"}}
 	actor := agentcontract.Principal{Namespace: "mm", ID: "owner", PrincipalID: "42"}
-	a := agentcontract.Assignment{Schema: agentcontract.Version, ContinuousRun: true, InvocationID: uuid.New(), Agent: "finance", Author: actor, Readers: []agentcontract.Principal{actor}, Delivery: agentcontract.Route{Connector: "mattermost", Source: "source", Chat: "room", Thread: "root", Message: "request"}, Audience: agentcontract.Audience{Kind: "exact", Instance: "source", ChannelID: "room", ChannelType: "P", Complete: true}, Confirmation: agentcontract.Confirmation{ObservedAt: time.Now().UTC()}, Text: "sample"}
+	a := agentcontract.Assignment{Schema: agentcontract.Version, ContinuousRun: true, InvocationID: thread.Invocation(first), Agent: "finance", Author: actor, Readers: []agentcontract.Principal{actor}, Delivery: agentcontract.Route{Connector: "mattermost", Source: thread.Source, Chat: thread.Channel, Thread: thread.Root, Message: first}, Audience: agentcontract.Audience{Kind: "exact", Instance: thread.Source, ChannelID: thread.Channel, ChannelType: "P", Complete: true}, Confirmation: agentcontract.Confirmation{ObservedAt: time.Now().UTC()}, Text: "sample"}
 	if err = a.Seal(secret); err != nil {
 		t.Fatal(err)
 	}
@@ -873,27 +876,48 @@ func checkSignedAdmissions(t *testing.T, digest string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := conversation.Envelope{ConnectorInput: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(raw)), InvocationID: a.InvocationID}}
+	e := conversation.Envelope{Source: thread.Source, Workflow: thread.Workflow, Channel: thread.Channel, Root: thread.Root,
+		ConnectorInput: true, AccessContext: &api.AccessContext{Assignment: new(json.RawMessage(raw)), InvocationID: a.InvocationID}}
+	var previous string
 	for _, session := range []string{"", sid} {
-		if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, session, "", ""); err != nil {
+		got, err := client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, session, "", "")
+		if err != nil {
 			t.Fatal(err)
 		}
+		previous = got.RunID
 	}
 	w.Access.ConnectorInput, e.ConnectorInput = false, false
 	w.SkillBundleSHA256 = digest
-	e.Anchor, e.TriggerIDs = "request", []string{"request", "second"}
+	w.EffectiveRevision = "1:" + strings.Repeat("c", 64)
+	if digest != "" {
+		w.EffectiveRevision += ":skills:" + digest
+	}
+	e.Revision, e.Anchor, e.TriggerIDs = w.EffectiveRevision, first, []string{first, second}
+	e.Versions = []conversation.Version{
+		conversation.PostVersion(mattermost.Post{ID: first, Message: "sample"}),
+		conversation.PostVersion(mattermost.Post{ID: second, Message: "second", EditAt: 123}),
+	}
 	e.FileScripts = &api.FileScripts{ExpectedBeforeRunSha256: attachments.Hash([]byte("previous command with installers\n")),
 		ExpectedAfterRunSha256: sandbox.PreviousAfterRunSHA256, BeforeRun: before, AfterRun: after}
-	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", ""); err != nil {
+	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", previous); err != nil {
 		t.Fatal(err)
 	}
+	var want *api.ModelRefusal
+	if digest != "" {
+		want = &api.ModelRefusal{RequestKey: uuid.MustParse(thread.Operation(first, "run", sid, previous)),
+			Anchor: first, Revision: e.Revision, InputHash: attachments.Hash([]byte("sample")),
+			Versions: []api.RefusedVersion{{ID: first, Sha256: e.Versions[0].Hash}, {ID: second, EditAt: 123, Sha256: e.Versions[1].Hash}}}
+	}
+	if !reflect.DeepEqual(claim.RefusalInput, want) {
+		t.Fatal("signed reservation does not match the exact input versions")
+	}
 	for _, target := range [][2]string{{"", ""}, {sid, uuid.NewString()}} {
-		if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, target[0], target[1], ""); err == nil {
+		if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, target[0], target[1], previous); err == nil {
 			t.Fatal("script update outside CreateRun")
 		}
 	}
 	e.FileScripts.AfterRun += "# changed"
-	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", ""); err == nil {
+	if _, err = client.Submit(t.Context(), w, e, []conversation.InputMessage{{Text: "sample"}}, sid, "", previous); err == nil {
 		t.Fatal("sent a modified pair")
 	}
 	if !slices.Equal(calls, []string{"/api/v1/sessions", "/api/v1/sessions/" + sid + "/runs", agentcontract.FileScriptAttemptPath(uuid.MustParse(sid)), "/api/v1/sessions/" + sid + "/runs"}) {
