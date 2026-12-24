@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -19,9 +20,11 @@ import (
 // Keep diagnostics outside the durable conversation. Never pass posts, receipt
 // blobs, service responses, workflow names or error strings to the logger.
 type messageTrace struct {
-	logger               *slog.Logger
-	bot, chat, root, run string
-	ids                  []string
+	logger                  *slog.Logger
+	bot, chat, root, run    string
+	ids                     []string
+	answerPart, answerParts int
+	journalUnconfirmed      bool
 }
 
 func (e *Engine) trace(key conversation.Key, ids ...string) messageTrace {
@@ -43,6 +46,12 @@ func (t messageTrace) record(stage, result, reason, reply string) {
 	}
 	if config.ValidID(reply) {
 		attrs = append(attrs, slog.String("reply_id", reply))
+	}
+	if t.answerParts > 1 {
+		attrs = append(attrs, slog.String("answer_part", strconv.Itoa(t.answerPart)), slog.String("answer_parts", strconv.Itoa(t.answerParts)))
+		if t.journalUnconfirmed {
+			attrs = append(attrs, slog.String("journal", "unconfirmed"))
+		}
 	}
 	if id, err := uuid.Parse(t.run); err == nil && id.String() == t.run && id != uuid.Nil {
 		attrs = append(attrs, slog.String("run_id", t.run))
@@ -206,10 +215,19 @@ func (t messageTrace) delivered(kind, reply string, attempted bool, err error) {
 	}
 }
 
-// Called only for a newly attempted publication, never for a replay of an
-// already verified receipt. A multipart answer has a distinct ID per part.
+// A later receipt can confirm a previously uncertain part. Report the same
+// one-based position for both events without changing the stored receipt.
 func (t messageTrace) observe(r delivery.Receipt, reply string, attempted bool, err error) {
-	t.delivered(deliveryKind(r), reply, attempted, err)
+	kind := deliveryKind(r)
+	if kind == "answer" && r.Parts > 1 && r.Part >= 0 && r.Part < r.Parts {
+		t.answerPart, t.answerParts = r.Part+1, r.Parts
+		if errors.Is(err, delivery.ErrUnconfirmed) && config.ValidID(reply) {
+			t.journalUnconfirmed = true
+			t.record("delivery", "sent", kind, reply)
+			return
+		}
+	}
+	t.delivered(kind, reply, attempted, err)
 }
 
 // traceSkip runs under Runtime.mu. Both the live feed and periodic scans see

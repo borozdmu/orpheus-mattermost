@@ -352,12 +352,14 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	if !exists || actual.ID == "" {
 		return ErrUnconfirmed
 	}
+	// The observer can already identify the verified Mattermost post even
+	// if Core's acknowledgement is lost. Still return the confirmation error.
+	reply = actual.ID
 	if p.Journal != nil {
 		if err := p.confirm(ctx, rec, claim.Attempt.AttemptID, actual.ID); err != nil {
 			return err
 		}
 	}
-	reply = actual.ID
 	for _, a := range rec.Attachments {
 		ok, e := p.verified(ctx, actual, a)
 		if e != nil {
