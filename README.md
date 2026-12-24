@@ -317,6 +317,15 @@ internal account and agent grant. An unknown account, denial or unavailable
 directory blocks admission. Bot and peer checks remain part of the binding.
 The directory credential stays with the receiver.
 
+For the CXAssist scheduled service check, run `orpheus-mattermost check-cxassist-route`
+with the receiver's current configuration. Supply one JSON object on standard
+input with `source`, `bot_id`, `chat`, `channel_type` (private channel, `P`) and
+`policy_space_id`. The command uses the receiver's workflow selection rules.
+It prints only `EffectiveRevision` and `match`. On mismatch the revision is empty
+and the command exits with status 1. It makes no network requests. Confirm the
+channel type and current readers independently before registering the check.
+Repeat the comparison after a role change.
+
 For shared Box roles, the common assignment and complete current-reader checks,
 see [corporate bindings](docs/CORPORATE.md). Public-team access is explicit and
 fails closed unless unrestricted membership visibility is proven.

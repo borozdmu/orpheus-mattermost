@@ -23,13 +23,21 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		slog.Error("command failed", "error", err.Error())
+		if !errors.Is(err, errCXRoute) {
+			slog.Error("command failed", "error", err.Error())
+		}
 		os.Exit(1)
 	}
 }
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: orpheus-mattermost serve|validate|healthcheck|export-checkpoint|list-channel-admission-bindings|check-channel-admission|check-accepted-file")
+		return errors.New("usage: orpheus-mattermost serve|validate|healthcheck|export-checkpoint|list-channel-admission-bindings|check-channel-admission|check-accepted-file|check-cxassist-route")
+	}
+	if args[0] == "check-cxassist-route" {
+		if len(args) != 1 {
+			return errCXRoute
+		}
+		return checkCXAssistRoute(os.Stdin, os.Stdout)
 	}
 	if args[0] == "check-accepted-file" {
 		return checkAcceptedFile(args[1:])
