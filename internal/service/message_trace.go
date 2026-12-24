@@ -83,7 +83,7 @@ func submissionResult(code string) (string, string, string) {
 	switch code {
 	case "service_access_denied", "input_subject_denied":
 		return "run", "denied", code
-	case "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "unknown_template", "unknown_service":
+	case "service_credentials_conflict", "invocation_already_accepted", "access_context_required", "invalid_service_scope", "request_too_large", "environment_too_large", "validation_error", "unknown_profile", "incompatible_model_profile", "unknown_template", "unknown_service":
 		return "run", "failed", code
 	case "service_scope_changed", "run_not_accepting_messages", "capacity_exceeded":
 		return "queue", "waiting", code
