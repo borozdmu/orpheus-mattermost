@@ -187,6 +187,59 @@ func Permalinks(body, base string) []string {
 	}
 	return ids
 }
+
+func postLinks(p mattermost.Post, base string) []string {
+	body := p.Message
+	if len(p.Metadata) > 0 {
+		body += "\n" + string(p.Metadata)
+	}
+	return Permalinks(body, base)
+}
+
+// Reserve the link budget for the current batch before using it for history.
+// Keep the original order within each group and render the thread unchanged.
+func (b Builder) contextLinks(posts []mattermost.Post, mandatory map[string]bool) (links []string, direct int) {
+	for _, current := range []bool{true, false} {
+		for _, p := range posts {
+			if mandatory[p.ID] != current {
+				continue
+			}
+			for _, id := range postLinks(p, b.Workflow.Mattermost.BaseURL) {
+				if len(links) == b.Workflow.Links.MaxLinks {
+					return links, direct
+				}
+				if !slices.Contains(links, id) {
+					links = append(links, id)
+					if current {
+						direct++
+					}
+				}
+			}
+		}
+	}
+	return links, direct
+}
+
+// The file handler spends the batch budget in manifest order. Keep the
+// chronological order of messages and the per-post order of files intact.
+func prioritizeFiles(files []attachments.InputFile, mandatory map[string]bool, direct []string, root string) {
+	rank := func(id string) int {
+		switch {
+		case mandatory[id]:
+			return 0
+		case slices.Contains(direct, id):
+			return 1
+		case id == root:
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortStableFunc(files, func(a, b attachments.InputFile) int {
+		return rank(a.PostID) - rank(b.PostID)
+	})
+}
+
 func postCost(p mattermost.Post) int {
 	props, _ := json.Marshal(p.Props)
 	return len(p.Message) + len(props) + len(p.Metadata) + 256 + len(p.FileIDs)*512
@@ -431,6 +484,8 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 	}
 	for count := len(triggers); count > 0; count-- {
 		budget := min(b.Workflow.InitialContextTokens*3, b.Config.MaxRequestBytes/3)
+		compact := false
+	retry:
 		for {
 			cutoff := end
 			if count < len(triggers) {
@@ -465,6 +520,22 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 				mandatory[deferred] = true
 			}
 			chosen := initialContext(eligible, mandatory, key.Root, budget)
+			// The token estimate limits passive history. In a shortened thread,
+			// keep the eligible original request and direct references ahead
+			// of adjacent posts. The encoded API and file limits still apply.
+			if !compact && b.Workflow.Access == nil && budget > 0 && len(chosen) < len(eligible) {
+				compact = slices.ContainsFunc(eligible, func(p mattermost.Post) bool {
+					if p.ID == key.Root && postCost(p) > budget {
+						return true
+					}
+					return (mandatory[p.ID] || p.ID == key.Root) && *b.Workflow.Links.Enabled && len(postLinks(p, b.Workflow.Mattermost.BaseURL)) > 0
+				})
+			}
+			if compact && budget > 0 {
+				chosen = slices.DeleteFunc(slices.Clone(eligible), func(p mattermost.Post) bool {
+					return p.ID != key.Root && !mandatory[p.ID]
+				})
+			}
 			delete(mandatory, deferred)
 			e := Envelope{Schema: 1, Source: key.Source, Workflow: key.Workflow, Revision: b.Workflow.EffectiveRevision, Channel: key.Channel, Root: key.Root, Anchor: anchor.ID, WindowEnd: cutoff, Kind: "initial", Render: Render{renderVersion, b.Workflow.MaxPostChars, *b.Workflow.SendCommentary}}
 			e.ConnectorInput = b.Workflow.Access != nil && b.Workflow.Access.ConnectorInput
@@ -605,46 +676,48 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 				}
 			}
 			threadCount := len(messages)
-			if b.Workflow.Access == nil && len(chosen) < len(eligible) {
-				appendMessage("", fmt.Sprintf("[Context omitted: %d posts, %s — %s]\n", len(eligible)-len(chosen), time.UnixMilli(eligible[0].CreateAt).UTC().Format(time.RFC3339), time.UnixMilli(eligible[len(eligible)-1].CreateAt).UTC().Format(time.RFC3339)))
-			}
+			var links []string
+			var direct int
 			if b.Workflow.Access == nil && *b.Workflow.Links.Enabled {
-				links := []string{}
-				for _, p := range chosen {
-					body := p.Message
-					if len(p.Metadata) > 0 {
-						body += "\n" + string(p.Metadata)
-					}
-					for _, id := range Permalinks(body, b.Workflow.Mattermost.BaseURL) {
-						if !slices.Contains(links, id) {
-							links = append(links, id)
-						}
-					}
+				linkBudget := budget
+				if compact {
+					linkBudget = b.Config.MaxRequestBytes / 2
 				}
-				for _, id := range links[:min(len(links), b.Workflow.Links.MaxLinks)] {
+				links, direct = b.contextLinks(chosen, mandatory)
+				for i, id := range links {
 					p, err := b.Source.Post(ctx, id)
-					if err != nil || p.DeleteAt != 0 {
+					if err != nil || p.ID != id || p.DeleteAt != 0 {
 						appendMessage("", fmt.Sprintf("[Linked post %s: unavailable]\n", id))
 						continue
 					}
-					if p.ChannelID == key.Channel && p.Root() == key.Root {
-						if !seen[p.ID] {
-							origin := "thread"
-							if v, ok := knownVersions[p.ID]; !initial && ok && v == PostVersion(p) {
-								origin = "thread_reference"
-							}
-							if origin != "thread_reference" && postCost(p) > min(budget, b.Config.MaxRequestBytes/2)-totalBytes {
-								appendMessage("", fmt.Sprintf("[Linked post %s: context_limit_exceeded]\n", p.ID))
-								continue
-							}
-							if err := write(p, origin); err != nil {
-								return Envelope{}, nil, err
-							}
-						}
+					sameThread := p.ChannelID == key.Channel && p.Root() == key.Root
+					if seen[id] || pendingTriggers[id] {
 						continue
 					}
-					if postCost(p) > min(budget, b.Config.MaxRequestBytes/2)-totalBytes {
-						appendMessage("", fmt.Sprintf("[Linked post %s: context_limit_exceeded]\n", p.ID))
+					origin := "thread"
+					if v, ok := knownVersions[id]; sameThread && !initial && ok && v == PostVersion(p) {
+						origin = "thread_reference"
+					}
+					remaining := linkBudget - totalBytes - postCost(p)
+					// An estimate that includes the old root cannot disqualify a
+					// direct target. In compact mode let FitsInput decide on the
+					// encoded request, unless the text alone exceeds the hard limit.
+					tooLarge := remaining < 0
+					if compact && i < direct {
+						tooLarge = len(p.Message) >= inputByteLimit(b.Config.MaxRequestBytes)
+					}
+					if origin != "thread_reference" && tooLarge {
+						if !compact && budget > 0 {
+							compact = true
+							continue retry
+						}
+						appendMessage("", fmt.Sprintf("[Linked post %s: context_limit_exceeded]\n", id))
+						continue
+					}
+					if sameThread {
+						if err := write(p, origin); err != nil {
+							return Envelope{}, nil, err
+						}
 						continue
 					}
 					linked, err := b.Source.Thread(ctx, p.ID)
@@ -652,16 +725,22 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 						appendMessage("", fmt.Sprintf("[Linked post %s: unavailable]\n", id))
 						continue
 					}
-					selection := linkedSelection(linked, p.ID, p.Root(), b.Workflow.Links.MaxPosts)
-					remaining := min(budget, b.Config.MaxRequestBytes/2) - totalBytes - postCost(p)
-					// Reserve room for the exact linked target before optional neighboring posts.
+					limit := b.Workflow.Links.MaxPosts
+					if compact {
+						limit = 1
+					}
+					selection := linkedSelection(linked, id, p.Root(), limit)
+					if len(selection) == 0 {
+						appendMessage("", fmt.Sprintf("[Linked post %s: unavailable]\n", id))
+						continue
+					}
 					for _, lp := range selection {
-						if lp.ID != p.ID {
-							if postCost(lp) > remaining {
-								appendMessage("", fmt.Sprintf("[Linked post %s: context_limit_exceeded]\n", lp.ID))
-								continue
-							}
+						if lp.ID != id && !seen[lp.ID] && lp.DeleteAt == 0 {
 							remaining -= postCost(lp)
+							if remaining < 0 {
+								compact = true
+								continue retry
+							}
 						}
 						if lp.DeleteAt == 0 {
 							if err := write(lp, "linked_thread"); err != nil {
@@ -671,6 +750,17 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 					}
 				}
 			}
+			if b.Workflow.Access == nil && len(chosen) < len(eligible) {
+				omitted := 0
+				for _, p := range eligible {
+					if !seen[p.ID] {
+						omitted++
+					}
+				}
+				if omitted > 0 {
+					appendMessage("", fmt.Sprintf("[Context omitted: %d posts, %s — %s]\n", omitted, time.UnixMilli(eligible[0].CreateAt).UTC().Format(time.RFC3339), time.UnixMilli(eligible[len(eligible)-1].CreateAt).UTC().Format(time.RFC3339)))
+				}
+			}
 			// Keep the thread in chronological order. Put optional linked context
 			// and notices before it so turn/start receives its latest post.
 			ordered := make([]InputMessage, 0, len(messages))
@@ -678,6 +768,8 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			messages = append(ordered, messages[:threadCount]...)
 			if transferred != nil {
 				messages = append(messages, transferred.messages...)
+			} else {
+				prioritizeFiles(e.Request.Files, mandatory, links[:direct], key.Root)
 			}
 			fits, err := FitsInput(messages, e, b.Config.MaxRequestBytes)
 			if err != nil {
@@ -686,7 +778,25 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			if fits {
 				return e, messages, nil
 			}
-			if budget > 0 {
+			switch {
+			case compact && transferred == nil:
+				e, messages, fits, err = b.fitCompact(e, messages, mandatory, links, direct, deferred)
+				if err != nil {
+					return Envelope{}, nil, err
+				}
+				if fits {
+					return e, messages, nil
+				}
+				// Even the required messages alone do not fit. Split the batch.
+			case compact:
+				// Keep the saved clarification intact while trimming fresh history.
+				compact = budget > 0
+				budget = 0
+				continue
+			case budget > 0 && b.Workflow.Access == nil && (len(links) > 0 || len(messages) > maxInputMessages):
+				compact = true
+				continue
+			case budget > 0:
 				budget /= 2
 				continue
 			}
@@ -708,13 +818,13 @@ func linkedSelection(posts []mattermost.Post, target, root string, limit int) []
 			indices = append(indices, i)
 		}
 	}
-	at := 0
-	for i, p := range posts {
-		if p.ID == target {
-			at = i
-			add(i)
-		}
+	at := slices.IndexFunc(posts, func(p mattermost.Post) bool {
+		return p.ID == target && p.Root() == root && p.DeleteAt == 0
+	})
+	if at < 0 {
+		return nil
 	}
+	add(at)
 	for i, p := range posts {
 		if p.ID == root {
 			add(i)
@@ -742,6 +852,59 @@ func PostVersion(p mattermost.Post) Version {
 	return Version{p.ID, p.EditAt, attachments.ObjectHash(content)}
 }
 
+// A compact request can still overflow after JSON escaping, file metadata
+// or message counts. Admit the already authorized posts in priority order.
+// Keep their original rendering and discard all metadata for omitted posts.
+func (b Builder) fitCompact(e Envelope, messages []InputMessage, mandatory map[string]bool, links []string, direct int, deferred string) (Envelope, []InputMessage, bool, error) {
+	selected := map[string]bool{}
+	for _, m := range messages {
+		if m.PostID != "" {
+			selected[m.PostID] = mandatory[m.PostID] || m.PostID == deferred
+		}
+	}
+	build := func() (Envelope, []InputMessage, bool, error) {
+		candidate := e
+		candidate.ContextIDs = slices.DeleteFunc(slices.Clone(e.ContextIDs), func(id string) bool { return !selected[id] })
+		candidate.Versions = slices.DeleteFunc(slices.Clone(e.Versions), func(v Version) bool { return !selected[v.ID] })
+		candidate.Request.Files = slices.DeleteFunc(slices.Clone(e.Request.Files), func(f attachments.InputFile) bool { return !selected[f.PostID] })
+		items := slices.DeleteFunc(slices.Clone(messages), func(m InputMessage) bool { return !selected[m.PostID] })
+		ok, err := FitsInput(items, candidate, b.Config.MaxRequestBytes)
+		return candidate, items, ok, err
+	}
+	best, items, ok, err := build()
+	if err != nil || !ok {
+		return best, items, ok, err
+	}
+	order := slices.Insert(slices.Clone(links), direct, e.Root)
+	order = append(order, "") // Context notices are optional.
+	for i, id := range order {
+		if id != "" {
+			if used, present := selected[id]; !present || used {
+				continue
+			}
+			if i > direct && !selected[e.Root] {
+				continue
+			}
+		}
+		selected[id] = true
+		candidate, next, fits, err := build()
+		if err != nil {
+			return Envelope{}, nil, false, err
+		}
+		if fits {
+			best, items = candidate, next
+		} else {
+			selected[id] = false
+			if i < direct {
+				messages = slices.Insert(messages, 0, InputMessage{Text: fmt.Sprintf("[Linked post %s: context_limit_exceeded]\n", id)})
+			}
+		}
+	}
+	return best, items, true, nil
+}
+
+func inputByteLimit(maxBytes int) int { return maxBytes * 3 / 4 }
+
 // FitsInput applies the same request and environment budgets during initial
 // construction and when the connector adds a historical file reference.
 func FitsInput(messages []InputMessage, e Envelope, maxBytes int) (bool, error) {
@@ -753,5 +916,5 @@ func FitsInput(messages []InputMessage, e Envelope, maxBytes int) (bool, error) 
 		return false, err
 	}
 	request, _ := json.Marshal(e.Request)
-	return len(messages) <= maxInputMessages && len(encoded) < maxBytes*3/4 && len(request) < 60<<10, nil
+	return len(messages) <= maxInputMessages && len(encoded) < inputByteLimit(maxBytes) && len(request) < 60<<10, nil
 }
