@@ -531,11 +531,16 @@ func TestSubmitSeparatesSessionAndRunEnvironment(t *testing.T) {
 		{refs: []string{"WORKER_TOKEN_A"}, services: []string{"gitlab"}},
 	} {
 		refs, services := selection.refs, selection.services
+		var selected *string
+		if len(refs) != 0 {
+			selected = new("test--new")
+		}
 		for _, operation := range []string{"session", "run", "message"} {
 			t.Run(operation+strconv.Itoa(len(refs))+strconv.Itoa(len(services)), func(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var body struct {
-						AllowMultipleRuns *bool `json:"allow_multiple_runs"`
+						AllowMultipleRuns *bool   `json:"allow_multiple_runs"`
+						ModelProfile      *string `json:"model_profile"`
 						Messages          []struct {
 							Text     string         `json:"text"`
 							Metadata map[string]any `json:"metadata"`
@@ -554,6 +559,16 @@ func TestSubmitSeparatesSessionAndRunEnvironment(t *testing.T) {
 					}
 					if len(body.Messages) != 2 || body.Messages[0].Text != "first" || body.Messages[0].Metadata != nil || body.Messages[1].Text != "hello" || body.Messages[1].Metadata == nil {
 						t.Error("batch order, text or metadata changed")
+					}
+					if operation == "run" && selected != nil {
+						if body.ModelProfile == nil || *body.ModelProfile != *selected {
+							t.Error("selected model missing on next run")
+						}
+					} else if body.ModelProfile != nil {
+						t.Error("unexpected model override")
+					}
+					if _, ok := body.Messages[1].Metadata["model_profile"]; ok {
+						t.Error("model override in message metadata")
 					}
 					if operation == "session" {
 						if body.AllowMultipleRuns == nil || !*body.AllowMultipleRuns {
@@ -594,7 +609,7 @@ func TestSubmitSeparatesSessionAndRunEnvironment(t *testing.T) {
 				if operation == "message" {
 					runID = uuid.NewString()
 				}
-				if _, err := client.Submit(t.Context(), workflow, conversation.Envelope{}, []conversation.InputMessage{{Text: "first"}, {Text: "hello"}}, sessionID, runID, ""); err != nil {
+				if _, err := client.Submit(t.Context(), workflow, conversation.Envelope{ModelProfile: selected}, []conversation.InputMessage{{Text: "first"}, {Text: "hello"}}, sessionID, runID, ""); err != nil {
 					t.Fatal(err)
 				}
 			})

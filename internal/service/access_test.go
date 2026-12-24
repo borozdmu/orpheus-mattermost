@@ -163,6 +163,11 @@ func TestActiveAuthorFilteredBeforeFiles(t *testing.T) {
 }
 func participantFollowUp(t *testing.T, update bool) (*Engine, *accessAPI, *accessSource, conversation.Key, config.Workflow) {
 	t.Helper()
+	return participantFollowUpFor(t, update, "finance")
+}
+
+func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *accessAPI, *accessSource, conversation.Key, config.Workflow) {
+	t.Helper()
 	e, a, mm, _, key, w := protectedFixture(t)
 	corporateDirectory(t)
 	w.Services = []string{"kord"}
@@ -170,7 +175,7 @@ func participantFollowUp(t *testing.T, update bool) (*Engine, *accessAPI, *acces
 	const priorFile = "ffffffffffffffffffffffffff"
 	const currentFile = "gggggggggggggggggggggggggg"
 	mm.posts[0].FileIDs = []string{priorFile}
-	w.AgentID = "finance"
+	w.AgentID = agent
 	w.PrivateChannels = true
 	w.ParticipantRouting = true
 	w.RetryThreadAccess = true
@@ -954,15 +959,33 @@ func TestParticipantMigrationDoesNotRepublishRetiredOutput(t *testing.T) {
 }
 
 func TestParticipantRejectionSurvivesFileUpgrade(t *testing.T) {
-	e, a, mm, key, w := participantFollowUp(t, true)
-	a.snapshot.Sessions[0].SandboxState = "deleted"
+	testParticipantRejectionSurvivesFileUpgrade(t, "finance", &orpheus.Error{Status: 409, Code: "service_credentials_conflict"})
+}
+
+func TestIncompatibleModelSurvivesFileUpgrade(t *testing.T) {
+	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist"} {
+		t.Run(agent, func(t *testing.T) {
+			testParticipantRejectionSurvivesFileUpgrade(t, agent, &orpheus.Error{Status: 422, Code: "incompatible_model_profile"})
+		})
+	}
+}
+
+func testParticipantRejectionSurvivesFileUpgrade(t *testing.T, agent string, refusalErr *orpheus.Error) {
+	t.Helper()
+	e, a, mm, key, w := participantFollowUpFor(t, true, agent)
+	if refusalErr.Code == "incompatible_model_profile" {
+		w.ParticipantModels = true
+		e.MM = withSelectedModel(mm, w.Profile)
+	} else {
+		a.snapshot.Sessions[0].SandboxState = "deleted"
+	}
 	mm.posts[len(mm.posts)-1].Message = "@orpheus add the formulas"
 	previous := w
 	previous.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
 	if !w.PreviousFileRevision(previous.EffectiveRevision) {
 		t.Fatal("fixture no longer represents the prior file release")
 	}
-	a.failure = &orpheus.Error{Status: 409, Code: "service_credentials_conflict"}
+	a.failure = refusalErr
 	if err := e.Thread(t.Context(), previous, key, mm.channel, true); err != nil {
 		t.Fatal(err)
 	}
@@ -971,17 +994,20 @@ func TestParticipantRejectionSurvivesFileUpgrade(t *testing.T) {
 	}
 	posts := mm.calls
 	old := a.attempts[1].Envelope
+	if w.ParticipantModels && (a.attempts[1].Session != a.snapshot.Sessions[0].ID || old.ModelProfile == nil || *old.ModelProfile != w.Profile+"--new") {
+		t.Fatal("expected to change the model on the existing session")
+	}
 	var refusal delivery.Receipt
 	if err := json.Unmarshal(mm.posts[len(mm.posts)-1].Props[delivery.Property], &refusal); err != nil || refusal.MessageID != "input_rejected" || refusal.Revision != previous.EffectiveRevision {
 		t.Fatal("no confirmed rejection for the previous release", err)
 	}
-	e = &Engine{Config: e.Config, MM: mm, API: a, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
+	e = &Engine{Config: e.Config, MM: e.MM, API: a, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
 	for range 2 {
 		if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
 			t.Fatal(err)
 		}
 		if len(a.attempts) != 2 || mm.calls != posts {
-			t.Fatal("file upgrade replayed a rejected question or posted another notice")
+			t.Fatalf("after upgrade: attempts after initial run=%d, extra notices=%d", len(a.attempts)-1, mm.calls-posts)
 		}
 	}
 	const next = "uuuuuuuuuuuuuuuuuuuuuuuuuu"

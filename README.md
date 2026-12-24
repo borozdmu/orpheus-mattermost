@@ -465,7 +465,9 @@ conflicts, local policies, reports and active runs do not use this retry.
 With `participant_models: true` on a participant route, a verified member
 may use `@bot /model` or send `/model` in a direct message. The receiver
 checks the entire current audience before showing or changing a selection.
-The catalog hides GPT versions below 6.0 and includes other model families. An explicit selection must match a configured profile and effort for this agent. Existing threads retain their profiles.
+The catalog hides GPT versions below 6.0 and includes other model families. An explicit selection must match a configured profile and effort for this agent. The choice applies to the next task in the channel, including existing threads. A running task keeps its model.
+
+Если ядро отклонит несовместимую модель до запуска, бот предложит выбрать другую через `/model` и отправить вопрос заново. Предыдущие вложения сохраняются. Приёмник сам вопрос не повторяет.
 
 ### История при объединении сценариев
 

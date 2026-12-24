@@ -71,6 +71,9 @@ func (k Key) Invocation(anchor string) uuid.UUID {
 }
 
 type Envelope struct {
+	// Freeze the chat choice with this request. Historical message metadata
+	// must never supply an override for a later run.
+	ModelProfile *string `json:"-"`
 	// FileScripts belongs to this outgoing CreateRun only. Never accept it
 	// from message metadata or include executable code in history.
 	FileScripts    *api.FileScripts `json:"-"`

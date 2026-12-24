@@ -37,7 +37,7 @@ func modelArgs(p mattermost.Post, channel mattermost.Channel, bot mattermost.Use
 	return fields[1:], true
 }
 
-func selectedChatModel(settings map[string]mattermost.ModelSetting, base string, before int64, anchor string) string {
+func selectedChatModel(settings map[string]mattermost.ModelSetting, base string, before int64, anchor string) (string, bool) {
 	latest := int64(0)
 	latestID, profile := "", base
 	for id, s := range settings {
@@ -48,7 +48,7 @@ func selectedChatModel(settings map[string]mattermost.ModelSetting, base string,
 			latest, latestID, profile = s.At, id, s.Profile
 		}
 	}
-	return profile
+	return profile, latestID != ""
 }
 
 const unavailableSelection = "Не удалось подтвердить права участников. Настройка модели не изменена."
@@ -99,10 +99,10 @@ func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Work
 	if err != nil {
 		return "Не удалось получить каталог моделей. Повторите команду позже.", nil //nolint:nilerr // Report the catalog outage as a service reply.
 	}
-	current := selectedChatModel(settings, w.Profile, post.CreateAt, post.ID)
+	current, _ := selectedChatModel(settings, w.Profile, post.CreateAt, post.ID)
 	var profile, reply string
 	if w.ParticipantModels {
-		profile, reply = modelcommand.SelectGPT(items, w.Profile, current, args, 6)
+		profile, reply = modelcommand.SelectGPT(items, w.Profile, current, args)
 	} else {
 		profile, reply = modelcommand.Select(items, w.Profile, current, args)
 	}
