@@ -722,6 +722,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		return err
 	}
+	if run != nil && run.Status == "running" && !run.CancelRequested && !w.Draining && w.ParticipantRouting {
+		if _, ok := e.API.(decisionAPI); ok {
+			e.observeDecisions(ctx, w, p, *current, *run)
+		}
+	}
 	postCount := len(p.Posts)
 	for _, s := range snapshot.Sessions {
 		for _, r := range s.Runs {
@@ -754,6 +759,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if w.Draining {
 		traceFrom(ctx).log("queue", "waiting", "draining")
 		return nil
+	}
+	// A decision belongs only to its question, including on a later
+	// reconciliation after the original run has already finished.
+	if w.ParticipantRouting {
+		p.Posts = slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool { return decisionMessage(post, e.Bot.ID) })
 	}
 	held := reservedScriptPosts(snapshot)
 	refused, noticeErr := e.recoverModelRefusals(ctx, w, p, snapshot)
