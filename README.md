@@ -55,11 +55,17 @@ imply that Core accepted the run. A completed run does not establish delivery.
 Only `delivery/sent` confirms a new post. Check the reason to distinguish a
 substantive answer from progress, a model command, an access notice or a
 failure notice. Each part of a split response has a separate reply ID.
+For a split answer, `answer_part` gives the one-based position within the
+message and `answer_parts` gives its total part count. A later receipt can
+confirm the same part without another post. Look for its `delivery/sent`
+event in the same run before interpreting a previous interruption.
+With `journal=unconfirmed`, Mattermost returned a matching post, but Core
+did not acknowledge the receipt. Subsequent parts wait for reconciliation.
 An uncertain result leaves delivery unconfirmed. Never retry a real request
 just to diagnose it.
 
 The trace uses the existing JSON logger and its retention. It records only
-identifiers, timestamps and fixed codes. It does not record conversation
+identifiers, timestamps, part numbers, counts and fixed codes. It does not record conversation
 content, attachment metadata, credential values or remote error messages.
 If no matching event is available, the outcome is unknown. The trace cannot
 reconstruct what happened before it was enabled.

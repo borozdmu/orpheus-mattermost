@@ -19,6 +19,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
+	api "github.com/orpheus-agents/orpheus/client"
 )
 
 const traceReply = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -53,7 +54,7 @@ func (b *traceCapture) count(t *testing.T, id, stage, result, reason string) (in
 		}
 		for key := range m {
 			switch key {
-			case "time", "level", "msg", "transport", "bot_id", "chat_id", "root_id", "message_id", "run_id", "reply_id", "stage", "result", "reason":
+			case "time", "level", "msg", "transport", "bot_id", "chat_id", "root_id", "message_id", "run_id", "reply_id", "stage", "result", "reason", "answer_part", "answer_parts", "journal":
 			default:
 				t.Fatalf("unexpected trace field %q", key)
 			}
@@ -216,6 +217,112 @@ func TestMessageTraceDeliveryFailure(t *testing.T) {
 				t.Fatal("delivery wrongly confirmed")
 			}
 		})
+	}
+}
+
+func TestMessageTraceMissingAnswerPart(t *testing.T) {
+	e, core, mm, _, key := fixture(t)
+	log := captureTrace(t, e)
+	trace := e.trace(key, key.Root)
+	trace.run = uuid.NewString()
+	parts := delivery.Parts(key, uuid.NewString(), trace.run, uuid.NewString(), strings.Repeat(traceSecret, 6), conversation.Render{Version: 2, MaxChars: len([]rune(traceSecret))}, nil)
+	if len(parts) != 6 {
+		t.Fatal("expected six parts")
+	}
+	p := delivery.Publisher{Key: key, BotID: mm.bot, MM: mm, Journal: core, Observe: trace.observe}
+	ctx := t.Context()
+	if err := p.Publish(ctx, parts[0]); err != nil {
+		t.Fatal(err)
+	}
+	p.MM = traceBrokenMM{mm, errors.New(traceSecret)}
+	if err := p.Publish(ctx, parts[1]); !errors.Is(err, delivery.ErrUnconfirmed) {
+		t.Fatalf("lost response: %v", err)
+	}
+	event := log.one(t, key.Root, "delivery", "uncertain", "send_unconfirmed")
+	if event["answer_part"] != "2" || event["answer_parts"] != "6" || event["reply_id"] != "" {
+		t.Fatalf("wrong pending part: %v", event)
+	}
+	// A fresh publisher sees the journal but no post yet. It must not
+	// retry the send, log another failure or publish a separate notice.
+	next := delivery.Publisher{Key: key, BotID: mm.bot, MM: mm, Journal: core, Observe: trace.observe, Attempts: p.Attempts}
+	if err := next.Publish(ctx, parts[1]); !errors.Is(err, delivery.ErrUnconfirmed) || mm.calls != 1 {
+		t.Fatal("replayed unconfirmed delivery")
+	}
+	log.one(t, key.Root, "delivery", "uncertain", "send_unconfirmed")
+	// Make the missing receipt visible on the next thread read.
+	part := parts[1]
+	post, err := mm.Create(ctx, mattermost.CreatePost{ChannelID: key.Channel, RootID: key.Root, Message: part.Text, Props: map[string]any{delivery.Property: part.Receipt}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(ctx, part); err != nil {
+		t.Fatal(err)
+	}
+	n, restored := log.count(t, key.Root, "delivery", "sent", "answer")
+	if n != 2 || restored["reply_id"] != post.ID || restored["answer_part"] != "2" || restored["answer_parts"] != "6" || mm.calls != 2 {
+		t.Fatal("receipt did not confirm the same part exactly once")
+	}
+	for _, remaining := range parts[2:] {
+		if err := next.Publish(ctx, remaining); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, last := log.count(t, key.Root, "delivery", "sent", "answer"); n != 6 || last["answer_part"] != "6" || mm.calls != 6 {
+		t.Fatal("unexpected parts or extra post")
+	}
+}
+
+type traceLostJournalReply struct {
+	*fakeAPI
+	saved api.DeliveryAttempt
+}
+
+func (j *traceLostJournalReply) RecordDelivery(ctx context.Context, sid, run string, id uuid.UUID, update api.DeliveryUpdate) (api.DeliveryDecision, error) {
+	d, err := j.fakeAPI.RecordDelivery(ctx, sid, run, id, update)
+	if update.Part == 1 && update.Action == "receipt_verified" {
+		j.saved = d.Attempt
+		return api.DeliveryDecision{}, errors.New(traceSecret)
+	}
+	return d, err
+}
+
+func TestMessageTraceLostJournalReply(t *testing.T) {
+	e, core, mm, _, key := fixture(t)
+	log := captureTrace(t, e)
+	trace := e.trace(key, key.Root)
+	trace.run = uuid.NewString()
+	parts := delivery.Parts(key, uuid.NewString(), trace.run, uuid.NewString(), strings.Repeat(traceSecret, 6), conversation.Render{Version: 2, MaxChars: len([]rune(traceSecret))}, nil)
+	j := &traceLostJournalReply{fakeAPI: core}
+	p := delivery.Publisher{Key: key, BotID: mm.bot, MM: mm, Journal: j, Observe: trace.observe}
+	ctx := t.Context()
+	if err := p.Publish(ctx, parts[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(ctx, parts[1]); !errors.Is(err, delivery.ErrUnconfirmed) || mm.calls != 2 || j.saved.Status != "confirmed" {
+		t.Fatalf("journal response loss: %v", err)
+	}
+	// Mattermost already returned a matching post. The publisher must still
+	// stop, but the operator should see which system did not acknowledge.
+	n, last := log.count(t, key.Root, "delivery", "sent", "answer")
+	if n != 2 || last["answer_part"] != "2" || last["journal"] != "unconfirmed" || last["reply_id"] != *j.saved.ReplyID {
+		t.Fatal("verified Mattermost post lost with Core response")
+	}
+	next := delivery.Publisher{Key: key, BotID: mm.bot, MM: mm, Journal: j, Observe: trace.observe, Attempts: []api.DeliveryAttempt{p.Attempts[0], j.saved}}
+	for range 2 {
+		if err := next.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range parts {
+			if err := next.Publish(ctx, part); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if n, last := log.count(t, key.Root, "delivery", "sent", "answer"); n != 6 || last["answer_part"] != "6" || last["journal"] != "" || mm.calls != 6 {
+		t.Fatal("lost or repeated a verified post on replay")
 	}
 }
 
