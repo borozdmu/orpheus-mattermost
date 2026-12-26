@@ -71,6 +71,10 @@ type Workflow struct {
 	// LocalBeforeRunPython is trusted administrator code, never message content.
 	LocalBeforeRunPython string `yaml:"local_before_run_python" json:"local_before_run_python,omitzero"`
 
+	SkillBundleSHA256          string   `yaml:"skill_bundle_sha256" json:"-"`
+	CompatibleSandboxTemplates []string `yaml:"compatible_sandbox_templates" json:"-"`
+	skillRevisions             map[string]skillRevision
+
 	TranscribeVoice bool `yaml:"transcribe_voice" json:"transcribe_voice,omitzero"`
 
 	DeferredRoots       []string             `yaml:"deferred_root_sha256" json:"-"`
@@ -313,6 +317,9 @@ func (c *Config) validate() error {
 		if !namePattern.MatchString(w.ID) || ids[w.ID] || strings.TrimSpace(w.Revision) == "" || w.Profile == "" || w.SandboxTemplate == "" {
 			return fmt.Errorf("workflow %d: invalid identity, revision, profile or template", i)
 		}
+		if err := w.validateSkillBundle(); err != nil {
+			return fmt.Errorf("workflow %s: %w", w.ID, err)
+		}
 		ids[w.ID] = true
 		for i, tool := range w.ParticipantTools {
 			if !w.ParticipantRouting || !namePattern.MatchString(tool) || slices.Contains(w.Services, tool) || slices.Contains(w.ParticipantTools[:i], tool) {
@@ -540,12 +547,27 @@ func (c *Config) validate() error {
 		}
 		w.EffectiveRevision = revision(sandbox.Digest())
 		w.previousFileRevision = revision(sandbox.PreviousDigest)
+		w.skillRevisions = nil
+		suffix := ""
+		if w.SkillBundleSHA256 != "" {
+			// Compute from the original normalized workflow, before routing,
+			// profile selection or the live service projection changes its fields.
+			w.skillRevisions = make(map[string]skillRevision)
+			for _, template := range append(slices.Clone(w.CompatibleSandboxTemplates), w.SandboxTemplate) {
+				semantic.SandboxTemplate = template
+				w.skillRevisions[revision(sandbox.Digest())] = skillRevision{template: template}
+				w.skillRevisions[revision(sandbox.PreviousDigest)] = skillRevision{template: template, previous: true}
+			}
+			semantic.SandboxTemplate = w.SandboxTemplate
+			suffix = skillSuffix + w.SkillBundleSHA256
+			w.EffectiveRevision += suffix
+		}
 		w.alternatePublicRevision = ""
 		if w.ParticipantRouting {
 			// Preserve both accepted hashes. The public route flag used to
 			// participate in the hash even for an unrelated private thread.
 			semantic.PublicTeamAudience = !semantic.PublicTeamAudience
-			w.alternatePublicRevision = revision(sandbox.Digest())
+			w.alternatePublicRevision = revision(sandbox.Digest()) + suffix
 		}
 	}
 	for i, w := range c.Workflows {

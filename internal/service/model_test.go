@@ -625,3 +625,125 @@ func TestIncompatibleModelAllowsEditedQuestionWithOriginalFile(t *testing.T) {
 		t.Fatal("edited input lost the original file or previously admitted attachment")
 	}
 }
+
+func TestSkillRefusalRestart(t *testing.T) {
+	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist"} {
+		for _, code := range []string{"session_unavailable", "file_script_attempt_conflict"} {
+			for _, event := range []string{"read", "send", "lost reply", "already sent", "edited"} {
+				t.Run(agent+"/"+code+"/"+event, func(t *testing.T) {
+					testSkillRefusalRestart(t, agent, code, event)
+				})
+			}
+		}
+	}
+}
+
+func testSkillRefusalRestart(t *testing.T, agent, code, event string) {
+	e, core, mm, key, w := skillFollowUp(t, agent)
+	calls, index := mm.calls, len(mm.posts)-1
+	e.MM = &skillNoticeFault{mm, core, event}
+	core.failure = &orpheus.Error{Status: 409, Code: code}
+	if event == "lost reply" || event == "edited" {
+		core.failure = errors.New("lost core reply")
+	}
+	poll := func() error { return e.Thread(t.Context(), w, key, mm.channel, true) }
+	if err := poll(); (err == nil) != (event == "already sent") || len(core.attempts) != 2 || len(core.submitted) != 1 {
+		t.Fatal("expected one refused update", err)
+	}
+	attempt := core.attempts[1]
+	if attempt.Envelope.FileScripts == nil || attempt.Envelope.AccessContext == nil || attempt.Envelope.AccessContext.Assignment == nil {
+		t.Fatal("expected a protected skill update")
+	}
+	// Only the simulated Core supplies the reason. Drop all receiver state.
+	r := modelRefusalFor(t, attempt)
+	r.Reason = new(code)
+	s := &core.snapshot.Sessions[0]
+	s.ModelRefusals = &[]api.ModelRefusal{r}
+	if code == "session_unavailable" {
+		s.SandboxState = "deleted"
+		s.FileScriptAttempts = &[]api.FileScriptAttempt{{RequestKey: r.RequestKey, Anchor: r.Anchor, TriggerPostIds: []string{r.Anchor}, Status: api.FileScriptAttemptStatusFailed}}
+	}
+	e = &Engine{Config: e.Config, MM: mm, API: core, Sandbox: e.Sandbox, Bot: e.Bot, SourceID: e.SourceID}
+	if event == "edited" {
+		mm.posts[index].Message = "@orpheus corrected question"
+		mm.posts[index].EditAt = 6000
+		mm.posts[index].FileIDs = []string{strings.Repeat("z", 26)}
+	} else {
+		w = skillWorkflow(t, agent, "original", strings.Repeat("c", 64), "updated", mm)
+	}
+	for range 2 {
+		if err := poll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if event == "edited" {
+		if mm.calls != calls || len(core.attempts) != 3 || len(core.submitted) != 2 {
+			t.Fatal("edited question lost, replayed or given a stale notice")
+		}
+		got := core.submitted[1].Envelope
+		if !slices.Equal(got.TriggerIDs, []string{r.Anchor}) || !strings.Contains(joinedInput(core.submitted[1].Messages), "corrected question") ||
+			len(got.Request.Files) != 1 || got.Request.Files[0].FileID != mm.posts[index].FileIDs[0] ||
+			got.AccessContext == nil || got.AccessContext.Assignment == nil || got.AccessContext.InvocationID != key.Invocation(r.Anchor) {
+			t.Fatal("edit lost its text, replacement file or protected assignment")
+		}
+		return
+	}
+	p := delivery.Publisher{Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	id := rejectionID(r.Anchor, r.Revision, rejectionText(code), r.InputHash)
+	if len(core.attempts) != 2 || len(core.submitted) != 1 || mm.calls != calls+1 ||
+		mm.posts[len(mm.posts)-1].Message != rejectionText(code) || !p.CompleteNotice("input_rejected", id) {
+		t.Fatalf("want one %s notice without resubmission, got %q, notices=%d attempts=%d", code, mm.posts[len(mm.posts)-1].Message, mm.calls-calls, len(core.attempts))
+	}
+}
+
+func TestSkillRefusalBinding(t *testing.T) {
+	e, core, mm, key, w := skillFollowUp(t, "counsel")
+	core.failure = errors.New("lost core reply")
+	if err := e.Thread(t.Context(), w, key, mm.channel, true); err == nil || len(core.attempts) != 2 {
+		t.Fatal("expected an unconfirmed update", err)
+	}
+	r := modelRefusalFor(t, core.attempts[1])
+	r.Reason = new("session_unavailable")
+	p := delivery.Publisher{MM: mm, Key: key, BotID: e.Bot.ID, Posts: mm.posts}
+	v := conversation.PostVersion(mm.posts[len(mm.posts)-1])
+	before := mm.calls
+	check := func(record api.ModelRefusal, held, wantErr bool) {
+		t.Helper()
+		core.snapshot.Sessions[0].ModelRefusals = &[]api.ModelRefusal{record}
+		refused, err := e.recoverModelRefusals(t.Context(), w, &p, core.snapshot)
+		if refused[v] != held || (err != nil) != wantErr || mm.calls != before {
+			t.Fatalf("unexpected recovery: held=%t notices=%d err=%v", refused[v], mm.calls-before, err)
+		}
+	}
+	foreign := r
+	other := key
+	other.Workflow = "different"
+	foreign.RequestKey = uuid.MustParse(other.Operation(r.Anchor, "run", core.attempts[1].Session, core.attempts[1].Predecessor))
+	check(foreign, false, false)
+	mm.fail = true
+	check(r, true, true)
+	mm.fail = false
+	author := mm.audience[1]
+	mm.audience[1] = strings.Repeat("n", 26)
+	check(r, true, false)
+	mm.audience[1] = author
+	w.Access.VerifyAccountCards = false
+	check(r, true, true)
+	w.Access.VerifyAccountCards = true
+	w.Access.BotID = strings.Repeat("x", 26)
+	check(r, true, true)
+	w.Access.BotID = e.Bot.ID
+	unmarked := r
+	unmarked.Revision, _, _ = strings.Cut(r.Revision, ":skills:")
+	check(unmarked, true, false)
+	unknown := r
+	unknown.Reason = new("unknown")
+	check(unknown, true, false)
+	// An explicitly empty reason has the same meaning as an absent one.
+	r.Reason = new("")
+	core.snapshot.Sessions[0].ModelRefusals = &[]api.ModelRefusal{r}
+	if refused, err := e.recoverModelRefusals(t.Context(), w, &p, core.snapshot); err != nil || !refused[v] ||
+		mm.calls != before+1 || mm.posts[len(mm.posts)-1].Message != rejectionText("incompatible_model_profile") {
+		t.Fatal("lost model refusal", err)
+	}
+}

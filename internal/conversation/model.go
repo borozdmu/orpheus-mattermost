@@ -201,6 +201,7 @@ type Session struct {
 	AllowMultipleRuns bool
 	ExternalKey       string
 	CreatedAt         time.Time
+	SandboxTemplate   string // Actual template at session creation, even after a skill update.
 	SandboxID         string
 	SandboxState      string
 	SandboxLastState  string
@@ -219,9 +220,16 @@ func (s Session) Latest() *Run {
 	}
 	return &s.Runs[len(s.Runs)-1]
 }
-func (s Session) Reusable(revision string) bool {
+func (s Session) SandboxUnavailable() bool {
 	switch s.SandboxState {
 	case "unavailable", "deleting", "deleted":
+		return true
+	}
+	return false
+}
+
+func (s Session) Reusable(revision string) bool {
+	if s.SandboxUnavailable() {
 		return false
 	}
 	r := s.Latest()
