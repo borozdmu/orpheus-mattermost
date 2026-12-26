@@ -82,7 +82,8 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 			// under this workflow, verify the original receipt under the live
 			// policy and require all current recipients to be covered.
 			source := previous
-			if w.RetainsRevision(env.Revision) || w.PreviousFileRevision(env.Revision) {
+			_, _, compatible := w.SkillSource(session.SandboxTemplate, session.Revision, env.Revision)
+			if w.RetainsRevision(env.Revision) || w.PreviousFileRevision(env.Revision) || compatible {
 				original := env.AccessProof.Audience
 				if original == nil || original.Kind != current.Kind || original.ChannelType != current.ChannelType || original.ChannelID != key.Channel || !original.Complete ||
 					original.Instance != current.Instance ||

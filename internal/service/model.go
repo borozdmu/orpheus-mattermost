@@ -21,7 +21,7 @@ type chatModels interface {
 	SaveModelSetting(context.Context, string, string, string, mattermost.ModelSetting) error
 }
 
-// Each refusal belongs to a CreateRun on this exact thread. The session
+// Each refusal belongs to a run request on this exact thread. The session
 // may have advanced to a later run or lost its sandbox since the refusal.
 func refusedModelInput(key conversation.Key, s conversation.Session, r api.ModelRefusal) (conversation.Envelope, bool) {
 	var env conversation.Envelope
@@ -42,11 +42,23 @@ func refusedModelInput(key conversation.Key, s conversation.Session, r api.Model
 	return env, true
 }
 
+func refusalNotice(r api.ModelRefusal) string {
+	if r.Reason == nil || *r.Reason == "" {
+		return rejectionText("incompatible_model_profile")
+	}
+	switch *r.Reason {
+	case "session_unavailable", "file_script_attempt_conflict":
+		if config.SkillDigest(r.Revision) != "" {
+			return rejectionText(*r.Reason)
+		}
+	}
+	return ""
+}
+
 func (e *Engine) recoverModelRefusals(ctx context.Context, w config.Workflow, p *delivery.Publisher, snapshot conversation.Snapshot) (map[conversation.Version]bool, error) {
 	var refused map[conversation.Version]bool
 	var current map[conversation.Version]string
 	var noticeErr error
-	reason := rejectionText("incompatible_model_profile")
 	for _, s := range snapshot.Sessions {
 		if s.ModelRefusals == nil || len(*s.ModelRefusals) == 0 {
 			continue
@@ -73,6 +85,11 @@ func (e *Engine) recoverModelRefusals(ctx context.Context, w config.Workflow, p 
 				if author := current[v]; author != "" {
 					authors = append(authors, author)
 				}
+			}
+			// Even when we cannot explain a final refusal, never replay its exact input.
+			reason := refusalNotice(record)
+			if reason == "" {
+				continue
 			}
 			id := rejectionID(env.Anchor, env.Revision, reason, record.InputHash)
 			if len(authors) == 0 || noticeErr != nil || p.CompleteNotice("input_rejected", id) {

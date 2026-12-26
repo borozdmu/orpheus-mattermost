@@ -124,6 +124,47 @@ transition and the submission journal first. The next eligible task applies
 it during admission. The receiver checks the journal across restarts before
 selecting any input for that thread.
 
+To update skills between runs, configure the standard Mattermost file hooks
+in the workflow front matter. Both fields are optional for existing workflows.
+
+```yaml
+sandbox_template: assistant-next
+skill_bundle_sha256: "<64 lowercase hex characters>"
+compatible_sandbox_templates: [assistant-previous]
+```
+
+Use the SHA-256 of the exact UTF-8 manifest bytes built by Box. The receiver
+adds `# orpheus-skills-sha256=<digest>` immediately after the shebang in
+both commands. New sessions use the current template and the marked pair.
+Local and connector-input hooks remain separate and cannot use this option.
+
+List only reviewed previous template names. The list requires a digest.
+For a retained workspace, the original revision must match the actual
+template returned by Core. The first and latest run must match the workflow
+with only a listed template or the current template and known file commands.
+Keep the workflow revision, profile, instructions and policy unchanged.
+Each new task still checks its audience and permissions. A scope change
+keeps the normal clean-session boundary.
+
+Deploy Core first. Approve the command transition and configure
+`[[skill_bundles]]` for the namespace, profile, physical session template,
+both marked command hashes before wrapping and the manifest. Core verifies
+the package and applies the change during the next eligible run. The receiver
+preserves the prior input index, reserves the request once and skips an
+already installed pair. For a return, approve the reverse transition with
+its own manifest and digest. Include the outgoing template in the compatible
+list and keep the original physical templates eligible. Reconcile pending
+attempts before switching releases. Removing the digest cannot undo an update.
+
+A signed skill transition includes the input digest and ordered post versions
+in the reservation. Core alone determines the final refusal. On restart,
+match the original session, request and post versions before recovering a
+missing notice. Recheck the audience before delivery. A failed reservation
+by itself never permits a retry. If Core also confirms loss of the sandbox
+for that exact reservation, an edit still requires a valid grant. A changed
+request cannot use the grant for the original post. Ask the author to send
+a new message. Keep a compatible receiver while reconciling pending notices.
+
 Suggested workflow text:
 
 > Do not edit input files in place. If you need to attach a result, read
