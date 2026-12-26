@@ -413,8 +413,12 @@ func modelRefusalFor(t *testing.T, attempt pending) api.ModelRefusal {
 
 func TestIncompatibleModelProcessLoss(t *testing.T) {
 	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist"} {
-		for _, scenario := range []string{"no receipt", "file update", "lost reply", "deleted sandbox", "changed revision", "changed post size"} {
+		for _, scenario := range []string{"no receipt", "file update", "lost reply", "late decision", "deleted sandbox", "changed revision", "changed post size"} {
 			t.Run(agent+"/"+scenario, func(t *testing.T) {
+				lateDecision := scenario == "late decision"
+				if lateDecision {
+					scenario = "lost reply"
+				}
 				update := scenario == "file update"
 				e, core, mm, key, w := participantFollowUpFor(t, update, agent)
 				w.ParticipantModels = true
@@ -461,6 +465,9 @@ func TestIncompatibleModelProcessLoss(t *testing.T) {
 				}
 				// Drop all receiver state. The journal and the original Mattermost
 				// posts must settle this input before any new admission.
+				if lateDecision {
+					appendAccessPost(mm, key, strings.Repeat("z", 26), mm.audience[1], "да "+uuid.NewString(), 5500)
+				}
 				before := mm.calls
 				want := 1
 				switch scenario {
