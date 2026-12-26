@@ -551,3 +551,7 @@ The receiver rechecks the thread and signs the rebuilt input after a definitive
 service scope conflict. For a private response with a service recipient,
 remaining readers must match their original account identities. A new reader
 or a switch to a public channel still prevents publication.
+
+## One-time confirmation
+
+The original author replies in the same thread. Copy the full affirmative or negative response with its question ID from the prompt. A bare yes never authorizes an action. Orpheus checks the existing permission again before accepting the decision. Do not retry an action if its result is unknown.
