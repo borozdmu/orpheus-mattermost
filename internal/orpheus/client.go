@@ -427,7 +427,8 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 	// while the last admitted run used the predecessor.
 	canReplace := w.PreviousFileRevision(s.LastRunRevision)
 	sourceBefore, sourceAfter := sandbox.PreviousBeforeRunSHA256, sandbox.PreviousAfterRunSHA256
-	if w.SkillBundleSHA256 != "" {
+	switch {
+	case w.SkillBundleSHA256 != "":
 		digest, previous, ok := w.SkillSource(s.SandboxTemplate, s.Revision, s.LastRunRevision)
 		if !ok {
 			return nil, errors.New("unconfirmed Mattermost skill transition")
@@ -437,13 +438,13 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 			sourceBefore, sourceAfter = attachments.Hash([]byte(before)), attachments.Hash([]byte(after))
 		}
 		canReplace = true
-	} else if w.PairedFileRevision(s.Revision) || w.PairedFileRevision(s.LastRunRevision) {
+	case w.PairedFileRevision(s.Revision) || w.PairedFileRevision(s.LastRunRevision):
 		if !w.PairedFileRevision(s.Revision) && s.Revision != w.EffectiveRevision {
 			return nil, errors.New("unconfirmed Mattermost file script origin")
 		}
 		canReplace = w.PairedFileRevision(s.LastRunRevision)
 		sourceBefore, sourceAfter = sandbox.PairedBeforeRunSHA256, sandbox.PairedAfterRunSHA256
-	} else if !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !canReplace) {
+	case !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !canReplace):
 		return nil, nil
 	}
 	h := s.Hooks
