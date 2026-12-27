@@ -313,7 +313,7 @@ func TestOrdinaryParticipantReply(t *testing.T) {
 	if err != nil || !a.DeliveryJournal || a.RetainsPermissions() || a.MattermostTeamID != mm.channel.TeamID {
 		t.Fatal("ordinary assignment", err)
 	}
-	output := func() error { return e.beforeParticipantReply(t.Context(), w, key, env) }
+	output := func() error { return e.participantOutput(t.Context(), w, key, env) }
 	if err := output(); err != nil {
 		t.Fatal("current readers", err)
 	}

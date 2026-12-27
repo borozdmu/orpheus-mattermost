@@ -291,7 +291,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		}()
 		p.BeforeCreate = func(ctx context.Context) error {
 			if w.ParticipantRouting {
-				return e.beforeParticipantReply(ctx, w, p.Key, env)
+				return e.participantOutput(ctx, w, p.Key, env)
 			}
 			if err := validateProtectedContext(env, w); err != nil {
 				// A later workflow revision cannot authorize a missing post from a

@@ -323,6 +323,18 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	if !claim.Send {
 		return nil
 	}
+	// Recording the attempt crosses a service boundary. The original
+	// recipients must still be authorized when we actually send the post.
+	if p.Journal != nil && p.BeforeCreate != nil {
+		if err := p.BeforeCreate(ctx); err != nil {
+			id := claim.Attempt.AttemptID
+			d, recordErr := p.transition(ctx, part.Receipt, id, api.DeliveryUpdateActionSendRejected, "")
+			if recordErr != nil || d.Attempt.AttemptID != id || d.Attempt.Status != "failed" || d.Attempt.Reason != "send_rejected" {
+				return ErrUnconfirmed
+			}
+			return err
+		}
+	}
 	attempted = true
 	created, e := p.MM.Create(ctx, mattermost.CreatePost{ChannelID: p.Key.Channel, RootID: p.Key.Root, Message: part.Text, FileIDs: ids, PendingID: key[:26], Props: map[string]any{Property: part.Receipt}})
 	if e != nil {

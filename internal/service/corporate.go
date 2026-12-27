@@ -249,7 +249,7 @@ func (e *Engine) confirmForThread(ctx context.Context, a agentcontract.Assignmen
 
 // Only the signed opt-in authorizes the new journal. A receipt never
 // replaces a current audience check or extends the assignment lifetime.
-func (e *Engine) beforeParticipantReply(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
+func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
 	a, err := e.signedThreadInput(w, key, env)
 	if err != nil || !a.UsesDeliveryJournal() {
 		return delivery.ErrBinding
@@ -264,17 +264,6 @@ func (e *Engine) beforeParticipantReply(ctx context.Context, w config.Workflow, 
 		return errWithholdOutput
 	}
 	return nil
-}
-
-// A completed participant run owns its original signed scope. Verify the
-// immutable assignment and native destination without contacting the account
-// directory or reading today's members. Admission handles the next request.
-func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
-	a, err := e.participantAssignment(w, key, env)
-	if err != nil {
-		return err
-	}
-	return e.checkReplyChannel(ctx, key, a)
 }
 
 func (e *Engine) checkReplyChannel(ctx context.Context, key conversation.Key, a agentcontract.Assignment) error {
