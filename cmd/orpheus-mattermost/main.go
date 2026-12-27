@@ -112,7 +112,12 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	server := &http.Server{Addr: cfg.Listen, Handler: runtime.Handler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
-	serverErrors := make(chan error, 1)
+	serverErrors := make(chan error, 3)
+	closeSockets, err := service.StartScheduleSockets(server.Handler, serverErrors)
+	if err != nil {
+		return err
+	}
+	defer closeSockets()
 	go func() { serverErrors <- server.ListenAndServe() }()
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -129,6 +134,7 @@ func serve(ctx context.Context) error {
 		case err := <-done:
 			return err
 		case err := <-serverErrors:
+			closeSockets()
 			cancel()
 			<-done
 			if !errors.Is(err, http.ErrServerClosed) {

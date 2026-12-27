@@ -7,7 +7,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"io"
 	"net/http"
-	"net/netip"
 	"os"
 	"reflect"
 	"slices"
@@ -20,8 +19,6 @@ import (
 )
 
 const (
-	deliveryAudiencePath   = "/internal/v1/schedule-delivery/audience"
-	deliveryAudienceHeader = "X-Schedule-Delivery-MAC"
 	deliveryRequestDomain  = "orpheus.schedule-delivery.audience.request.v1\x00"
 	deliveryResponseDomain = "orpheus.schedule-delivery.audience.response.v1\x00"
 	deliverySlotFormat     = "2006-01-02T15:04:05.000000Z"
@@ -191,8 +188,7 @@ func (h *addressWitness) deliveryAudience(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "close")
 	deny := func() { http.Error(w, "schedule unconfirmed", http.StatusForbidden) }
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || !peer.Addr().IsLoopback() || r.Method != http.MethodPost || r.RequestURI != deliveryAudiencePath || r.Host != "localhost" ||
+	if !localScheduleAudience(r) || r.Method != http.MethodPost || r.RequestURI != deliveryAudiencePath || r.Host != "localhost" ||
 		r.ContentLength <= 0 || r.ContentLength > 4096 || len(r.TransferEncoding) != 0 || len(r.Header.Values("Content-Encoding")) != 0 ||
 		len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" || len(r.Header.Values("Authorization")) != 0 ||
 		len(r.Header.Values(deliveryAudienceHeader)) != 1 || len(r.Header.Values(addressHeader)) != 0 || len(r.Header.Values(routeProofHeader)) != 0 {
