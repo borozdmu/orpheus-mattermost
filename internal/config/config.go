@@ -116,6 +116,7 @@ type Workflow struct {
 	Since                          time.Time `yaml:"-"`
 	alternatePublicRevision        string
 	previousFileRevision           string
+	pairedFileRevision             string
 	recoveryRevision               string
 	EffectiveRevision              string `yaml:"-"`
 	triggerNames                   triggerNameMatcher
@@ -548,6 +549,10 @@ func (c *Config) validate() error {
 		}
 		w.EffectiveRevision = revision(sandbox.Digest())
 		w.previousFileRevision = revision(sandbox.PreviousDigest)
+		w.pairedFileRevision = ""
+		if w.SkillBundleSHA256 == "" && !w.OrdinaryUse() && !w.Access.LocalPolicy() && (w.Access == nil || !w.Access.ConnectorInput) {
+			w.pairedFileRevision = revision(sandbox.PairedDigest)
+		}
 		w.skillRevisions = nil
 		suffix := ""
 		if w.SkillBundleSHA256 != "" {
@@ -609,6 +614,12 @@ func (w Workflow) RecoveryRevision(revision string) bool {
 // not authorize replaying an old admission or treating its receipts as new.
 func (w Workflow) PreviousFileRevision(revision string) bool {
 	return revision != "" && revision == w.previousFileRevision && revision != w.EffectiveRevision
+}
+
+// PairedFileRevision applies only to replacing standard file commands.
+// It cannot extend transcript, history file or skill eligibility.
+func (w Workflow) PairedFileRevision(revision string) bool {
+	return revision != "" && revision == w.pairedFileRevision && revision != w.EffectiveRevision
 }
 
 // An ordinary conversation yields to an explicit channel owner in Route.

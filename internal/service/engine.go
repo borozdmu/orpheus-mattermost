@@ -903,7 +903,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			return nil
 		}
 		if w.SkillBundleSHA256 != "" || config.SkillDigest(current.LastRunRevision) != "" ||
-			current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) {
+			current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) || w.PairedFileRevision(current.LastRunRevision) {
 			// A clarification cannot update a workspace. Verify the last run
 			// already owns this release and the exact target commands.
 			if current.LastRunRevision != w.EffectiveRevision {
@@ -913,7 +913,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if !canContinue(w, *current) {
 					return nil
 				}
-			} else if !w.PreviousFileRevision(current.Revision) {
+			} else if !w.PreviousFileRevision(current.Revision) && !w.PairedFileRevision(current.Revision) {
 				return nil
 			}
 			if update, err := orpheus.FileScriptUpdate(w, *current); err != nil || update != nil {
@@ -1314,6 +1314,10 @@ func canContinue(w config.Workflow, s conversation.Session) bool {
 	}
 	if config.SkillDigest(s.LastRunRevision) != "" {
 		return false
+	}
+	if w.PairedFileRevision(s.Revision) || w.PairedFileRevision(s.LastRunRevision) {
+		return (w.PairedFileRevision(s.Revision) || s.Revision == w.EffectiveRevision) &&
+			(w.PairedFileRevision(s.LastRunRevision) || s.LastRunRevision == w.EffectiveRevision)
 	}
 	return w.RetainsRevision(s.Revision) || w.PreviousFileRevision(s.Revision) &&
 		(w.PreviousFileRevision(s.LastRunRevision) || s.LastRunRevision == w.EffectiveRevision)

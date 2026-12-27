@@ -437,6 +437,12 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 			sourceBefore, sourceAfter = attachments.Hash([]byte(before)), attachments.Hash([]byte(after))
 		}
 		canReplace = true
+	} else if w.PairedFileRevision(s.Revision) || w.PairedFileRevision(s.LastRunRevision) {
+		if !w.PairedFileRevision(s.Revision) && s.Revision != w.EffectiveRevision {
+			return nil, errors.New("unconfirmed Mattermost file script origin")
+		}
+		canReplace = w.PairedFileRevision(s.LastRunRevision)
+		sourceBefore, sourceAfter = sandbox.PairedBeforeRunSHA256, sandbox.PairedAfterRunSHA256
 	} else if !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !canReplace) {
 		return nil, nil
 	}
