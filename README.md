@@ -442,7 +442,16 @@ with a different service set.
 
 Provider asks the receiver for the original conversation at
 `/internal/schedule-audience/v1` and for a signed route at
-`/internal/schedule-route-proof/v2`. Both use the local schedule relay.
+`/internal/schedule-route-proof/v2`. Both use the receiver's audience endpoint.
+
+Set `ORPHEUS_MATTERMOST_SCHEDULE_SOCKETS=1` for direct local access.
+Mount two empty directories owned by the receiver (UID 65532, mode 02750),
+each with the group of its own client. The receiver creates `witness.sock`
+with mode 0660 in each directory, using the existing request handlers.
+Provider uses `/run/orpheus-mm-schedule-audience` for audience and route
+proofs. Box uses `/run/orpheus-mm-native-witness` for occurrences and
+assignment signatures. Swapped routes are rejected. Both endpoints must
+be ready at startup. The default configuration leaves them disabled.
 The receiver identifies the active Core assignment, author, chat and root
 post. The caller cannot choose a thread. A direct message has one human
 reader, the author, and the authenticated bot. Work confirms the installation
@@ -466,8 +475,8 @@ no messages.
 ### Current readers for a completed schedule
 
 Before each text part, Provider asks the receiver for
-`POST /internal/v1/schedule-delivery/audience` through a private local relay.
-The relay must preserve the exact request and response bytes, localhost host,
+`POST /internal/v1/schedule-delivery/audience` through the local audience endpoint.
+The transport must preserve the exact request and response bytes, localhost host,
 and `X-Schedule-Delivery-MAC` header. The request names the workspace,
 schedule, occurrence and payload digest. It cannot supply an owner, route,
 reader list or final message.
