@@ -116,6 +116,7 @@ type Workflow struct {
 	Since                          time.Time `yaml:"-"`
 	alternatePublicRevision        string
 	previousFileRevision           string
+	recoveryRevision               string
 	EffectiveRevision              string `yaml:"-"`
 	triggerNames                   triggerNameMatcher
 }
@@ -562,6 +563,8 @@ func (c *Config) validate() error {
 			suffix = skillSuffix + w.SkillBundleSHA256
 			w.EffectiveRevision += suffix
 		}
+		// Exact preceding hook only for source recovery, never for a script update.
+		w.recoveryRevision = revision("b10f85ea0e40a2aa70ebadc2cb5178a85e42dca7270902b82ba56cb7e302d85d") + suffix
 		w.alternatePublicRevision = ""
 		if w.ParticipantRouting {
 			// Preserve both accepted hashes. The public route flag used to
@@ -595,6 +598,11 @@ func (c *Config) validate() error {
 // and recognizes the same configuration before public routing was enabled.
 func (w Workflow) RetainsRevision(revision string) bool {
 	return revision == w.EffectiveRevision || w.ParticipantRouting && revision != "" && revision == w.alternatePublicRevision
+}
+
+// RecoveryRevision does not authorize reusing a sandbox.
+func (w Workflow) RecoveryRevision(revision string) bool {
+	return revision != "" && (revision == w.EffectiveRevision || revision == w.recoveryRevision)
 }
 
 // PreviousFileRevision is only a candidate for continuing a session. It does

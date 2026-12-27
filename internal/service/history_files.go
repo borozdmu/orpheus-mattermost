@@ -83,7 +83,11 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 			// policy and require all current recipients to be covered.
 			source := previous
 			_, _, compatible := w.SkillSource(session.SandboxTemplate, session.Revision, env.Revision)
-			if w.RetainsRevision(env.Revision) || w.PreviousFileRevision(env.Revision) || compatible {
+			// Only the fully verified deleted predecessor may use the prior
+			// hook digest. The current policy and all per-file checks still apply.
+			recovered := p.Envelope.RecoveryPlan != "" && session.SandboxState == "deleted" &&
+				session.Latest() != nil && session.Latest().ID == p.Predecessor && w.RecoveryRevision(env.Revision)
+			if w.RetainsRevision(env.Revision) || w.PreviousFileRevision(env.Revision) || compatible || recovered {
 				original := env.AccessProof.Audience
 				if original == nil || original.Kind != current.Kind || original.ChannelType != current.ChannelType || original.ChannelID != key.Channel || !original.Complete ||
 					original.Instance != current.Instance ||

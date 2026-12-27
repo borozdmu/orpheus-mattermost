@@ -168,6 +168,11 @@ func participantFollowUp(t *testing.T, update bool) (*Engine, *accessAPI, *acces
 
 func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *accessAPI, *accessSource, conversation.Key, config.Workflow) {
 	t.Helper()
+	return participantFollowUpAt(t, update, agent, "https://synthetic.invalid", false)
+}
+
+func participantFollowUpAt(t *testing.T, update bool, agent, endpoint string, clarify bool) (*Engine, *accessAPI, *accessSource, conversation.Key, config.Workflow) {
+	t.Helper()
 	e, a, mm, _, key, w := protectedFixture(t)
 	corporateDirectory(t)
 	w.Services = []string{"kord"}
@@ -179,7 +184,11 @@ func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *
 	w.PrivateChannels = true
 	w.ParticipantRouting = true
 	w.RetryThreadAccess = true
-	w.Mattermost.BaseURL = "https://synthetic.invalid"
+	w.Mattermost.BaseURL = endpoint
+	if clarify {
+		w.MessageBatchWindow = config.Duration(time.Second)
+		appendAccessPost(mm, key, strings.Repeat("u", 26), mm.audience[1], "@orpheus clarify: budget only", 1200)
+	}
 	e.SourceID = w.Mattermost.Source(e.Bot.ID)
 	key.Source = e.SourceID
 	w.Access.VerifyAccountCards = true
@@ -191,6 +200,10 @@ func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *
 	w.AutoContinueSingleHumanThreads = new(true)
 	e.Config.AutoContinueFrom = time.UnixMilli(1)
 	initial := w
+	if clarify {
+		// Captured from the same workflow fixture on 09326b8.
+		initial.EffectiveRevision = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
+	}
 	if update {
 		initial.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
 	}

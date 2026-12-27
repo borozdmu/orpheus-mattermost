@@ -259,6 +259,15 @@ func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key c
 // A schedule registration and a publication use the same signed input.
 // Registration only proves the existing thread, without reading the chat.
 func (e *Engine) participantAssignment(w config.Workflow, key conversation.Key, env conversation.Envelope) (agentcontract.Assignment, error) {
+	a, err := e.signedThreadInput(w, key, env)
+	if err != nil || !a.ContinuousRun {
+		return agentcontract.Assignment{}, delivery.ErrBinding
+	}
+	return a, nil
+}
+
+// Verify historical identity only. This does not grant retention or publication.
+func (e *Engine) signedThreadInput(w config.Workflow, key conversation.Key, env conversation.Envelope) (agentcontract.Assignment, error) {
 	access, proof := env.AccessContext, env.AccessProof
 	if access == nil || access.Assignment == nil || proof == nil || env.Report != nil ||
 		env.Key() != key || env.Workflow != w.ID || env.Source != e.SourceID ||
@@ -269,7 +278,7 @@ func (e *Engine) participantAssignment(w config.Workflow, key conversation.Key, 
 	a, err := agentcontract.Decode(*access.Assignment)
 	bound := w
 	bound.EffectiveRevision = env.Revision
-	if err != nil || !a.ContinuousRun || a.ReportJob != nil || a.Confirmation.ObservedAt.After(time.Now()) ||
+	if err != nil || a.ReportJob != nil || a.Confirmation.ObservedAt.After(time.Now()) ||
 		a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), a.Confirmation.ObservedAt) != nil ||
 		!a.Confirmation.ObservedAt.Equal(access.ContextObservedAt) || a.InvocationID != access.InvocationID ||
 		a.Confirmation.Revision != audienceRevision(bound, proof.AudienceSubjects) ||

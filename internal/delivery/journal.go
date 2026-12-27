@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	api "github.com/orpheus-agents/orpheus/client"
 )
@@ -265,4 +266,40 @@ func (p *Publisher) CheckLocalExport(sid, rid, mid string) (bool, error) {
 		}
 	}
 	return false, ErrUnconfirmed
+}
+
+// ConfirmedAnswer checks an existing publication without acquiring a delivery
+// claim or making a write. The caller must still check live source access.
+func (p *Publisher) ConfirmedAnswer(sid string, r conversation.Run, text string, render conversation.Render, files []attachments.Artifact) []mattermost.Post {
+	if cost := p.FrozenCost(sid, r.ID); cost != "" {
+		text += "\n\n" + cost
+	}
+	expected := Parts(p.Key, sid, r.ID, r.FinalMessageID, text, render, files)
+	var out []mattermost.Post
+	for _, part := range expected {
+		post, rc, found, err := p.find(part)
+		if !found || err != nil || len(rc.Attachments) != len(part.Receipt.Attachments) || rc.Temporary || rc.ReportJob != "" || post.EditAt != 0 || post.Message != part.Text || len(post.FileIDs) != len(rc.Attachments) {
+			return nil
+		}
+		for i, file := range rc.Attachments {
+			if post.FileIDs[i] != file.FileID || file != part.Receipt.Attachments[i] {
+				return nil
+			}
+		}
+		matched := 0
+		for _, a := range r.Deliveries {
+			if a.PartID != partID(rc) {
+				continue
+			}
+			if a.Status != "confirmed" || a.Reason != "receipt_verified" || a.AttemptID == uuid.Nil || a.ReplyID == nil || *a.ReplyID != post.ID || a.Part != rc.Part || a.Parts != rc.Parts {
+				return nil
+			}
+			matched++
+		}
+		if matched != 1 {
+			return nil
+		}
+		out = append(out, post)
+	}
+	return out
 }

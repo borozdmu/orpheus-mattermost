@@ -365,6 +365,11 @@ func (c *Client) env(w config.Workflow, e conversation.Envelope) (map[string]str
 	if size > 64<<10 {
 		return nil, &Error{413, "environment_too_large"}
 	}
+	// A recovery plan is optional and must not displace a current input.
+	const planKey = "MM_RECOVERY_PLAN"
+	if e.RecoveryPlan != "" && size+len(planKey)+len(e.RecoveryPlan)+2 <= 64<<10 {
+		env[planKey] = e.RecoveryPlan
+	}
 	return env, nil
 }
 func accepted(a api.Accepted) conversation.Accepted {
@@ -722,6 +727,13 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	b, err := json.Marshal(request)
 	if err != nil {
 		return conversation.Accepted{}, err
+	}
+	if len(b) > c.Config.MaxRequestBytes && env["MM_RECOVERY_PLAN"] != "" {
+		delete(env, "MM_RECOVERY_PLAN")
+		b, err = json.Marshal(request)
+		if err != nil {
+			return conversation.Accepted{}, err
+		}
 	}
 	if len(b) > c.Config.MaxRequestBytes {
 		return conversation.Accepted{}, &Error{413, "request_too_large"}

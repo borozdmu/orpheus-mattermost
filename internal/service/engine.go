@@ -1276,6 +1276,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
 		}
+		frozen.Envelope.RecoveryPlan = e.recoveryPlan(frozen, latest, posts)
 		if w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
 			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes, nil)
 		}
@@ -1446,6 +1447,16 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 				e.clear(key)
 			}
 			return nil
+		}
+		if p.Envelope.RecoveryPlan != "" {
+			descriptor, readErr := e.describeAudience(ctx, p.Workflow, key, roster)
+			if readErr != nil || !reflect.DeepEqual(&descriptor, proof.Audience) {
+				if !p.toolAttempted {
+					e.clear(key)
+				}
+				trace.log("queue", "waiting", "audience_changed")
+				return nil
+			}
 		}
 		bound := p.Workflow
 		resolved, resolveErr := resolveLiveHumans(ctx, *bound.Access, roster)

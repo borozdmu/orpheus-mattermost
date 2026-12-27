@@ -301,7 +301,7 @@ class Store:
             pass
         return None
 
-    def prepare(self, source, request, checksums=None):
+    def prepare(self, source, request, checksums=None, excluded_posts=()):
         if checksums is None:
             checksums = {}
         validate_request(request)
@@ -312,6 +312,8 @@ class Store:
             for original in request.get('files') or []:
                 file = dict(original)
                 file.pop('reason', None)
+                if file['post_id'] in excluded_posts:
+                    file['status'] = 'unavailable'
                 counts[file['post_id']] = counts.get(file['post_id'], 0) + 1
                 if counts[file['post_id']] > request['limits']['max_per_post']:
                     file['status'] = 'file_limit_exceeded'
@@ -531,7 +533,7 @@ class Store:
                 break
         return pages
 
-    def begin_run(self, run, request, checksums=None):
+    def begin_run(self, run, request, checksums=None, recovery=None):
         require(valid_run(run), 'invalid run ID')
         self.verify_manifest(request)
         issues = {}
@@ -558,7 +560,10 @@ class Store:
             previous, carry = name, []
         outbox = f'{BASE}/output/{run}/outbox'
         self.mkdir(outbox)
-        self.json(BASE + '/current-run.json', dict(run_id=run, input_index=index_path(run), outbox=outbox, **issues))
+        record = dict(run_id=run, input_index=index_path(run), outbox=outbox, **issues)
+        if recovery is not None and len(encode(dict(record, recovery=recovery))) <= 1 << 20:
+            record['recovery'] = recovery
+        self.json(BASE + '/current-run.json', record)
 
     def walk(self, name):
         # Keep the directory FD open throughout iteration, including recursive descent.
@@ -784,6 +789,119 @@ def prepare_agent_memory(store):
     store.json('.agent-memory/current-run.json', {
         'session_id': os.environ['ORPHEUS_SESSION_ID'], 'run_id': os.environ['ORPHEUS_RUN_ID']})
 
+
+def read_recovery(source, request, plan):
+    # The receiver has already checked the signed roster, authority and input.
+    # Only current, independently readable MM posts can supply text or references.
+    channel, root, bot = request['channel_id'], request['root_id'], request['bot_id']
+    conversation = request['source_id'] + ':channel:' + channel + ':thread:' + root
+    author = plan['author']
+    require(0 <= time.time() - plan['observed'] / 1000 < 60, 'recovery observation expired')
+    require(plan['conversation_id'] == conversation and plan['anchor'] == request['anchor_post_id']
+            and valid_id(author) and author != bot and valid_id(channel) and valid_id(root)
+            and plan['source'] == request['source_id'] == digest((source.base.removesuffix('/api/v4/') + '\n' + bot).encode())[:32],
+            'recovery binding mismatch')
+    seen = set()
+
+    def checked(ref, actor):
+        pid = ref['post_id']
+        require(valid_id(pid) and pid not in seen, 'ambiguous recovery post')
+        seen.add(pid)
+        post = source.post(pid)
+        props = post.get('props') or {}
+        require(post['id'] == pid and post['channel_id'] == channel and (post.get('root_id') or pid) == root
+                and post['user_id'] == actor and not post['delete_at'] and not post.get('type')
+                and 'from_webhook' not in props and 'attachments' not in props
+                and post['edit_at'] == ref['edit_at'] and digest(post['message'].encode()) == ref['sha256']
+                and (post.get('file_ids') or []) == ref.get('files', []), 'recovery post changed')
+        return post
+
+    require(plan['current'][0]['post_id'] == plan['anchor'], 'wrong recovery anchor')
+    for ref in plan['current']:
+        checked(ref, author)
+    turns = []
+    for group in plan['turns']:
+        require(valid_run(group['request_id']) and valid_run(group['run_id']) and group['inputs'],
+                'missing recovery identity')
+        turn = dict(request_id=group['request_id'], run_id=group['run_id'], inputs=[], results=[])
+        for ref in group['inputs']:
+            post = checked(ref, author)
+            turn['inputs'].append(dict(post_id=post['id'], text=post['message'], files=ref.get('files', [])))
+        # Published references only. Never copy a reply body, artifact bytes or
+        # an authorization to repeat an external action from the previous run.
+        for ref in group.get('results', []):
+            result = checked(ref, bot)
+            files = []
+            for fid in ref.get('files', []):
+                info, status = inspect_input(source, request, dict(post_id=result['id'], file_id=fid,
+                                                                  channel_id=channel, origin='thread'))
+                require(not status and info['id'] == fid, 'result attachment unavailable')
+                files.append(fid)
+            turn['results'].append(dict(post_id=result['id'], sha256=ref['sha256'], file_ids=files))
+        turns.append(turn)
+    require(turns and len({t['request_id'] for t in turns}) == len(turns)
+            and len({t['run_id'] for t in turns}) == len(turns), 'duplicate recovery request')
+    verify_recovery_audience(source, channel, plan)
+    return dict(version=1, conversation_id=conversation, request_id=turns[0]['request_id'], turns=turns)
+
+
+def finish_recovery(recovery, report, plan):
+    ready = {(f['post_id'], f['file_id']): f for f in report['files'] if f.get('status') == 'ready'}
+    for turn in recovery['turns']:
+        complete = bool(turn['results'])
+        for item in turn['inputs']:
+            files = []
+            for fid in item['files']:
+                file = ready.get((item['post_id'], fid))
+                if file is None:
+                    complete = False
+                else:
+                    files.append(dict(file_id=fid, path=file['path'], sha256=file['sha256']))
+            item['files'] = files
+        turn.update(state='confirmed' if complete else 'unknown', next_step='reuse' if complete else 'reconcile')
+    complete = all(t['state'] == 'confirmed' for t in recovery['turns'])
+    recovery.update(state='confirmed' if complete else 'unknown', next_step='reuse' if complete else 'reconcile')
+    if 0 <= time.time() - plan['observed'] / 1000 < 60:
+        return recovery
+    return None
+
+
+def verify_recovery_audience(source, channel, plan):
+    # Compare the live native membership with the receiver's final observation.
+    prefix = 'channels/' + channel
+    ch = json.loads(source.request(prefix))
+    require(ch['id'] == channel and not ch['delete_at'] and ch['type'] == plan['channel_type']
+            and ch['team_id'] == plan['team'] and (ch['shared'] is None or ch['shared'] is False)
+            and ch['type'] in ('D', 'G', 'P', 'O'), 'recovery channel changed')
+    team = ch['type'] == 'O'
+    if team:
+        require(valid_id(plan['team']), 'missing recovery team')
+        prefix = 'teams/' + plan['team']
+
+    def count():
+        stats = json.loads(source.request(prefix + '/stats'))
+        if team:
+            require(stats['team_id'] == plan['team'], 'recovery team mismatch')
+        return stats['active_member_count' if team else 'member_count']
+
+    expected = plan['count']
+    require(0 < expected == count() <= 4096, 'recovery roster changed')
+    actual = []
+    for page in range(expected // 200 + 1):
+        batch = json.loads(source.request(prefix + '/members?page=%d&per_page=200' % page +
+                                          ('&exclude_deleted_users=true' if team else '')))
+        require(isinstance(batch, list) and len(batch) <= 200, 'invalid recovery roster')
+        for member in batch:
+            require(member['team_id' if team else 'channel_id'] == (plan['team'] if team else channel)
+                    and not member.get('delete_at'), 'recovery member changed')
+            actual.append(member['user_id'])
+        if len(batch) < 200:
+            break
+    require(count() == len(actual) == len(set(actual)) == expected and
+            digest(encode(sorted(actual))) == plan['members'], 'recovery roster changed')
+    require(0 <= time.time() - plan['observed'] / 1000 < 60, 'recovery observation expired')
+
+
 def main(command):
     with step('workspace_access'):
         store = Store(os.environ['ORPHEUS_WORKSPACE_PATH'])
@@ -819,13 +937,25 @@ def main(command):
             checksums = {}
             with step('agent_memory_context'):
                 prepare_agent_memory(store)
+            recovery, excluded = None, set()
+            if raw_plan := os.environ.get('MM_RECOVERY_PLAN'):
+                try:
+                    plan = json.loads(raw_plan)
+                    excluded = {ref['post_id'] for turn in plan['turns'] for ref in turn['inputs']}
+                    recovery = read_recovery(source, request, plan)
+                    excluded.clear()
+                except (KeyError, ValueError, TypeError, IndexError, OSError, http.client.HTTPException, HookFailure):
+                    # Suppress stale inputs without exposing their content in diagnostics.
+                    print('Mattermost recovery unavailable', file=sys.stderr)
             with step('input_preparation'):
-                report = store.prepare(source, request, checksums)
+                report = store.prepare(source, request, checksums, excluded)
                 for index, file in enumerate(report['files']):
                     if file.get('reason'):
                         print(f"Mattermost input file {index + 1}: {file['reason']}", file=sys.stderr)
             with step('run_initialization'):
-                store.begin_run(os.environ['ORPHEUS_RUN_ID'], request, checksums)
+                if recovery is not None:
+                    recovery = finish_recovery(recovery, report, plan)
+                store.begin_run(os.environ['ORPHEUS_RUN_ID'], request, checksums, recovery)
         elif command == 'export-output':
             with step('output_export'):
                 output = store.export_output(source, dict(source_id=request['source_id'], bot_id=bot['id'],
