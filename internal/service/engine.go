@@ -235,7 +235,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				return delivery.ErrBinding
 			}
 		}
-		if !task.ContinuousRun {
+		if !task.UsesDeliveryJournal() {
 			if r.Terminal() {
 				return nil
 			}
@@ -291,7 +291,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		}()
 		p.BeforeCreate = func(ctx context.Context) error {
 			if w.ParticipantRouting {
-				return e.participantOutput(ctx, w, p.Key, env)
+				return e.beforeParticipantReply(ctx, w, p.Key, env)
 			}
 			if err := validateProtectedContext(env, w); err != nil {
 				// A later workflow revision cannot authorize a missing post from a
@@ -1276,10 +1276,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
 		}
-		frozen.Envelope.RecoveryPlan = e.recoveryPlan(frozen, latest, posts)
-		if w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
-			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes, nil)
-		}
+		e.prepareHistory(&frozen, latest, liveFileAccess, snapshot, posts, nil)
 		if w.Access != nil && w.Access.ConnectorInput {
 			if frozen.Envelope.Report != nil {
 				return errors.New("report stages require their dedicated input contract")
@@ -1448,7 +1445,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			}
 			return nil
 		}
-		if p.Envelope.RecoveryPlan != "" {
+		if p.Envelope.RecoveryPlan != "" || p.Envelope.HistoryFiles != "" {
 			descriptor, readErr := e.describeAudience(ctx, p.Workflow, key, roster)
 			if readErr != nil || !reflect.DeepEqual(&descriptor, proof.Audience) {
 				if !p.toolAttempted {
@@ -1573,7 +1570,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 				if readErr != nil {
 					return readErr
 				}
-				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes, &p.Envelope.Request)
+				e.prepareHistory(&clean, nil, resolved, snapshot, publisher.Posts, &p.Envelope.Request)
 			}
 			if p.Workflow.Access.ConnectorInput {
 				if err = projectLocalInput(ctx, &clean, e.MM); err != nil {

@@ -177,6 +177,7 @@ func participantFollowUpAt(t *testing.T, update bool, agent, endpoint string, cl
 	corporateDirectory(t)
 	w.Services = []string{"kord"}
 	w.HistoryFilePolicy = &config.HistoryFilePolicy{PolicySpace: "prior"}
+	mm.channel.TeamID = strings.Repeat("a", 26)
 	const priorFile = "ffffffffffffffffffffffffff"
 	const currentFile = "gggggggggggggggggggggggggg"
 	mm.posts[0].FileIDs = []string{priorFile}
@@ -357,9 +358,13 @@ func TestScopeChangeKeepsAdmittedSingleHumanFollowUp(t *testing.T) {
 	if old.Envelope.AccessContext.Assignment == nil || !reflect.DeepEqual(old.Envelope.AccessContext, next.Envelope.AccessContext) {
 		t.Fatal("same request changed its signed assignment")
 	}
-	for _, field := range []string{"observation only", "text", "attachment", "readers", "tools"} {
+	for _, field := range []string{"observation only", "team", "text", "attachment", "readers", "tools"} {
 		t.Run(field, func(t *testing.T) {
 			changed := next
+			changed.Channel = mm.channel // The test API keeps the wire envelope only.
+			if field == "team" {
+				changed.Channel.TeamID = strings.Repeat("b", 26)
+			}
 			access, proof := *next.Envelope.AccessContext, *next.Envelope.AccessProof
 			changed.Envelope.AccessContext, changed.Envelope.AccessProof = &access, &proof
 			access.ContextObservedAt = access.ContextObservedAt.Add(time.Millisecond)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
@@ -119,7 +120,7 @@ func recordRecoveryAnswer(t *testing.T, a *accessAPI, mm *accessSource, key conv
 // Exercise the native session request and its exact embedded before_run on
 // loopback. No real credentials, directory, model or external service.
 func TestRecoveryWorkspace(t *testing.T) {
-	t.Run("new-agent", func(t *testing.T) { checkRecoveryWorkspace(t, "new-"+uuid.NewString(), false) })
+	t.Run("new-agent", func(t *testing.T) { checkRecoveryWorkspace(t, "new-"+uuid.NewString(), true) })
 	t.Run("journal", func(t *testing.T) { checkRecoveryWorkspace(t, "mark", true) })
 }
 func checkRecoveryWorkspace(t *testing.T, agent string, confirmed bool) {
@@ -301,5 +302,68 @@ func checkRecoveryWorkspace(t *testing.T, agent string, confirmed bool) {
 				t.Fatalf("missing verified file: %s %s", raw, output)
 			}
 		})
+	}
+}
+
+func TestOrdinaryParticipantReply(t *testing.T) {
+	e, api, mm, key, w := participantFollowUpFor(t, false, "atlas")
+	e.Config.Workflows[0] = w
+	env := api.attempts[0].Envelope
+	a, err := e.signedThreadInput(w, key, env)
+	if err != nil || !a.DeliveryJournal || a.RetainsPermissions() || a.MattermostTeamID != mm.channel.TeamID {
+		t.Fatal("ordinary assignment", err)
+	}
+	output := func() error { return e.beforeParticipantReply(t.Context(), w, key, env) }
+	if err := output(); err != nil {
+		t.Fatal("current readers", err)
+	}
+	team := mm.channel.TeamID
+	mm.channel.TeamID = strings.Repeat("b", 26)
+	if output() == nil {
+		t.Fatal("changed team")
+	}
+	mm.channel.TeamID = team
+	mm.fail = true
+	if output() == nil {
+		t.Fatal("unconfirmed roster")
+	}
+	mm.fail = false
+	mm.audience = append(mm.audience, strings.Repeat("z", 26))
+	if output() == nil {
+		t.Fatal("new reader")
+	}
+	mm.audience = mm.audience[:len(mm.audience)-1]
+	if err := output(); err != nil {
+		t.Fatal("restored roster", err)
+	}
+	original := env.AccessContext
+	for _, legacy := range []bool{false, true} {
+		ac, task := *original, a
+		if legacy {
+			task.DeliveryJournal = false
+		} else {
+			ac.ContextObservedAt = time.Now().Add(-21 * time.Minute)
+			task.Confirmation.ObservedAt = ac.ContextObservedAt
+		}
+		if err := task.Seal(os.Getenv("ORPHEUS_AUDIENCE_SECRET")); err != nil {
+			t.Fatal(err)
+		}
+		wire, err := json.Marshal(task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ac.Assignment = new(json.RawMessage(wire))
+		env.AccessContext = &ac
+		if _, err := e.signedThreadInput(w, key, env); err != nil {
+			t.Fatal("expected historical evidence", err)
+		}
+		if output() == nil {
+			t.Fatal("expired or legacy assignment authorized a new reply")
+		}
+	}
+	env.AccessContext = original
+	key.Root = strings.Repeat("h", 26)
+	if output() == nil {
+		t.Fatal("wrong thread")
 	}
 }

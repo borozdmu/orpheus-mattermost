@@ -369,6 +369,11 @@ func (c *Client) env(w config.Workflow, e conversation.Envelope) (map[string]str
 	const planKey = "MM_RECOVERY_PLAN"
 	if e.RecoveryPlan != "" && size+len(planKey)+len(e.RecoveryPlan)+2 <= 64<<10 {
 		env[planKey] = e.RecoveryPlan
+		size += len(planKey) + len(e.RecoveryPlan) + 2
+	}
+	const filesKey = "MM_HISTORY_FILES"
+	if e.HistoryFiles != "" && size+len(filesKey)+len(e.HistoryFiles)+2 <= 64<<10 {
+		env[filesKey] = e.HistoryFiles
 	}
 	return env, nil
 }
@@ -728,8 +733,11 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	if err != nil {
 		return conversation.Accepted{}, err
 	}
-	if len(b) > c.Config.MaxRequestBytes && env["MM_RECOVERY_PLAN"] != "" {
-		delete(env, "MM_RECOVERY_PLAN")
+	for _, optional := range []string{"MM_HISTORY_FILES", "MM_RECOVERY_PLAN"} {
+		if len(b) <= c.Config.MaxRequestBytes || env[optional] == "" {
+			continue
+		}
+		delete(env, optional)
 		b, err = json.Marshal(request)
 		if err != nil {
 			return conversation.Accepted{}, err

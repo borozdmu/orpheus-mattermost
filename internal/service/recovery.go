@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
@@ -46,8 +47,41 @@ func recoveryReference(post mattermost.Post) recoveryPost {
 	return recoveryPost{post.ID, post.EditAt, attachments.Hash([]byte(post.Message)), post.FileIDs}
 }
 
+// A live channel alone cannot prove the team of an older private assignment.
+// D and G have no team. Public channels bind it in the signed group.
+func signedHistoryChannel(a agentcontract.Assignment, ch mattermost.Channel) bool {
+	if a.Audience.ChannelType != ch.Type || !ch.ActiveLocal(a.Audience.ChannelID) {
+		return false
+	}
+	switch ch.Type {
+	case "P":
+		return a.Audience.Kind == "exact" && a.MattermostTeamID == ch.TeamID && config.ValidID(ch.TeamID)
+	case "O":
+		return a.Audience.Kind == "team-current" && len(a.Audience.Groups) == 1 && a.Audience.Groups[0].TeamID == ch.TeamID
+	case "D", "G":
+		return ch.TeamID == "" && a.MattermostTeamID == ""
+	}
+	return false
+}
+
+// Seal a private copy for comparison. The normal submission is sealed again
+// after selecting attachments, without copying any previous authorization.
+func (e *Engine) historyAssignment(p pending) (agentcontract.Assignment, bool) {
+	env := p.Envelope
+	if env.AccessContext == nil || env.AccessProof == nil || env.AccessProof.Audience == nil || p.Workflow.Access == nil {
+		return agentcontract.Assignment{}, false
+	}
+	access := *env.AccessContext
+	p.Envelope.AccessContext = &access
+	if corporateAssignment(&p) != nil {
+		return agentcontract.Assignment{}, false
+	}
+	a, err := e.signedThreadInput(p.Workflow, env.Key(), p.Envelope)
+	return a, err == nil && recoveryFilesBound(env, a.Attachments) && signedHistoryChannel(a, p.Channel) && !a.Confirmation.ObservedAt.Before(time.Now().Add(-time.Minute))
+}
+
 // Select only the last deleted workspace. A gap must not join unrelated jobs.
-func (e *Engine) recoveryPlan(p pending, s *conversation.Session, posts []mattermost.Post) string {
+func (e *Engine) recoveryPlan(p pending, s *conversation.Session, posts []mattermost.Post, current agentcontract.Assignment, plan recoveryPlan) string {
 	w, env := p.Workflow, p.Envelope
 	key := env.Key()
 	if s == nil || p.Session != "" || p.Run != "" || s.SandboxState != "deleted" || s.LocalFiles || s.ExternalKey != key.External() ||
@@ -55,32 +89,6 @@ func (e *Engine) recoveryPlan(p pending, s *conversation.Session, posts []matter
 		w.Access.LocalFiles || w.TranscribeVoice || w.Draining || env.Report != nil || !slices.Contains(w.Services, "kord") ||
 		!slices.Equal(slices.Sorted(slices.Values(s.Services)), slices.Sorted(slices.Values(w.Services))) || !p.Channel.ActiveLocal(key.Channel) {
 		return ""
-	}
-	// Check a private copy before selecting historical files. The submitted
-	// assignment is sealed normally, after the final file selection.
-	if env.AccessContext == nil || env.AccessProof == nil || env.AccessProof.Audience == nil {
-		return ""
-	}
-	access := *env.AccessContext
-	p.Envelope.AccessContext = &access
-	if corporateAssignment(&p) != nil {
-		return ""
-	}
-	current, err := e.signedThreadInput(w, key, p.Envelope)
-	if err != nil || !recoveryFilesBound(env, current.Attachments) || current.Audience.ChannelType != p.Channel.Type || current.Confirmation.ObservedAt.Before(time.Now().Add(-time.Minute)) {
-		return ""
-	}
-	if current.Audience.Kind == "team-current" {
-		if len(current.Audience.Groups) != 1 || current.Audience.Groups[0].TeamID != p.Channel.TeamID {
-			return ""
-		}
-	} else if p.Channel.TeamID != "" {
-		return ""
-	} // No signed historical team in an exact audience.
-	plan := recoveryPlan{
-		Conversation: key.External(), Anchor: env.Anchor, Author: current.Author.ID, Source: key.Source,
-		ChannelType: p.Channel.Type, Team: p.Channel.TeamID, Count: len(env.AccessProof.AudienceSubjects),
-		Members: attachments.ObjectHash(env.AccessProof.AudienceSubjects), Observed: current.Confirmation.ObservedAt.UnixMilli(),
 	}
 	replies := map[string][]mattermost.Post{}
 	byID := map[string]mattermost.Post{}
@@ -127,6 +135,9 @@ func (e *Engine) recoveryPlan(p pending, s *conversation.Session, posts []matter
 			prior.InvocationID == current.InvocationID || prior.Confirmation.ObservedAt.After(current.Confirmation.ObservedAt) {
 			return ""
 		}
+		if !signedHistoryChannel(prior, p.Channel) {
+			return ""
+		}
 		turn := recoveryTurn{Request: prior.InvocationID.String(), Run: r.ID}
 		var texts []string
 		for _, m := range single.Messages {
@@ -162,8 +173,8 @@ func (e *Engine) recoveryPlan(p pending, s *conversation.Session, posts []matter
 		if len(texts) != len(old.TriggerIDs) || len(texts) == 0 || old.TriggerIDs[0] != old.Anchor || strings.Join(texts, "\n\n") != prior.Text {
 			return ""
 		}
-		// Core's delivery journal only accepts continuous assignments.
-		if prior.ContinuousRun {
+		// A historical assignment without the signed opt-in cannot acquire a receipt.
+		if prior.UsesDeliveryJournal() {
 			turn.Results = recoveryResults(old, e.Bot.ID, r, single, replies[r.ID])
 		}
 		plan.Turns = append(plan.Turns, turn)
@@ -181,7 +192,10 @@ func recoveryFilesBound(env conversation.Envelope, signed []agentcontract.Attach
 		return false
 	}
 	for i, f := range req.Files {
-		if f.FileID != signed[i].ID || f.Name != signed[i].Name || f.Origin != "thread" || f.ChannelID != env.Channel {
+		// A previously imported file can be listed in the assignment. Its
+		// copy is never proof of a new upload by the triggering author.
+		imported := f.Origin == "thread_history" && !slices.Contains(env.TriggerIDs, f.PostID)
+		if f.FileID != signed[i].ID || f.Name != signed[i].Name || f.Origin != "thread" && !imported || f.ChannelID != env.Channel {
 			return false
 		}
 	}

@@ -40,8 +40,19 @@ never appended to the new input. A previous section cannot authorize access.
   without re-exporting the reply or its files.
 - `confirmed/reuse` permits reusing references to a delivered reply.
   External actions require their own confirmation. Missing receipts,
-  including runs without `ContinuousRun`, or an incomplete set of files
+  including older runs without the delivery journal, or missing files
   yield `unknown/reconcile`. The receiver never automatically repeats an action.
 - Access denial, a changed audience, expired evidence, or insufficient
   space in the preparation request or record prevents recovery. The new
   sandbox cannot reuse old authorizations.
+
+For a private channel, both signed assignments must identify the same
+Mattermost team. If either lacks that evidence, the old text and attachments
+stay in their original conversation. New input is processed as usual.
+Historical files require their own fresh audience and post checks even
+when the transcript is unavailable.
+
+New participant assignments outside the continuous mode sign
+`delivery_journal`. This authorizes a receipt for the original thread.
+Publication still requires an unexpired assignment and a fresh check
+of the current readers. A group direct message requires a complete roster.

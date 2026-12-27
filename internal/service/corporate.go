@@ -137,9 +137,13 @@ func signCorporateAssignment(p *pending, predecessor *agentcontract.Assignment) 
 	}
 	task := agentcontract.Assignment{Audience: *proof.Audience, ProviderContext: a.ScopeContext, Schema: agentcontract.Version, InvocationID: a.InvocationID, Agent: w.AgentID, Author: author, Readers: readers, Text: strings.Join(text, "\n\n"), Delivery: agentcontract.Route{Connector: "mattermost", Source: p.Envelope.Source, Chat: p.Envelope.Channel, Thread: p.Envelope.Root, Message: p.Envelope.Anchor}, Confirmation: agentcontract.Confirmation{Revision: audienceRevision(w, proof.AudienceSubjects), ObservedAt: a.ContextObservedAt}}
 	if w.ParticipantRouting && p.Envelope.Report == nil {
+		if task.Audience.ChannelType == "P" {
+			task.MattermostTeamID = p.Channel.TeamID
+		}
 		task.ContinuousRun = true
 		if !task.RetainsPermissions() {
 			task.ContinuousRun = false
+			task.DeliveryJournal = true
 		}
 	}
 	if stage := p.Envelope.Report; stage != nil {
@@ -230,9 +234,34 @@ func (e *Engine) confirmForThread(ctx context.Context, a agentcontract.Assignmen
 	if err != nil {
 		return errors.Join(denied, err)
 	}
+	if a.MattermostTeamID != "" {
+		ch, err := e.MM.Channel(ctx, key.Channel)
+		if err != nil || !ch.ActiveLocal(key.Channel) || ch.Type != "P" || ch.TeamID != a.MattermostTeamID {
+			return denied
+		}
+	}
 	current.Audience = descriptor
 	if current.Digest() != a.Digest() {
 		return denied
+	}
+	return nil
+}
+
+// Only the signed opt-in authorizes the new journal. A receipt never
+// replaces a current audience check or extends the assignment lifetime.
+func (e *Engine) beforeParticipantReply(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
+	a, err := e.signedThreadInput(w, key, env)
+	if err != nil || !a.UsesDeliveryJournal() {
+		return delivery.ErrBinding
+	}
+	if a.ContinuousRun {
+		return e.checkReplyChannel(ctx, key, a)
+	}
+	if a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()) != nil || validateProtectedContext(env, w) != nil {
+		return errWithholdOutput
+	}
+	if err := e.confirmCorporate(ctx, a); err != nil {
+		return errWithholdOutput
 	}
 	return nil
 }
@@ -245,11 +274,16 @@ func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key c
 	if err != nil {
 		return err
 	}
+	return e.checkReplyChannel(ctx, key, a)
+}
+
+func (e *Engine) checkReplyChannel(ctx context.Context, key conversation.Key, a agentcontract.Assignment) error {
 	ch, err := e.MM.Channel(ctx, key.Channel)
 	if err != nil {
 		return err
 	}
 	if !ch.ActiveLocal(key.Channel) || ch.Type != a.Audience.ChannelType ||
+		(a.MattermostTeamID != "" && a.MattermostTeamID != ch.TeamID) ||
 		(ch.Type == "O" && (len(a.Audience.Groups) != 1 || ch.TeamID != a.Audience.Groups[0].TeamID)) {
 		return delivery.ErrBinding
 	}
