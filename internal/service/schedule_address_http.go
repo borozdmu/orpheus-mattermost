@@ -12,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -24,16 +23,10 @@ import (
 )
 
 const (
-	routeProofPath         = "/internal/schedule-route-proof/v2"
-	routeProofHeader       = "X-Orpheus-Route-Signature"
 	routeProofDomain       = "orpheus.schedule.route-proof.response.v2\x00"
 	routeRequestDomain     = "orpheus.schedule.route-proof.request.v2\x00"
 	audienceRequestDomain  = "orpheus.schedule.audience.request.v1\x00"
 	audienceResponseDomain = "orpheus.schedule.audience.response.v1\x00"
-	addressPath            = "/internal/schedule-audience/v1"
-	addressHeader          = "X-Orpheus-Schedule-Audience"
-	addressBodyLimit       = 16384            // Provider's _post transport limit.
-	addressTimeout         = 4 * time.Second  // Provider's whole request budget.
 	addressRequestAge      = 15 * time.Second // Existing connector witness protocol.
 )
 
@@ -182,8 +175,7 @@ func (a *addressWitness) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "close")
 	deny := func() { http.Error(w, "schedule unconfirmed", http.StatusForbidden) }
 	route := r.RequestURI == routeProofPath
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || !peer.Addr().IsLoopback() || r.Method != http.MethodPost || (!route && r.RequestURI != addressPath) || r.Host != "localhost" ||
+	if !localScheduleAudience(r) || r.Method != http.MethodPost || (!route && r.RequestURI != addressPath) || r.Host != "localhost" ||
 		r.ContentLength <= 0 || r.ContentLength > addressBodyLimit || len(r.TransferEncoding) != 0 ||
 		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values(routeProofHeader)) != 0 ||
 		len(r.Header.Values(addressHeader)) != 1 || len(r.Header.Values("Content-Type")) != 1 ||
