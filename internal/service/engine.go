@@ -235,7 +235,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				return delivery.ErrBinding
 			}
 		}
-		if !task.ContinuousRun {
+		if !task.UsesDeliveryJournal() {
 			if r.Terminal() {
 				return nil
 			}
@@ -903,7 +903,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			return nil
 		}
 		if w.SkillBundleSHA256 != "" || config.SkillDigest(current.LastRunRevision) != "" ||
-			current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) {
+			current.Revision != w.EffectiveRevision || w.PreviousFileRevision(current.LastRunRevision) || w.PairedFileRevision(current.LastRunRevision) {
 			// A clarification cannot update a workspace. Verify the last run
 			// already owns this release and the exact target commands.
 			if current.LastRunRevision != w.EffectiveRevision {
@@ -913,7 +913,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if !canContinue(w, *current) {
 					return nil
 				}
-			} else if !w.PreviousFileRevision(current.Revision) {
+			} else if !w.PreviousFileRevision(current.Revision) && !w.PairedFileRevision(current.Revision) {
 				return nil
 			}
 			if update, err := orpheus.FileScriptUpdate(w, *current); err != nil || update != nil {
@@ -1276,9 +1276,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err := e.attachFirstReport(ctx, &frozen, snapshot); err != nil {
 			return err
 		}
-		if w.HistoryFilePolicy != nil && frozen.Envelope.Report == nil && frozen.Envelope.AccessProof != nil {
-			restoreThreadFiles(&frozen, liveFileAccess, snapshot, posts, e.Config.MaxRequestBytes, nil)
-		}
+		e.prepareHistory(&frozen, latest, liveFileAccess, snapshot, posts, nil)
 		if w.Access != nil && w.Access.ConnectorInput {
 			if frozen.Envelope.Report != nil {
 				return errors.New("report stages require their dedicated input contract")
@@ -1316,6 +1314,10 @@ func canContinue(w config.Workflow, s conversation.Session) bool {
 	}
 	if config.SkillDigest(s.LastRunRevision) != "" {
 		return false
+	}
+	if w.PairedFileRevision(s.Revision) || w.PairedFileRevision(s.LastRunRevision) {
+		return (w.PairedFileRevision(s.Revision) || s.Revision == w.EffectiveRevision) &&
+			(w.PairedFileRevision(s.LastRunRevision) || s.LastRunRevision == w.EffectiveRevision)
 	}
 	return w.RetainsRevision(s.Revision) || w.PreviousFileRevision(s.Revision) &&
 		(w.PreviousFileRevision(s.LastRunRevision) || s.LastRunRevision == w.EffectiveRevision)
@@ -1447,6 +1449,16 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			}
 			return nil
 		}
+		if p.Envelope.RecoveryPlan != "" || p.Envelope.HistoryFiles != "" {
+			descriptor, readErr := e.describeAudience(ctx, p.Workflow, key, roster)
+			if readErr != nil || !reflect.DeepEqual(&descriptor, proof.Audience) {
+				if !p.toolAttempted {
+					e.clear(key)
+				}
+				trace.log("queue", "waiting", "audience_changed")
+				return nil
+			}
+		}
 		bound := p.Workflow
 		resolved, resolveErr := resolveLiveHumans(ctx, *bound.Access, roster)
 		if resolveErr != nil {
@@ -1562,7 +1574,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 				if readErr != nil {
 					return readErr
 				}
-				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes, &p.Envelope.Request)
+				e.prepareHistory(&clean, nil, resolved, snapshot, publisher.Posts, &p.Envelope.Request)
 			}
 			if p.Workflow.Access.ConnectorInput {
 				if err = projectLocalInput(ctx, &clean, e.MM); err != nil {

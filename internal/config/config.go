@@ -116,6 +116,8 @@ type Workflow struct {
 	Since                          time.Time `yaml:"-"`
 	alternatePublicRevision        string
 	previousFileRevision           string
+	pairedFileRevision             string
+	recoveryRevision               string
 	EffectiveRevision              string `yaml:"-"`
 	triggerNames                   triggerNameMatcher
 }
@@ -547,6 +549,10 @@ func (c *Config) validate() error {
 		}
 		w.EffectiveRevision = revision(sandbox.Digest())
 		w.previousFileRevision = revision(sandbox.PreviousDigest)
+		w.pairedFileRevision = ""
+		if w.SkillBundleSHA256 == "" && !w.OrdinaryUse() && !w.Access.LocalPolicy() && (w.Access == nil || !w.Access.ConnectorInput) {
+			w.pairedFileRevision = revision(sandbox.PairedDigest)
+		}
 		w.skillRevisions = nil
 		suffix := ""
 		if w.SkillBundleSHA256 != "" {
@@ -562,6 +568,8 @@ func (c *Config) validate() error {
 			suffix = skillSuffix + w.SkillBundleSHA256
 			w.EffectiveRevision += suffix
 		}
+		// Exact preceding hook only for source recovery, never for a script update.
+		w.recoveryRevision = revision("b10f85ea0e40a2aa70ebadc2cb5178a85e42dca7270902b82ba56cb7e302d85d") + suffix
 		w.alternatePublicRevision = ""
 		if w.ParticipantRouting {
 			// Preserve both accepted hashes. The public route flag used to
@@ -597,10 +605,21 @@ func (w Workflow) RetainsRevision(revision string) bool {
 	return revision == w.EffectiveRevision || w.ParticipantRouting && revision != "" && revision == w.alternatePublicRevision
 }
 
+// RecoveryRevision does not authorize reusing a sandbox.
+func (w Workflow) RecoveryRevision(revision string) bool {
+	return revision != "" && (revision == w.EffectiveRevision || revision == w.recoveryRevision)
+}
+
 // PreviousFileRevision is only a candidate for continuing a session. It does
 // not authorize replaying an old admission or treating its receipts as new.
 func (w Workflow) PreviousFileRevision(revision string) bool {
 	return revision != "" && revision == w.previousFileRevision && revision != w.EffectiveRevision
+}
+
+// PairedFileRevision applies only to replacing standard file commands.
+// It cannot extend transcript, history file or skill eligibility.
+func (w Workflow) PairedFileRevision(revision string) bool {
+	return revision != "" && revision == w.pairedFileRevision && revision != w.EffectiveRevision
 }
 
 // An ordinary conversation yields to an explicit channel owner in Route.

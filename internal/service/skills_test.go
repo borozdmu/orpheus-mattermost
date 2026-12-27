@@ -100,6 +100,7 @@ func TestSkillBundleParticipantThread(t *testing.T) {
 		t.Run(agent, func(t *testing.T) {
 			e, core, mm, _, key, _ := protectedFixture(t)
 			skillDirectory(t)
+			mm.channel.TeamID = strings.Repeat("a", 26)
 			old := skillWorkflow(t, agent, "original", "", "", mm)
 			next := skillWorkflow(t, agent, "updated", strings.Repeat("b", 64), "original", mm)
 			back := skillWorkflow(t, agent, "original", strings.Repeat("c", 64), "updated", mm)

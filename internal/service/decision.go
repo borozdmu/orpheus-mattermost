@@ -134,7 +134,7 @@ func (e *Engine) observeDecisions(ctx context.Context, w config.Workflow, p *del
 			if card.matches(post, e.Bot.ID) && slices.ContainsFunc(out.Attempts, func(a api.DeliveryAttempt) bool {
 				return a.Status == "confirmed" && a.ReplyID != nil && *a.ReplyID == post.ID
 			}) {
-				e.acceptText(ctx, p, card, post, client)
+				e.acceptText(ctx, p, card, post, client, out.BeforeCreate)
 				break
 			}
 		}
@@ -149,7 +149,7 @@ func decisionMessage(post mattermost.Post, bot string) bool {
 	return ok && len(post.FileIDs) == 0
 }
 
-func (e *Engine) acceptText(ctx context.Context, p *delivery.Publisher, c decisionCard, prompt mattermost.Post, client decisionAPI) {
+func (e *Engine) acceptText(ctx context.Context, p *delivery.Publisher, c decisionCard, prompt mattermost.Post, client decisionAPI, check func(context.Context) error) {
 	if prompt.CreateAt <= 0 {
 		return
 	}
@@ -171,7 +171,7 @@ func (e *Engine) acceptText(ctx context.Context, p *delivery.Publisher, c decisi
 			return
 		}
 		saved, err := e.MM.Post(ctx, prompt.ID)
-		if err != nil || saved.ID != prompt.ID || !c.matches(saved, e.Bot.ID) {
+		if err != nil || saved.ID != prompt.ID || !c.matches(saved, e.Bot.ID) || check(ctx) != nil {
 			return
 		}
 		req := c.request

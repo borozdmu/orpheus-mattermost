@@ -25,10 +25,20 @@ type questionCore struct {
 	item     agentcontract.PendingDecision
 	requests []agentcontract.DecisionRequest
 	lost     bool
+	onClaim  func()
+	rejected uuid.UUID
+	claimed  uuid.UUID
 }
 
 func (a *questionCore) RecordDelivery(ctx context.Context, sid, rid string, id uuid.UUID, b api.DeliveryUpdate) (api.DeliveryDecision, error) {
 	result, err := a.fakeAPI.RecordDelivery(ctx, sid, rid, id, b)
+	if err == nil && result.Send && a.onClaim != nil {
+		a.claimed = id
+		a.onClaim()
+	}
+	if err == nil && result.Attempt.Reason == "send_rejected" {
+		a.rejected = id
+	}
 	if err == nil && result.Attempt.Status == "confirmed" {
 		run := &a.snapshot.Sessions[0].Runs[0]
 		run.Deliveries = append(run.Deliveries, result.Attempt)
@@ -78,10 +88,49 @@ type questionFixture struct {
 
 func showQuestion(t *testing.T, agent string) *questionFixture {
 	t.Helper()
+	f := setupQuestion(t, agent)
+	e, a, mm, key, w, core := f.e, f.core.accessAPI, f.mm, f.key, f.w, f.core
+	for range 2 {
+		if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(mm.posts) != 2 || len(a.attempts) != 1 {
+		t.Fatalf("posts=%d admissions=%d", len(mm.posts), len(a.attempts))
+	}
+	p := mm.posts[1]
+	if p.Props[delivery.Property] != nil || p.Props["attachments"] != nil || !strings.Contains(p.Message, agentcontract.DecisionInstructions(core.item.ID)) {
+		t.Fatal("missing plain prompt")
+	}
+	return f
+}
+
+func TestGroupChangeWhileClaimingQuestion(t *testing.T) {
+	f := setupQuestion(t, "new-receiver")
+	f.core.onClaim = func() { f.mm.audience = f.mm.audience[:2] }
+	for range 2 {
+		if err := f.e.Thread(t.Context(), f.w, f.key, f.mm.channel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.mm.posts) != 1 || len(f.core.requests) != 0 || f.core.claimed == uuid.Nil || f.core.rejected != f.core.claimed {
+		t.Fatalf("posts=%d claimed=%v rejected=%v", len(f.mm.posts), f.core.claimed, f.core.rejected)
+	}
+}
+
+func setupQuestion(t *testing.T, agent string) *questionFixture {
+	t.Helper()
 	e, a, mm, _, key, w := protectedFixture(t)
 	corporateDirectory(t)
 	w.Services = []string{"kord"}
 	w.AgentID, w.PrivateChannels, w.ParticipantRouting = agent, true, true
+	if agent == "new-receiver" {
+		w.GroupMessages = true
+		mm.channel.Type = "G"
+		peer := strings.Repeat("m", 26)
+		mm.audience = append(mm.audience, peer)
+		w.Access.IdentityProjection.Subjects[peer] = config.SubjectID("78")
+	}
 	w.Mattermost.BaseURL = "https://synthetic.invalid"
 	e.SourceID = w.Mattermost.Source(e.Bot.ID)
 	key.Source = e.SourceID
@@ -99,18 +148,6 @@ func showQuestion(t *testing.T, agent string) *questionFixture {
 	core := &questionCore{accessAPI: a, item: agentcontract.PendingDecision{ID: uuid.New(), Action: "Создать файл report.csv"}}
 	e.MM, e.API = questionMM{mm}, core
 	e.setCorporateConfig(config.Config{Workflows: []config.Workflow{w}})
-	for range 2 {
-		if err := e.Thread(t.Context(), w, key, mm.channel, true); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(mm.posts) != 2 || len(a.attempts) != 1 {
-		t.Fatalf("posts=%d admissions=%d", len(mm.posts), len(a.attempts))
-	}
-	p := mm.posts[1]
-	if p.Props[delivery.Property] != nil || p.Props["attachments"] != nil || !strings.Contains(p.Message, agentcontract.DecisionInstructions(core.item.ID)) {
-		t.Fatal("missing plain prompt")
-	}
 	env, err := contract(*s, *r)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +160,7 @@ func showQuestion(t *testing.T, agent string) *questionFixture {
 }
 
 func TestDecisionTextAuthor(t *testing.T) {
-	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist"} {
+	for _, agent := range []string{"devkord", "mark", "counsel", "finance", "cxassist", "new-receiver"} {
 		for _, scenario := range []string{"yes", "no", "ordinary", "wrong-author", "wrong-thread", "edited", "deleted", "webhook", "wrong-question", "old", "lost", "file", "changed-prompt"} {
 			t.Run(agent+"/"+scenario, func(t *testing.T) {
 				f := showQuestion(t, agent)
@@ -191,5 +228,17 @@ func TestDecisionNotANewRequest(t *testing.T) {
 	}
 	if len(core.attempts) != before {
 		t.Fatal("decision text started another request")
+	}
+}
+
+func TestGroupDecisionChecksReaders(t *testing.T) {
+	f := showQuestion(t, "new-receiver")
+	if f.task.ContinuousRun || !f.task.DeliveryJournal || len(f.task.Readers) != 2 || f.task.Audience.ChannelType != "G" {
+		t.Fatal("expected ordinary group with two readers")
+	}
+	f.mm.audience = f.mm.audience[:2]
+	s := f.core.snapshot.Sessions[0]
+	if _, err := f.e.decisionRequest(t.Context(), f.w, f.key, s, s.Runs[0]); err == nil {
+		t.Fatal("old group used after member removal")
 	}
 }

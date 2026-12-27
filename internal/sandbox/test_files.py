@@ -81,6 +81,48 @@ class FilesTest(unittest.TestCase):
         file = dict(self.req['files'][0], status='ready', sha256=f.digest(b'png'), size_bytes=size)
         return f.encode(self.req) + b'\n' + f.encode(file) + b'\n' + data
 
+    def test_recovery_result_file_requires_current_association(self):
+        source = Mock()
+        source.base = 'https://synthetic.invalid/api/v4/'
+        source_id = f.digest(('https://synthetic.invalid\n' + ID).encode())[:32]
+        req = dict(self.req, source_id=source_id)
+        actor, root, answer = 'c' * 26, 'd' * 26, 'e' * 26
+        req['root_id'] = root
+        posts = {
+            k: dict(id=k, channel_id=ID, root_id=root, user_id=ID if k == answer else actor,
+                    delete_at=0, edit_at=0, message=k, file_ids=[FILE] if k == answer else [])
+            for k in (ID, root, answer)}
+        source.post.side_effect = posts.__getitem__
+        source.files.return_value = [dict(id=FILE, post_id=answer, size=3, mime_type='image/png')]
+        source.request.side_effect = lambda path: f.encode({
+            'channels/' + ID: dict(id=ID, type='D', shared=False, team_id='', delete_at=0),
+            'channels/' + ID + '/stats': dict(member_count=2),
+            'channels/' + ID + '/members?page=0&per_page=200': [
+                dict(channel_id=ID, user_id=user) for user in (ID, actor)]}[path])
+
+        def ref(post):
+            return dict(post_id=post, sha256=f.digest(post.encode()), edit_at=0, files=posts[post]['file_ids'])
+
+        plan = dict(source=source_id, conversation_id=source_id + ':channel:' + ID + ':thread:' + root,
+                    anchor=ID, author=actor, team='', channel_type='D', count=2,
+                    members=f.digest(f.encode([ID, actor])), observed=int(f.time.time() * 1000),
+                    current=[ref(ID)], turns=[dict(request_id=str(uuid.uuid4()), run_id=self.run,
+                                                   inputs=[ref(root)], results=[ref(answer)])])
+        state = f.read_recovery(source, req, plan)
+        self.assertEqual(state['turns'][0]['results'][0]['file_ids'], [FILE])
+        source.download.assert_not_called()
+        source.files.return_value[0]['post_id'] = root
+        with self.assertRaises(f.HookFailure):
+            f.read_recovery(source, req, plan)
+
+    def test_recovery_state_is_not_a_permission_for_the_next_run(self):
+        self.store.prepare(self.source, self.req)
+        self.store.begin_run(self.run, self.req, recovery={'version': 1, 'state': 'unknown', 'next_step': 'reconcile'})
+        path = f.BASE + '/current-run.json'
+        self.assertIn('recovery', self.store.load(path))
+        self.store.begin_run(str(uuid.uuid4()), self.req)
+        self.assertNotIn('recovery', self.store.load(path))
+
     def test_prepare_cache_restore_and_conflict(self):
         for _ in range(2):
             self.assertEqual(self.store.prepare(self.source, self.req)['files'][0]['status'], 'ready')

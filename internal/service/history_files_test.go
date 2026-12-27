@@ -19,6 +19,7 @@ import (
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	agentcontract "github.com/orpheus-agents/orpheus/agentcontract"
 )
 
@@ -154,6 +155,8 @@ func TestHistoryFilePolicy(t *testing.T) {
 			var original *attachments.Request
 			if strings.HasPrefix(tc, "retry ") {
 				first := orig.Envelope.Request
+				first.Files = append([]attachments.InputFile(nil), first.Files...)
+				first.Files[0].Origin = "thread_history"
 				switch tc {
 				case "retry omitted":
 					// The first request had no room for this historical file.
@@ -167,11 +170,16 @@ func TestHistoryFilePolicy(t *testing.T) {
 				}
 				original = &first
 			}
+			byID := map[string]mattermost.Post{}
+			for _, post := range mm.posts {
+				byID[post.ID] = post
+			}
 			for range 2 {
-				restoreThreadFiles(&next, live, a.snapshot, mm.posts, maxBytes, original)
+				// Exercise the policy selector separately from signature verification.
+				selectThreadFiles(&next, live, a.snapshot, byID, maxBytes, original, func(conversation.Envelope) bool { return true })
 			}
 			if tc == "same" && len(next.Envelope.Request.Files) == 1 {
-				checkRestoredDownload(t, next.Envelope.Request)
+				checkUnverifiedHistoryDenied(t, next.Envelope.Request)
 			}
 			want := 0
 			if tc == "full" {
@@ -187,7 +195,7 @@ func TestHistoryFilePolicy(t *testing.T) {
 	}
 }
 
-func checkRestoredDownload(t *testing.T, req attachments.Request) {
+func checkUnverifiedHistoryDenied(t *testing.T, req attachments.Request) {
 	t.Helper()
 	dir := t.TempDir()
 	file := req.Files[0]
@@ -206,7 +214,8 @@ func checkRestoredDownload(t *testing.T, req attachments.Request) {
 		case "/api/v4/posts/" + file.PostID + "/files/info":
 			_, _ = fmt.Fprintf(w, `[{"id":%q,"post_id":%q,"size":3,"mime_type":"image/png"}]`, file.FileID, file.PostID)
 		case "/api/v4/files/" + file.FileID:
-			_, _ = w.Write([]byte("png"))
+			t.Error("unsigned candidate downloaded")
+			w.WriteHeader(http.StatusForbidden)
 		default:
 			http.NotFound(w, r)
 		}
@@ -222,8 +231,7 @@ func checkRestoredDownload(t *testing.T, req attachments.Request) {
 	if out, err := exec.CommandContext(t.Context(), "sh", "-c", sandbox.BeforeRun()).CombinedOutput(); err != nil {
 		t.Fatalf("before_run: %v %s", err, out)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, file.Path))
-	if err != nil || string(data) != "png" {
-		t.Fatalf("attachment not restored: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, file.Path)); !os.IsNotExist(err) {
+		t.Fatal("candidate without signed admission entered workspace")
 	}
 }

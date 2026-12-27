@@ -22,6 +22,14 @@ const (
 	PreviousAfterRunSHA256  = "d5b0bf66476d262a1a7a56de62da9232849c513341cb98dae04a9020b18765f9"
 )
 
+// The other side of the reviewed unmarked transition. Never use these
+// fingerprints as an access decision or as a skill bundle binding.
+const (
+	PairedDigest          = "b10f85ea0e40a2aa70ebadc2cb5178a85e42dca7270902b82ba56cb7e302d85d"
+	PairedBeforeRunSHA256 = "949e1cc6f9f779c6c586407fc94ef91bc68d18a5e0d5ce5932e2c56a0dbb23f8"
+	PairedAfterRunSHA256  = "be540c0a46cd731e97a2339cdf94dabf438cd2c56c55a83431efd1bfe08caf4a"
+)
+
 // Digest pins sandbox code in the workflow's effective revision.
 func Digest() string { return fmt.Sprintf("%x", sha256.Sum256(source)) }
 

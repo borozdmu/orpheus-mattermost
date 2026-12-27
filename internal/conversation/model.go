@@ -76,6 +76,9 @@ func (k Key) Invocation(anchor string) uuid.UUID {
 }
 
 type Envelope struct {
+	// Only the fresh receiver may select references for before_run.
+	RecoveryPlan string `json:"-"`
+	HistoryFiles string `json:"-"`
 	// Freeze the chat choice with this request. Historical message metadata
 	// must never supply an override for a later run.
 	ModelProfile *string `json:"-"`

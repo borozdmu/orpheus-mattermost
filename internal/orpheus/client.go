@@ -365,6 +365,16 @@ func (c *Client) env(w config.Workflow, e conversation.Envelope) (map[string]str
 	if size > 64<<10 {
 		return nil, &Error{413, "environment_too_large"}
 	}
+	// A recovery plan is optional and must not displace a current input.
+	const planKey = "MM_RECOVERY_PLAN"
+	if e.RecoveryPlan != "" && size+len(planKey)+len(e.RecoveryPlan)+2 <= 64<<10 {
+		env[planKey] = e.RecoveryPlan
+		size += len(planKey) + len(e.RecoveryPlan) + 2
+	}
+	const filesKey = "MM_HISTORY_FILES"
+	if e.HistoryFiles != "" && size+len(filesKey)+len(e.HistoryFiles)+2 <= 64<<10 {
+		env[filesKey] = e.HistoryFiles
+	}
 	return env, nil
 }
 func accepted(a api.Accepted) conversation.Accepted {
@@ -417,7 +427,8 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 	// while the last admitted run used the predecessor.
 	canReplace := w.PreviousFileRevision(s.LastRunRevision)
 	sourceBefore, sourceAfter := sandbox.PreviousBeforeRunSHA256, sandbox.PreviousAfterRunSHA256
-	if w.SkillBundleSHA256 != "" {
+	switch {
+	case w.SkillBundleSHA256 != "":
 		digest, previous, ok := w.SkillSource(s.SandboxTemplate, s.Revision, s.LastRunRevision)
 		if !ok {
 			return nil, errors.New("unconfirmed Mattermost skill transition")
@@ -427,7 +438,13 @@ func FileScriptUpdate(w config.Workflow, s conversation.Session) (*api.FileScrip
 			sourceBefore, sourceAfter = attachments.Hash([]byte(before)), attachments.Hash([]byte(after))
 		}
 		canReplace = true
-	} else if !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !canReplace) {
+	case w.PairedFileRevision(s.Revision) || w.PairedFileRevision(s.LastRunRevision):
+		if !w.PairedFileRevision(s.Revision) && s.Revision != w.EffectiveRevision {
+			return nil, errors.New("unconfirmed Mattermost file script origin")
+		}
+		canReplace = w.PairedFileRevision(s.LastRunRevision)
+		sourceBefore, sourceAfter = sandbox.PairedBeforeRunSHA256, sandbox.PairedAfterRunSHA256
+	case !w.PreviousFileRevision(s.Revision) && (s.Revision != w.EffectiveRevision || !canReplace):
 		return nil, nil
 	}
 	h := s.Hooks
@@ -722,6 +739,16 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 	b, err := json.Marshal(request)
 	if err != nil {
 		return conversation.Accepted{}, err
+	}
+	for _, optional := range []string{"MM_HISTORY_FILES", "MM_RECOVERY_PLAN"} {
+		if len(b) <= c.Config.MaxRequestBytes || env[optional] == "" {
+			continue
+		}
+		delete(env, optional)
+		b, err = json.Marshal(request)
+		if err != nil {
+			return conversation.Accepted{}, err
+		}
 	}
 	if len(b) > c.Config.MaxRequestBytes {
 		return conversation.Accepted{}, &Error{413, "request_too_large"}
