@@ -237,7 +237,11 @@ func TestGroupRefusalPrivateREST(t *testing.T) {
 					body, status := "{}", 200
 					switch {
 					case r.Method == "PUT" && r.URL.Path == base:
-						defer r.Body.Close()
+						defer func() {
+							if err := r.Body.Close(); err != nil {
+								t.Error(err)
+							}
+						}()
 						var row []map[string]string
 						if err := json.NewDecoder(r.Body).Decode(&row); err != nil || len(row) != 1 {
 							t.Fatal("preference request", err)

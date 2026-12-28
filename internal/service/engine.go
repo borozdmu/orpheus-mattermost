@@ -1595,15 +1595,16 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	refusedUpdate := known && failure.Status == 409 && p.Workflow.SkillBundleSHA256 != "" && p.Envelope.FileScripts != nil &&
 		(failure.Code == "session_unavailable" || failure.Code == "file_script_attempt_conflict")
 	privateDenial := known && privateRefusals(p.Workflow, p.Channel) && (failure.Code == "service_access_denied" || failure.Code == "input_subject_denied")
-	if privateDenial {
+	switch {
+	case privateDenial:
 		// A provider outage or an authentication failure is not a decision on this input.
 		if failure.Status != 403 {
 			trace.log("run", "uncertain", "submission_unconfirmed")
 			return err
 		}
-	} else if refusedUpdate {
+	case refusedUpdate:
 		trace.log("run", "failed", failure.Code)
-	} else {
+	default:
 		trace.log(submissionResult(orpheus.Code(err)))
 	}
 	if orpheus.Code(err) == "run_not_accepting_messages" || errors.Is(err, agentbox.ErrRunEnded) {
