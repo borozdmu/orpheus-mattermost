@@ -468,9 +468,12 @@ For each new occurrence Box must publish the approved registration in
 current participants and owner. It returns an assignment, then signs the
 exact Core session request at the occurrence's `/assignment-request` endpoint.
 Core independently confirms the signed assignment. A changed registration
-or missing approval stops confirmation. Legacy schedules keep their pinned
-reader list and workflow revision. These endpoints create no jobs and send
-no messages.
+or missing approval stops confirmation. Legacy schedules keep their approved
+destination, owner and workflow revision. Each occurrence checks the current
+readers and their rights. The legacy `ReadersDigest` describes the audience
+at registration and grants no access. Signed assignments remain bound to
+the readers checked at launch. These endpoints create no jobs and send no
+messages.
 
 ### Current readers for a completed schedule
 

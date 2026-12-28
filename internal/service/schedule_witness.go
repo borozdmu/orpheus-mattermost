@@ -47,7 +47,10 @@ type registeredOccurrence struct {
 func (p registeredOccurrence) participants() bool { return p.AudienceMode == "participants" }
 func (p registeredOccurrence) current(now time.Time) bool {
 	if !p.participants() {
-		return p.AudienceMode == "" && p.RootID == "" && p.WorkspaceID == uuid.Nil &&
+		// The service record still carries its historical digest. Only the
+		// live observation below determines this occurrence's readers.
+		_, validDigest := addressKey(p.ReadersDigest)
+		return validDigest && p.AudienceMode == "" && p.RootID == "" && p.WorkspaceID == uuid.Nil &&
 			!now.Before(p.Slot) && now.Before(p.Slot.Add(5*time.Minute))
 	}
 	return p.WorkspaceID != uuid.Nil && p.DispatchKey != uuid.Nil && p.ReadersDigest == "" && p.Revision == "" &&
@@ -151,26 +154,22 @@ func (e *Engine) observeSchedule(ctx context.Context, p registeredOccurrence) (*
 	if err != nil {
 		return nil, agentcontract.Assignment{}, denied
 	}
-	if p.participants() {
-		// Project the owner and readers from the same directory response.
-		// Never write resolved identities into the shared workflow.
-		resolved, err := resolveLiveHumans(ctx, *w.Access, roster)
-		if err != nil {
-			return nil, agentcontract.Assignment{}, denied
-		}
-		w.Access = &resolved
+	// Use one directory projection for both the service scope and the
+	// signed readers. Only the per-request workflow copy receives it.
+	resolved, err := resolveLiveHumans(ctx, *w.Access, roster)
+	if err != nil {
+		return nil, agentcontract.Assignment{}, denied
 	}
-	scope, allowed, err := projectAccess(*w.Access, roster, p.Actor)
+	w.Access = &resolved
+	scope, allowed, err := projectAccess(resolved, roster, p.Actor)
 	if err != nil {
 		return nil, agentcontract.Assignment{}, denied
 	}
 	if p.participants() {
 		// This is a new run, never an input channel to an existing one.
 		allowed = []api.AccessSubject{}
-	} else {
-		if digest := readerHash(scope[w.Access.IdentityProjection.AudienceField]); digest == "" || digest != p.ReadersDigest {
-			return nil, agentcontract.Assignment{}, denied
-		}
+	} else if readerHash(scope[resolved.IdentityProjection.AudienceField]) == "" {
+		return nil, agentcontract.Assignment{}, denied
 	}
 	descriptor, err := e.describeAudience(ctx, *w, key, roster)
 	if err != nil {

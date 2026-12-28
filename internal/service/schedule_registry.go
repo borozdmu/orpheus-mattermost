@@ -159,7 +159,11 @@ func (p registeredOccurrence) matches(a agentcontract.Assignment, now time.Time)
 		return a.ScheduledText != nil && *a.ScheduledText == p.marker() && a.ContinuousRun && a.Text == p.RenderedPrefix+p.Text &&
 			!a.Confirmation.ObservedAt.Before(p.AuthorizedAt) && strings.HasSuffix(a.Confirmation.Revision, p.launchSuffix())
 	}
-	return a.ScheduledText == nil && p.Revision == a.Confirmation.Revision && p.Text == a.Text
+	// Box registers the workflow revision. The signed observation also
+	// binds an optional service bot. confirmCorporate checks the exact
+	// revision, including that bot, against the live channel and route.
+	revision, peer, present := strings.Cut(a.Confirmation.Revision, ":service:")
+	return a.ScheduledText == nil && p.Revision == revision && (!present || config.ValidID(peer)) && p.Text == a.Text
 }
 
 // scheduleHandler is nil when the operator did not mount the registry.
