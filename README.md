@@ -50,6 +50,13 @@ skipping it before admission. Within the running process, both paths share
 the same post ID and edit time to avoid logging that skip on every poll.
 An edit that calls the bot still follows ordinary admission.
 
+For `route/failed/member_unconfirmed`, `member_issue` reports the first mismatch.
+`id_mismatch` means the profile ID differs from the requested ID. With matching
+IDs, `deleted` means the profile is marked deleted. Otherwise the profile type
+differs from the expected type (`expected_bot_got_human` or
+`expected_human_got_bot`). No member identity is added. Older events lack this
+field and cannot distinguish these cases.
+
 Read `stage`, `result` and `reason` together. A directory grant does not
 imply that Core accepted the run. A completed run does not establish delivery.
 Only `delivery/sent` confirms a new post. Check the reason to distinguish a
@@ -422,6 +429,15 @@ An incomplete membership, an unconfirmed local channel or a failed directory
 lookup blocks the protected run. Recovery keeps the original channel and
 cannot use the generic workflow to reopen a reserved conversation.
 
+In a group message or private channel, an earlier mention from a former
+participant can wait while a current participant makes a separate request.
+The receiver confirms every current reader before starting the new run.
+The original stays in Mattermost. Only its version digest travels in the
+connector metadata. When the author returns, the exact mention and files
+go through fresh admission in an isolated session. A pending audience
+check for a new question or a model command creates no public rejection
+receipt. An uncertain submission still requires reconciliation with Core.
+
 Mattermost reports a local channel with either `"shared": false` or an
 explicit `"shared": null`. A missing field cannot establish locality.
 The receiver blocks shared channels, malformed values and duplicate flags.
@@ -579,11 +595,19 @@ the reference when it accepts the replacement. Capacity errors, uncertain
 responses, reports and file script updates cannot authorize this transition.
 Upgrade Core first and reconcile pending refusals before rolling back.
 
+For protected group requests, a final HTTP 403 with `service_access_denied`
+or `input_subject_denied` ends only the refused input versions. The receiver
+saves their fingerprints in the bot’s private Mattermost preferences and
+reads them back before logging `access_refusal` with an opaque receipt.
+It posts no access notice to the group. New or edited requests still need
+their own admission. Transient errors never create this receipt. An older
+receiver that only recognizes public notices cannot recover these receipts.
+
 For a workflow with `retry_thread_access: true`, an explicit 403
 `service_access_denied` on a new run in a previously accepted thread
 triggers one fresh admission for the same identities, audience and scope.
-On a second refusal, defer the thread notice until two minutes after the
-refresh. This preserves the Finance receiver's existing delay without
+In direct messages a second refusal delays the notice until two minutes
+after the refresh. The receiver waits without
 reserving a run slot. First contact, uncertain outcomes, credential
 conflicts, local policies, reports, active runs and replacement sessions
 do not use this retry.

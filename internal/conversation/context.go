@@ -103,6 +103,8 @@ type ContextSource interface {
 	Files(context.Context, string) ([]mattermost.FileInfo, error)
 }
 type Builder struct {
+	WaitingMentions []string
+	ResumeBoundary  *ContextStart
 	// Only set while rebuilding the exact posts selected by the original admission.
 	frozenFollowUps []string
 	TriggerOnly     bool
@@ -541,9 +543,13 @@ func (b Builder) buildMessages(ctx context.Context, key Key, channel mattermost.
 			e.ConnectorInput = b.Workflow.Access != nil && b.Workflow.Access.ConnectorInput
 			e.LocalFiles = b.Workflow.Access != nil && b.Workflow.Access.LocalFiles
 			e.LocalFilesOriginal = e.LocalFiles && b.Workflow.Access.LocalFilesOriginal
+			e.WaitingMentions = b.WaitingMentions
 			e.ContextStart = b.ContextStart
 			if b.TriggerOnly && (initial || b.ContextStart == nil || !b.Workflow.ParticipantRouting) {
 				e.ContextStart = &ContextStart{CreatedAt: anchor.CreateAt, PostID: anchor.ID}
+			}
+			if start := b.ResumeBoundary; start != nil && (anchor.CreateAt < start.CreatedAt || anchor.CreateAt == start.CreatedAt && anchor.ID < start.PostID) {
+				e.ContextStart = start
 			}
 			for _, p := range triggers[:count] {
 				e.TriggerIDs = append(e.TriggerIDs, p.ID)

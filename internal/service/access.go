@@ -308,7 +308,7 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		}
 		expectBot := w.Access.ReceiveOnly(id)
 		if user.ID != id || user.DeleteAt != 0 || user.IsBot != expectBot {
-			traceFrom(ctx).log("route", "failed", "member_unconfirmed")
+			traceFrom(ctx).memberUnconfirmed(user.ID != id, user.DeleteAt != 0, expectBot)
 			return nil, time.Time{}, errors.New("unconfirmed audience identity")
 		}
 		if _, wanted := usernames[id]; wanted && !user.IsBot {
@@ -380,6 +380,8 @@ func (e *Engine) cleanPending(ctx context.Context, p pending) (pending, error) {
 	// Only frozen trigger posts enter this builder. Do not transfer an old payload,
 	// a previous file index, or context from the previous sandbox.
 	builder := conversation.Builder{Source: e.MM, Config: e.Config, Workflow: p.Workflow, Bot: e.Bot}
+	builder.WaitingMentions = p.Envelope.WaitingMentions
+	builder.ResumeBoundary = p.Envelope.ContextStart
 	env, messages, err := builder.RebuildTriggers(ctx, p.Envelope.Key(), p.Channel, p.TriggerPosts, p.Envelope.TriggerIDs, time.Now())
 	if err != nil {
 		return p, err

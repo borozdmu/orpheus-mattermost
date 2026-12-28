@@ -35,6 +35,27 @@ func (t messageTrace) log(stage, result, reason string) {
 	t.record(stage, result, reason, "")
 }
 
+// Keep the existing event and add only a fixed code to this copy of the trace.
+// An unexpected profile cannot establish anything about the requested member.
+func (t messageTrace) memberUnconfirmed(idMismatch, deleted, expectBot bool) {
+	if t.logger == nil {
+		return
+	}
+	var issue string
+	switch {
+	case idMismatch:
+		issue = "id_mismatch"
+	case deleted:
+		issue = "deleted"
+	case expectBot:
+		issue = "expected_bot_got_human"
+	default:
+		issue = "expected_human_got_bot"
+	}
+	t.logger = t.logger.With("member_issue", issue)
+	t.log("route", "failed", "member_unconfirmed")
+}
+
 func (t messageTrace) record(stage, result, reason, reply string) {
 	if t.logger == nil || !config.ValidID(t.bot) || !config.ValidID(t.chat) || !config.ValidID(t.root) {
 		return
