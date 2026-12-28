@@ -1,14 +1,36 @@
 package service
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 )
+
+// Only the original preparation can establish the identity of a lost file.
+// Ignore other services' output and reject incomplete or ambiguous results.
+func preparedHashes(run conversation.Run, req attachments.Request) []string {
+	prefix := "Mattermost input hashes " + attachments.ObjectHash(req) + " "
+	var hashes []string
+	for _, hook := range run.Hooks {
+		if hook.Name != "before_run" || hook.Status != "completed" || hook.Completeness != "complete" {
+			continue
+		}
+		for line := range strings.Lines(hook.Output) {
+			if raw, ok := strings.CutPrefix(line, prefix); ok {
+				if hashes != nil || json.Unmarshal([]byte(raw), &hashes) != nil || len(hashes) != len(req.Files) {
+					return nil
+				}
+			}
+		}
+	}
+	return hashes
+}
 
 // Select verified input references before the first assignment, even when
 // reusing a session. A clean retry must confirm the same files again.
@@ -103,11 +125,21 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 			if delivered.Delivery != "delivered" || delivered.ExternalKey != key.MessageKey(env.Anchor) {
 				continue
 			}
-			for _, file := range env.Request.Files {
+			hashes := preparedHashes(run, env.Request)
+			for i, file := range env.Request.Files {
 				// agentcontract.Assignment.Validate accepts at most 128 attachments.
 				// Current inputs take precedence, then the most recent archived files.
 				if len(p.Envelope.Request.Files) >= 128 {
 					return
+				}
+				if file.Status != "" {
+					continue
+				}
+				if file.SHA256 == "" && hashes != nil {
+					file.SHA256 = hashes[i]
+				}
+				if !localArtifactPattern.MatchString(file.SHA256) {
+					file.SHA256, file.Status = "", "unavailable"
 				}
 				// Removing the old index frees space on a clean retry. Never
 				// spend it on files outside the original signed selection.
@@ -115,7 +147,7 @@ func restoreThreadFiles(p *pending, live config.Access, snapshot conversation.Sn
 					continue
 				}
 				post, ok := byID[file.PostID]
-				if !ok || len(file.Name) > 1024 || seen[file.FileID] || file.Origin != "thread" || file.Status != "" || file.ChannelID != key.Channel ||
+				if !ok || len(file.Name) > 1024 || seen[file.FileID] || file.Origin != "thread" || file.ChannelID != key.Channel ||
 					post.ChannelID != key.Channel || post.Root() != key.Root || post.DeleteAt != 0 || post.UserID != env.AccessContext.Subject.ID ||
 					!slices.Contains(post.FileIDs, file.FileID) || !slices.Contains(env.TriggerIDs, post.ID) ||
 					!slices.Contains(env.Versions, conversation.PostVersion(post)) {

@@ -304,7 +304,7 @@ func TestPreviousFileScriptsPreserveCredentialFreeHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := cfg.Workflows[0]
-	const previous = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	const previous = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 	// Exercise each per-chat input mode after the workflow revision check.
 	for _, mode := range []config.Access{{LocalServices: true}, {LocalServices: true, LocalFiles: true}, {ConnectorInput: true}, {ConnectorInput: true, LocalFiles: true}} {
 		w.Access = &mode
@@ -1027,5 +1027,43 @@ func TestServiceCatalogUsesCurrentCore(t *testing.T) {
 	list, err := c.ServiceCatalog(t.Context())
 	if err != nil || len(list) != 1 || list[0].Code != "space" {
 		t.Fatal("missing installed service", err)
+	}
+}
+
+func TestPublishedDraftProtectedInstaller(t *testing.T) {
+	w := config.Workflow{AgentID: "devkord", ParticipantRouting: true, HookTimeoutSeconds: 80, Access: &config.Access{
+		ConnectorInput: true, LocalFiles: true, LocalFilesOriginal: true, ScopeContext: map[string]any{"policy_space_id": "devkord-members"},
+	}}
+	hooks := sessionHooks(w)
+	if *hooks.BeforeRun != sandbox.ContinuationBeforeRun("") || *hooks.AfterRun != sandbox.LocalAfterRun() {
+		t.Fatal("protected hook binding")
+	}
+	// Surviving sessions retain the old commands. No file migration or clean restart.
+	previous := sandbox.LocalBeforeRun("")
+	after := sandbox.LocalAfterRun()
+	s := conversation.Session{Hooks: fileHooks(api.HooksConfiguration{BeforeRun: &previous, AfterRun: &after, TimeoutSeconds: 80})}
+	if scripts, err := FileScriptUpdate(w, s); err != nil || scripts != nil {
+		t.Fatalf("old session: %v", err)
+	}
+	legacyDraft := sandbox.DraftBeforeRun("")
+	s.Hooks = fileHooks(api.HooksConfiguration{BeforeRun: &legacyDraft, AfterRun: &after, TimeoutSeconds: 80})
+	if scripts, err := FileScriptUpdate(w, s); err != nil || scripts != nil {
+		t.Fatalf("unchanged previous draft installer: %v", err)
+	}
+	for _, change := range []func(*config.Workflow){
+		func(c *config.Workflow) { c.AgentID = "mark" },
+		func(c *config.Workflow) { c.ParticipantRouting = false },
+		func(c *config.Workflow) { c.Access.LocalFilesOriginal = false },
+		func(c *config.Workflow) {
+			c.Access.ScopeContext = map[string]any{"policy_space_id": "devkord-employee"}
+		},
+	} {
+		other := w
+		a := *w.Access
+		other.Access = &a
+		change(&other)
+		if *sessionHooks(other).BeforeRun != previous {
+			t.Fatal("other workflow changed")
+		}
 	}
 }

@@ -145,6 +145,15 @@ func (e *Engine) projectLocalOutput(ctx context.Context, p *delivery.Publisher, 
 		}
 	}
 	if !completed {
+		// Core marks after_run as skipped on cancellation before the agent starts.
+		// No result was produced; there is no attachment delivery to report.
+		if r.Status == "cancelled" && r.CancelRequested && r.AgentStatus == "" && r.FinalMessageID == "" {
+			for _, h := range r.Hooks {
+				if h.Name == "after_run" && h.Status == "skipped" {
+					return output, nil
+				}
+			}
+		}
 		return output, errors.New("local output export incomplete")
 	}
 	request := func(operation, artifact string, limit int64) ([]byte, error) {

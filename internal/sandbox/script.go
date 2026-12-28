@@ -17,9 +17,9 @@ var source []byte
 // These hashes identify the reviewed predecessor, including the exact commands
 // (not just the Python source). Core independently approves the transition.
 const (
-	PreviousDigest          = "cebe56e3e67ff82974cb7089446bf46924c33a11da02891339e2f1fc50d4d581"
-	PreviousBeforeRunSHA256 = "6ba92c205d2fc289016b84d87ea0cfb4bbf552393cfe66f2c116d928c6a87a1d"
-	PreviousAfterRunSHA256  = "d5b0bf66476d262a1a7a56de62da9232849c513341cb98dae04a9020b18765f9"
+	PreviousDigest          = "b10f85ea0e40a2aa70ebadc2cb5178a85e42dca7270902b82ba56cb7e302d85d"
+	PreviousBeforeRunSHA256 = "949e1cc6f9f779c6c586407fc94ef91bc68d18a5e0d5ce5932e2c56a0dbb23f8"
+	PreviousAfterRunSHA256  = "be540c0a46cd731e97a2339cdf94dabf438cd2c56c55a83431efd1bfe08caf4a"
 )
 
 // Digest pins sandbox code in the workflow's effective revision.
