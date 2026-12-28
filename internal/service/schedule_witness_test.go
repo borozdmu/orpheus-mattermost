@@ -93,9 +93,27 @@ func TestScheduleWitnessSealsCurrentChannelWithoutPosting(t *testing.T) {
 	if _, err = e.scheduleWitness(t.Context(), other, now); err == nil {
 		t.Fatal("old revision")
 	}
+	other = p
+	other.ReadersDigest = "malformed"
+	if _, err = e.scheduleWitness(t.Context(), other, now); err == nil {
+		t.Fatal("invalid service record")
+	}
+	if err = e.confirmCorporate(t.Context(), task); err != nil {
+		t.Fatal("original assignment rejected", err)
+	}
 	mm.audience = append(mm.audience, "nnnnnnnnnnnnnnnnnnnnnnnnnn")
-	if _, err = e.scheduleWitness(t.Context(), p, now); err == nil {
-		t.Fatal("changed roster")
+	if err = e.confirmCorporate(t.Context(), task); err == nil {
+		t.Fatal("previous assignment confirmed for a different audience")
+	}
+	p.Occurrence = uuid.New()
+	p.Slot = p.Slot.Add(5 * time.Minute)
+	next, err := e.scheduleWitness(t.Context(), p, now.Add(5*time.Minute))
+	if err != nil {
+		t.Fatal("next occurrence rejected", err)
+	}
+	current, err := agentcontract.Decode(*next.Assignment)
+	if err != nil || len(current.Readers) != 2 || !p.matches(current, p.Slot) {
+		t.Fatal("next occurrence did not sign the current readers")
 	}
 }
 
