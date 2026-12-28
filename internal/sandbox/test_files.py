@@ -60,7 +60,9 @@ class Source:
 
 class FilesTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.temp = tempfile.TemporaryDirectory(dir=home.name)
         self.addCleanup(self.temp.cleanup)
         self.store = f.Store(self.temp.name)
         self.addCleanup(self.store.close)
@@ -91,6 +93,29 @@ class FilesTest(unittest.TestCase):
         self.req['files'][0]['origin'] = 'link'
         with self.assertRaisesRegex(ValueError, 'conflict'):
             self.store.prepare(self.source, self.req)
+
+    def test_restore_checks_original_digest_before_saving(self):
+        file = self.req['files'][0]
+        file['sha256'] = f.digest(b'png')
+        self.source.data = b'bad'
+        result = self.store.prepare(self.source, self.req)['files'][0]
+        self.assertEqual(result['status'], 'download_failed')
+        self.assertEqual(result['sha256'], file['sha256'])
+        self.assertFalse((Path(self.temp.name) / file['path']).exists())
+        self.source.data = b'png'
+        self.assertEqual(self.store.prepare(self.source, self.req)['files'][0]['status'], 'ready')
+        self.assertEqual(self.store.read(file['path'], 3), b'png')
+
+    def test_restore_rejects_cache_with_different_digest(self):
+        self.source.data = b'bad'
+        self.store.prepare(self.source, self.req)
+        self.req['anchor_post_id'] = 'c' * 26
+        self.source.data = b'png'
+        self.req['files'][0]['sha256'] = f.digest(self.source.data)
+        result = self.store.prepare(self.source, self.req)['files'][0]
+        self.assertEqual(self.source.downloads, 2)
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(self.store.read(result['path'], 3), b'png')
 
     def test_symlinks_traversal_and_special_files(self):
         os.symlink(self.temp.name, Path(self.temp.name) / '.orpheus')
@@ -648,7 +673,30 @@ store.seal(json.loads(sys.argv[3]))
         env = dict(os.environ, ORPHEUS_WORKSPACE_PATH=self.temp.name, MM_INPUT_MANIFEST=json.dumps(self.req),
                    MM_BASE_URL=f'http://127.0.0.1:{server.server_port}', MM_TOKEN_ENV='MM_TEST_TOKEN',
                    MM_TEST_TOKEN='test-secret', MM_EXPECTED_BOT_ID=ID, MM_SOURCE_ID='chat', MM_CHANNEL_ID=ID,
-                   ORPHEUS_RUN_ID=self.run, ORPHEUS_SESSION_ID=str(uuid.uuid4()))
+                   ORPHEUS_RUN_ID=self.run, ORPHEUS_SESSION_ID=str(uuid.uuid4()),
+                   ORPHEUS_HOOK_OPERATION_ID=str(uuid.uuid4()))
+        directory = Path(self.temp.name).parent / '.orpheus/hooks' / env['ORPHEUS_HOOK_OPERATION_ID']
+        directory.mkdir(mode=0o700, parents=True)
+        stop, confirmed = threading.Event(), set()
+
+        def responder():
+            while not stop.wait(0.005):
+                try:
+                    request = (directory / 'mm-read').read_bytes()
+                except FileNotFoundError:
+                    continue
+                if request in confirmed:
+                    continue
+                confirmed.add(request)
+                nonce = str(uuid.UUID(request.decode().split(':')[2]))
+                tmp = directory / 'test-reply'
+                tmp.write_bytes(request)
+                tmp.replace(directory / ('mm-ok-' + nonce))
+
+        peer = threading.Thread(target=responder)
+        peer.start()
+        self.addCleanup(peer.join)
+        self.addCleanup(stop.set)
         def run(command):
             return subprocess.run([sys.executable, '-I', f.__file__, command], env=env, capture_output=True, timeout=5)
         prepared = run('prepare-input')
@@ -663,6 +711,73 @@ store.seal(json.loads(sys.argv[3]))
         rejected = run('prepare-input')
         self.assertNotEqual(rejected.returncode, 0)
         self.assertNotIn(b'test-secret', rejected.stderr)
+        self.assertEqual(len(confirmed), 5)
+
+
+class ReadConfirmationTest(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.run, self.operation = str(uuid.uuid4()), str(uuid.uuid4())
+        self.directory = Path(home.name) / '.orpheus/hooks' / self.operation
+        self.directory.mkdir(mode=0o700, parents=True)
+        self.request = self.directory / 'mm-read'
+        env = patch.dict(os.environ, ORPHEUS_WORKSPACE_PATH=home.name + '/workspace',
+                         ORPHEUS_RUN_ID=self.run, ORPHEUS_HOOK_OPERATION_ID=self.operation)
+        env.start()
+        self.addCleanup(env.stop)
+        self.source = f.Mattermost('https://invalid.example', 'test-only', confirm_input=True)
+        request = patch.object(f.http.client.HTTPSConnection, 'request', side_effect=ConnectionResetError())
+        self.dispatch = request.start()
+        self.addCleanup(request.stop)
+
+    def reply(self, body=None):
+        raw = self.request.read_bytes()
+        run, operation, nonce = raw.decode().split(':')
+        self.assertEqual((run, operation, uuid.UUID(nonce).version), (self.run, self.operation, 4))
+        (self.directory / ('mm-ok-' + nonce)).write_bytes(raw if body is None else body)
+        return raw
+
+    def test_denies_missing_insecure_or_unbound_operation(self):
+        for operation in ('', '../escape', str(uuid.uuid4()), self.operation):
+            with self.subTest(operation=operation), patch.dict(os.environ, ORPHEUS_HOOK_OPERATION_ID=operation):
+                self.directory.chmod(0o755)
+                with self.assertRaises(RuntimeError):
+                    self.source.download(FILE, 3)
+        self.dispatch.assert_not_called()
+
+    def test_stale_reply_and_wrong_operation_cannot_start_get(self):
+        (self.directory / ('mm-ok-' + str(uuid.uuid4()))).write_bytes(b'old')
+        with patch.object(f.time, 'sleep', side_effect=lambda _: self.reply(b'unrelated')):
+            with self.assertRaises(RuntimeError):
+                self.source.download(FILE, 3)
+        self.assertFalse(self.request.exists())
+        self.dispatch.assert_not_called()
+
+    def test_expired_reply_and_absent_worker_stop_the_batch(self):
+        for late in (False, True):
+            with self.subTest(late=late), patch.object(f.time, 'monotonic', side_effect=[0, 0, 5]), \
+                    patch.object(f.time, 'sleep', side_effect=lambda _: self.reply() if late else None):
+                with self.assertRaises(RuntimeError):
+                    f.read_input('file_download', self.source.download, FILE, 3)
+                self.assertFalse(self.request.exists())
+        self.dispatch.assert_not_called()
+
+    def test_retry_cannot_reuse_first_confirmation(self):
+        first = []
+
+        def confirm(delay):
+            if delay == 0.2:
+                self.assertFalse(self.request.exists())
+            elif not first:
+                first.append(self.reply())
+            else:
+                self.assertNotEqual(first[0], self.reply(first[0]))
+
+        with patch.object(f.time, 'sleep', side_effect=confirm):
+            with self.assertRaises(RuntimeError):
+                f.read_input('file_download', self.source.download, FILE, 3)
+        self.dispatch.assert_called_once()
 
 
 class AgentMemoryContext(unittest.TestCase):

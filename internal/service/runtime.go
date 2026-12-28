@@ -211,7 +211,12 @@ func (r *Runtime) Handler() http.Handler {
 		}
 		return nil
 	})
-	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(r.Logger, r.Engine.confirmExternal, r.Engine.confirmReportStage))
+	mux.Handle("POST /internal/audience/confirm", withPublishedDraft(audienceConfirmationHandler(r.Logger, r.Engine.confirmExternal, r.Engine.confirmReportStage), func(source string) *Engine {
+		if r.Engine.SourceID == source {
+			return r.Engine
+		}
+		return nil
+	}))
 	health := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 	mux.HandleFunc("GET /health", health)
 	mux.HandleFunc("GET /healthz", health)

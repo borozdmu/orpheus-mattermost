@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"fmt"
+	"strings"
 )
 
 //go:embed local.py
@@ -30,4 +31,22 @@ exec(compile(source,"local-tools","exec"),{"__name__":"__main__"})
 		code += fmt.Sprintf("exec(compile(base64.b64decode(%q),\"local-before-run\",\"exec\"),{\"__name__\":\"__main__\"})\n", base64.StdEncoding.EncodeToString([]byte(python)))
 	}
 	return "#!/bin/sh\nset -eu\nexec python3 -I -c '" + code + "' " + operation + "\n"
+}
+
+//go:embed published_draft.py
+var publishedDraftSource string
+
+// Only new protected DevKord sessions use this before_run variant. Preserve
+// the bytes of all original hooks, including the historical output exporter.
+func DraftBeforeRun(python string) string {
+	hook := LocalBeforeRun(publishedDraftSource + "\n" + python)
+	return strings.Replace(hook, "\nset -eu\n", "\nset -eu # orpheus-published-draft-v1\n", 1)
+}
+
+//go:embed continuation.py
+var continuationSource string
+
+// Only the protected replacement installer can accept a continuation selector.
+func ContinuationBeforeRun(python string) string {
+	return DraftBeforeRun(continuationSource + "\n" + python)
 }

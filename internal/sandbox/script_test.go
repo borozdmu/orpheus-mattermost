@@ -17,12 +17,13 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/testutil"
 )
 
 func TestEmbeddedHooksAndGoContract(t *testing.T) {
 	const id = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const fileID = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
-	dir := t.TempDir()
+	dir := testutil.HookWorkspace(t)
 	run, session := uuid.NewString(), uuid.NewString()
 	req := attachments.Request{Schema: 1, BotID: id, SourceID: "chat", ChannelID: id, RootID: id, AnchorID: id, Limits: config.Files{MaxPerPost: 5, MaxFileBytes: 100, MaxImageBytes: 100, MaxBatchBytes: 100, MaxOutputFiles: 5, MaxOutputBytes: 100}, Files: []attachments.InputFile{{PostID: id, FileID: fileID, ChannelID: id, Origin: "thread", Name: "<тест>.png", Path: attachments.InputPath(fileID, "<тест>.png"), MIME: "image/png", Size: 3}}}
 	uploads := 0

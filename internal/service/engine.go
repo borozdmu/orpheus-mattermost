@@ -235,7 +235,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				return delivery.ErrBinding
 			}
 		}
-		if !task.ContinuousRun {
+		if !task.UsesDeliveryJournal() {
 			if r.Terminal() {
 				return nil
 			}

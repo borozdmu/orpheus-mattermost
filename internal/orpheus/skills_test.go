@@ -270,7 +270,7 @@ func TestSkillBundleCommands(t *testing.T) {
 			}
 		})
 	}
-	const previous = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	const previous = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 	s.Revision, s.LastRunRevision = previous, previous
 	s.Hooks.Before, s.Hooks.After = sandbox.PreviousBeforeRunSHA256, sandbox.PreviousAfterRunSHA256
 	pair, err := FileScriptUpdate(w, s)

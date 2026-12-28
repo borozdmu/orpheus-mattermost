@@ -310,8 +310,8 @@ func TestRevisionTracksInstructionsAndPolicy(t *testing.T) {
 func TestPreviousFileRevisionRequiresSameWorkflow(t *testing.T) {
 	// Captured before the file hooks changed, including the credential-free
 	// local initializer in the second workflow.
-	const old = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
-	const local = "1:f4484297491322c9796c91659d5e18cf134e129799447fd749034fd2074c3c9d"
+	const old = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
+	const local = "1:5f26151c1827d6e4bf752f00a8e63ee7ed20784b62690d76bfbe15d95e2442c1"
 	c, err := example(t, nil)
 	if err != nil {
 		t.Fatal(err)

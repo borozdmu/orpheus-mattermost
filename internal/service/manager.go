@@ -102,7 +102,14 @@ func (m *Manager) Handler() http.Handler {
 			return errors.New("unknown connector")
 		}
 	}
-	mux.Handle("POST /internal/audience/confirm", audienceConfirmationHandler(m.Logger, lookup(false), lookup(true)))
+	mux.Handle("POST /internal/audience/confirm", withPublishedDraft(audienceConfirmationHandler(m.Logger, lookup(false), lookup(true)), func(source string) *Engine {
+		for _, c := range m.connections {
+			if c.runtime.Engine.SourceID == source {
+				return c.runtime.Engine
+			}
+		}
+		return nil
+	}))
 	health := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 	ready := func(w http.ResponseWriter, _ *http.Request) {
 		for _, c := range m.connections {

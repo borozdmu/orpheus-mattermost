@@ -55,7 +55,7 @@ func TestSkillBundleMatchesOnlyTemplateChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := c.Workflows[0]
-	const previous = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	const previous = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 	for _, rev := range []string{old.EffectiveRevision, previous} {
 		_, prior, ok := next.SkillSource(old.SandboxTemplate, rev, rev)
 		if !ok || prior != (rev == previous) || next.RetainsRevision(rev) || next.PreviousFileRevision(rev) {

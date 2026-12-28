@@ -294,6 +294,8 @@ class Store:
                 return None
             if old['size_bytes'] != info['size'] or old['mime'] != info['mime_type']:
                 return None
+            if file.get('sha256') and file['sha256'] != old['sha256']:
+                return None
             if self.file_matches(file['path'], old['size_bytes'], old['sha256'], checksums):
                 return dict(file, size_bytes=old['size_bytes'], mime=old['mime'],
                             sha256=old['sha256'], status='ready')
@@ -340,11 +342,14 @@ class Store:
                                     data = read_input('file_download', source.download, file['file_id'], info['size'])
                                     if len(data) != info['size']:
                                         raise HookFailure('file_download', ProtocolError('download size mismatch'))
+                                    checksum = digest(data)
+                                    if file.get('sha256') and checksum != file['sha256']:
+                                        raise HookFailure('file_download', ProtocolError('download digest mismatch'))
                                 except HookFailure as failure:
                                     file.update(status='download_failed', reason=input_reason(failure))
                                 else:
                                     file.update(size_bytes=len(data), mime=info['mime_type'],
-                                                sha256=digest(data), status='ready')
+                                                sha256=checksum, status='ready')
                                     self.save_file(file, data, manifest['request_hash'])
                 if file.get('status') == 'ready':
                     total += file['size_bytes']
@@ -734,11 +739,79 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@contextlib.contextmanager
+def confirmed_input_read():
+    """One dispatch per challenge. No Core URL, bearer or user data crosses the boundary."""
+    run = os.environ['ORPHEUS_RUN_ID']
+    operation = os.environ['ORPHEUS_HOOK_OPERATION_ID']
+    if not valid_run(run) or not valid_run(operation):
+        raise RuntimeError('invalid input operation')
+    directory = '.orpheus/hooks/' + operation
+    nonce = str(uuid.uuid4())
+    ticket = f'{run}:{operation}:{nonce}'.encode('ascii')
+    home = os.path.dirname(os.path.abspath(os.environ['ORPHEUS_WORKSPACE_PATH']))
+    with contextlib.ExitStack() as stack:
+        try:
+            store = stack.enter_context(contextlib.closing(Store(home)))
+            request = directory + '/mm-read'
+            fd, name = stack.enter_context(store.parent(request))
+            info = os.fstat(fd)
+            require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                    'invalid hook directory')
+            # Start the deadline before the worker can see the request. A
+            # delayed reply must never release the next GET or its retry.
+            expires = time.monotonic() + 4
+            store.write(request, ticket)
+            stack.callback(os.unlink, name, dir_fd=fd)
+            while time.monotonic() < expires:
+                try:
+                    reply = store.read(directory + '/mm-ok-' + nonce, len(ticket))
+                except FileNotFoundError:
+                    time.sleep(0.01)
+                    continue
+                if reply == ticket and time.monotonic() < expires:
+                    break
+                raise RuntimeError('invalid input confirmation')
+            else:
+                raise RuntimeError('input confirmation expired')
+        except (OSError, ValueError) as error:
+            # A broken handshake aborts the batch. It is not a transient GET.
+            raise RuntimeError('input confirmation unavailable') from error
+        yield expires
+
+
+class ConfirmedOpen:
+    """Keep urllib's original HTTP/TLS handling. Acknowledge the send before waiting for headers."""
+    def do_open(self, http_class, req, **kwargs):
+        class Connection(http_class):
+            def request(self, *args, **options):
+                with confirmed_input_read() as self.expires:
+                    super().request(*args, **options)
+
+            def send(self, data):
+                if self.sock is None:
+                    self.connect()
+                if time.monotonic() >= self.expires:
+                    raise RuntimeError('input dispatch expired')
+                return super().send(data)
+
+        return super().do_open(Connection, req, **kwargs)
+
+
+class InputHTTPHandler(ConfirmedOpen, urllib.request.HTTPHandler):
+    pass
+
+
+class InputHTTPSHandler(ConfirmedOpen, urllib.request.HTTPSHandler):
+    pass
+
+
 class Mattermost:
-    def __init__(self, base, token):
+    def __init__(self, base, token, confirm_input=False):
         self.base = base.rstrip('/') + '/api/v4/'
         self.token = token
-        self.http = urllib.request.build_opener(NoRedirect)
+        handlers = (InputHTTPHandler, InputHTTPSHandler) if confirm_input else ()
+        self.http = urllib.request.build_opener(NoRedirect, *handlers)
 
     def request(self, path, limit=1 << 20, data=None, content_type=None):
         headers = {'Authorization': 'Bearer ' + self.token}
@@ -808,7 +881,8 @@ def main(command):
             request = json.loads(raw)
             validate_request(request)
         with step('mattermost_configuration'):
-            source = Mattermost(os.environ['MM_BASE_URL'], os.environ[os.environ['MM_TOKEN_ENV']])
+            source = Mattermost(os.environ['MM_BASE_URL'], os.environ[os.environ['MM_TOKEN_ENV']],
+                                command == 'prepare-input' and bool(request.get('files')))
         with step('bot_verification'):
             bot = json.loads(source.request('users/me'))
             require(bot['id'] == os.environ['MM_EXPECTED_BOT_ID'], 'mattermost bot identity mismatch')
@@ -826,6 +900,11 @@ def main(command):
                         print(f"Mattermost input file {index + 1}: {file['reason']}", file=sys.stderr)
             with step('run_initialization'):
                 store.begin_run(os.environ['ORPHEUS_RUN_ID'], request, checksums)
+            # Core retains the hook result after workspace deletion. The request
+            # hash binds the ordered digests to the exact accepted file list.
+            if report['files']:
+                hashes = [f['sha256'] if f.get('status') == 'ready' else '' for f in report['files']]
+                print('Mattermost input hashes', report['request_hash'], encode(hashes).decode())
         elif command == 'export-output':
             with step('output_export'):
                 output = store.export_output(source, dict(source_id=request['source_id'], bot_id=bot['id'],

@@ -571,3 +571,29 @@ func TestOriginalReceiptRechecksMissingPost(t *testing.T) {
 		t.Fatal("missed original receipt", err)
 	}
 }
+
+func TestCancelledBeforeLocalExport(t *testing.T) {
+	for _, c := range []struct {
+		name, state, agent, final, after string
+		cancelled, empty                 bool
+	}{
+		{"cancel before agent", "cancelled", "", "", "skipped", true, true},
+		{"failed export", "cancelled", "", "", "failed", true, false},
+		{"agent ran", "cancelled", "completed", "", "skipped", true, false},
+		{"answer present", "cancelled", "", "answer", "skipped", true, false},
+		{"not cancelled", "completed", "", "", "skipped", false, false},
+		{"missing cancellation", "cancelled", "", "", "skipped", false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mm := &localUploadMM{}
+			e := &Engine{MM: mm}
+			p := &delivery.Publisher{MM: mm, BeforeCreate: func(context.Context) error { return nil }}
+			r := conversation.Run{ID: "run", Status: c.state, CancelRequested: c.cancelled, AgentStatus: c.agent, FinalMessageID: c.final,
+				Hooks: []conversation.Hook{{Name: "after_run", Status: c.after}}}
+			got, err := e.projectLocalOutput(t.Context(), p, conversation.Session{ID: "session"}, r, conversation.Envelope{}, nil, true)
+			if (err == nil) != c.empty || len(got.Files) != 0 || mm.uploads != 0 {
+				t.Fatalf("unexpected local output: err=%v files=%d uploads=%d", err, len(got.Files), mm.uploads)
+			}
+		})
+	}
+}

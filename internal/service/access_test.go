@@ -192,7 +192,7 @@ func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *
 	e.Config.AutoContinueFrom = time.UnixMilli(1)
 	initial := w
 	if update {
-		initial.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+		initial.EffectiveRevision = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 	}
 	if err := e.Thread(t.Context(), initial, key, mm.channel, true); err != nil {
 		t.Fatal(err)
@@ -981,7 +981,7 @@ func testParticipantRejectionSurvivesFileUpgrade(t *testing.T, agent string, ref
 	}
 	mm.posts[len(mm.posts)-1].Message = "@orpheus add the formulas"
 	previous := w
-	previous.EffectiveRevision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+	previous.EffectiveRevision = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 	if !w.PreviousFileRevision(previous.EffectiveRevision) {
 		t.Fatal("fixture no longer represents the prior file release")
 	}

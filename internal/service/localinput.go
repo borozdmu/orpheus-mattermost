@@ -30,29 +30,8 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 	if !ok {
 		return errors.New("local file source unavailable")
 	}
-	t := localInputTransport()
-	defer t.CloseIdleConnections()
-	client := &http.Client{Transport: t, Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	transform := func(mime string, b []byte) (string, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://local/project", bytes.NewReader(b))
-		if err != nil {
-			return "", err
-		}
-		req.Header.Set("Content-Type", mime)
-		res, err := client.Do(req)
-		if err != nil {
-			return "", errors.New("local input processor unavailable")
-		}
-		defer func() { _ = res.Body.Close() }()
-		if res.StatusCode != 200 {
-			return "", errors.New("local input rejected")
-		}
-		out, err := io.ReadAll(io.LimitReader(res.Body, 512*1024+1))
-		if err != nil || len(out) > 512*1024 || !utf8.Valid(out) {
-			return "", errors.New("invalid local projection")
-		}
-		return string(out), nil
-	}
+	transform, closeClient := localProjection(ctx)
+	defer closeClient()
 	messages := make([]conversation.InputMessage, 0, len(p.Messages))
 	total := int64(0)
 	for _, item := range p.Messages {
@@ -88,7 +67,7 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 			if err != nil {
 				return err
 			}
-			body.WriteString("\n\nСодержимое вложения:\n")
+			body.WriteString(projectionBoundary)
 			body.WriteString(s)
 		}
 		item.Text = body.String()
@@ -98,3 +77,30 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 	p.Envelope.Request.Files = nil
 	return nil
 }
+
+func localProjection(ctx context.Context) (func(string, []byte) (string, error), func()) {
+	t := localInputTransport()
+	client := &http.Client{Transport: t, Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return func(mime string, b []byte) (string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://local/project", bytes.NewReader(b))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", mime)
+		res, err := client.Do(req)
+		if err != nil {
+			return "", errors.New("local input processor unavailable")
+		}
+		defer func() { _ = res.Body.Close() }()
+		if res.StatusCode != 200 {
+			return "", errors.New("local input rejected")
+		}
+		out, err := io.ReadAll(io.LimitReader(res.Body, 512*1024+1))
+		if err != nil || len(out) > 512*1024 || !utf8.Valid(out) {
+			return "", errors.New("invalid local projection")
+		}
+		return string(out), nil
+	}, t.CloseIdleConnections
+}
+
+const projectionBoundary = "\n\nСодержимое вложения:\n"

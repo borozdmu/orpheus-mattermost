@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/testutil"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 
@@ -23,7 +24,7 @@ import (
 )
 
 func TestHistoryFilePolicy(t *testing.T) {
-	for _, tc := range []string{"same", "current workflow", "previous files", "previous files new recipient", "direct", "group", "changed type", "open", "changed team", "new recipient", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "active run", "other agent", "wrong namespace", "public", "new input first", "retry selected", "retry omitted", "retry file changed", "retry deleted"} {
+	for _, tc := range []string{"same", "bound hash", "current workflow", "previous files", "previous files new recipient", "direct", "group", "changed type", "open", "changed team", "new recipient", "request budget", "manifest budget", "full", "unrelated receipt", "reassigned", "edited", "different root", "different audience", "removed service", "undelivered", "before cutover", "other policy", "deleted", "not verified", "same session", "active run", "other agent", "wrong namespace", "public", "new input first", "retry selected", "retry omitted", "retry file changed", "retry deleted"} {
 		t.Run(tc, func(t *testing.T) {
 			e, a, mm, _, key, w := protectedFixture(t)
 			mm.posts[0].FileIDs = []string{"ffffffffffffffffffffffffff"}
@@ -39,6 +40,12 @@ func TestHistoryFilePolicy(t *testing.T) {
 			orig := a.attempts[0]
 			if len(orig.Envelope.Request.Files) != 1 {
 				t.Fatal("missing test file")
+			}
+			sum := attachments.Hash([]byte("png"))
+			if tc == "same" || strings.HasPrefix(tc, "retry ") {
+				hook := &old.Runs[0].Hooks[0]
+				hook.Completeness = "complete"
+				hook.Output = fmt.Sprintf("Mattermost input hashes %s [%q]\n", attachments.ObjectHash(orig.Envelope.Request), sum)
 			}
 			oldAccess := *w.Access
 			live := *w.Access
@@ -58,6 +65,12 @@ func TestHistoryFilePolicy(t *testing.T) {
 			next.Envelope.Request.AnchorID = "ssssssssssssssssssssssssss"
 			maxBytes := e.Config.MaxRequestBytes
 			switch tc {
+			case "bound hash":
+				// A checksum already present in the accepted descriptor needs no hook output.
+				receipt := orig.Envelope
+				receipt.Request.Files = []attachments.InputFile{orig.Envelope.Request.Files[0]}
+				receipt.Request.Files[0].SHA256 = sum
+				old.Messages[0].Metadata = testMetadata(receipt)
 			case "current workflow", "previous files", "previous files new recipient", "direct", "group", "changed type", "open", "changed team", "new recipient":
 				next.Workflow.HistoryNamespaces = nil
 				next.Workflow.EffectiveRevision = orig.Envelope.Revision
@@ -66,7 +79,7 @@ func TestHistoryFilePolicy(t *testing.T) {
 				next.Workflow.Services = []string{"kord"}
 				receipt := orig.Envelope
 				if strings.HasPrefix(tc, "previous files") {
-					receipt.Revision = "1:9c96d108040d6bbad9e06ed69f350cc3c3fce0730c649260852ab302d399747c"
+					receipt.Revision = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 					if !next.Workflow.PreviousFileRevision(receipt.Revision) {
 						t.Fatal("fixture no longer uses the previous file commands")
 					}
@@ -154,6 +167,8 @@ func TestHistoryFilePolicy(t *testing.T) {
 			var original *attachments.Request
 			if strings.HasPrefix(tc, "retry ") {
 				first := orig.Envelope.Request
+				first.Files = []attachments.InputFile{first.Files[0]}
+				first.Files[0].SHA256 = sum
 				switch tc {
 				case "retry omitted":
 					// The first request had no room for this historical file.
@@ -173,11 +188,19 @@ func TestHistoryFilePolicy(t *testing.T) {
 			if tc == "same" && len(next.Envelope.Request.Files) == 1 {
 				checkRestoredDownload(t, next.Envelope.Request)
 			}
+			if tc == "current workflow" && len(next.Envelope.Request.Files) == 1 && next.Envelope.Request.Files[0].Status != "unavailable" {
+				t.Fatal("historical download allowed without an original digest")
+			}
 			want := 0
 			if tc == "full" {
 				want = 128
 			}
-			if tc == "same" || tc == "same session" || tc == "current workflow" || tc == "previous files" || tc == "direct" || tc == "group" || tc == "open" || tc == "removed service" || tc == "new input first" || tc == "retry selected" {
+			if tc == "bound hash" && len(next.Envelope.Request.Files) == 1 {
+				if got := next.Envelope.Request.Files[0]; got.Status != "" || got.SHA256 != sum {
+					t.Fatal("accepted digest lost")
+				}
+			}
+			if tc == "same" || tc == "bound hash" || tc == "same session" || tc == "current workflow" || tc == "previous files" || tc == "direct" || tc == "group" || tc == "open" || tc == "removed service" || tc == "new input first" || tc == "retry selected" {
 				want = 1
 			}
 			if len(next.Envelope.Request.Files) != want || next.Envelope.Request.PreviousIndex != "" || len(next.Messages) != 0 || live.ScopeContext["policy_space_id"] != "current" {
@@ -187,9 +210,36 @@ func TestHistoryFilePolicy(t *testing.T) {
 	}
 }
 
+func TestPreparedHashes(t *testing.T) {
+	req := attachments.Request{Files: []attachments.InputFile{{FileID: "original"}, {FileID: "failed"}}}
+	sum := attachments.Hash([]byte("png"))
+	prefix := "Mattermost input hashes " + attachments.ObjectHash(req) + " "
+	line := fmt.Sprintf("%s[%q,\"\"]\n", prefix, sum)
+	read := func(output, completeness string) []string {
+		return preparedHashes(conversation.Run{Hooks: []conversation.Hook{{
+			Name: "before_run", Status: "completed", Completeness: completeness, Output: output,
+		}}}, req)
+	}
+	if got := read("diagnostic\n"+line+"installer\n", "complete"); len(got) != 2 || got[0] != sum || got[1] != "" {
+		t.Fatal("file association lost")
+	}
+	for _, invalid := range []string{"", prefix + "[", prefix + "[]", line + line} {
+		if read(invalid, "complete") != nil {
+			t.Fatal("unusable receipt accepted")
+		}
+	}
+	if read(line, "truncated") != nil {
+		t.Fatal("incomplete output accepted")
+	}
+	req.Files[0].FileID = "different"
+	if read(line, "complete") != nil {
+		t.Fatal("unrelated receipt accepted")
+	}
+}
+
 func checkRestoredDownload(t *testing.T, req attachments.Request) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testutil.HookWorkspace(t)
 	file := req.Files[0]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer test" {
