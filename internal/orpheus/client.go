@@ -131,6 +131,7 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 			result = append(result, conversation.Session{
 				FileScriptAttempts: s.FileScriptAttempts,
 				ModelRefusals:      s.ModelRefusals,
+				SessionRefusals:    s.SessionRefusals,
 				FileScriptRefresh:  s.FileScriptRefresh, Hooks: hooks,
 				Services: services, LocalFiles: ptr(s.Configuration.Hooks.AfterRun) == sandbox.LocalAfterRun(),
 				Profile: s.Configuration.Agent.Profile, Model: s.Configuration.Agent.Model, ID: s.ID.String(),
@@ -564,6 +565,12 @@ func (c *Client) claimFileScriptAttempt(sid uuid.UUID, key string, e conversatio
 }
 
 func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.Envelope, messages []conversation.InputMessage, sessionID, runID, predecessor string) (conversation.Accepted, error) {
+	if ref := e.SessionRefusal; ref != nil && (sessionID != "" || runID != "" || predecessor == "" ||
+		!w.ParticipantRouting || w.AgentID == "" || w.Access == nil || e.AccessContext == nil || e.AccessContext.Assignment == nil ||
+		e.Report != nil || e.FileScripts != nil || ref.SessionID == uuid.Nil ||
+		ref.RequestKey.String() != e.Key().Operation(e.Anchor, "run", ref.SessionID.String(), predecessor)) {
+		return conversation.Accepted{}, errors.New("invalid session refusal reference")
+	}
 	if len(messages) == 0 {
 		return conversation.Accepted{}, errors.New("empty Mattermost input batch")
 	}
@@ -730,7 +737,7 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		}
 		namespace := e.Key().Namespace()
 		externalKey := e.Key().External()
-		sessionBody = api.CreateSession{AccessContext: access, AllowMultipleRuns: new(w.Access.MultipleRuns()), Messages: input, Namespace: &namespace, ExternalKey: &externalKey, Configuration: conf, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint}
+		sessionBody = api.CreateSession{SessionRefusal: e.SessionRefusal, AccessContext: access, AllowMultipleRuns: new(w.Access.MultipleRuns()), Messages: input, Namespace: &namespace, ExternalKey: &externalKey, Configuration: conf, Env: &env, EnvFrom: &envFrom, InputFingerprint: &fingerprint}
 		if e.Report != nil {
 			sessionBody.AllowMultipleRuns = new(false)
 		}

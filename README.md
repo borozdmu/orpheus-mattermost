@@ -569,13 +569,24 @@ reservation lets the next independent participant request start clean,
 including after a restart. The connector checks the audience and available
 tools again. See [protected sessions](docs/CONFIGURATION.md).
 
+If a participant sandbox disappears during a new run request, Core can
+record a pre-admission `409 session_unavailable` in `session_refusals`.
+The receiver checks accepted history first, including after a restart.
+It rechecks the author, audience, tools and files against the unchanged
+question and original assignment. Only a unique, unexpired refusal for the
+latest completed run can authorize one replacement session. Core consumes
+the reference when it accepts the replacement. Capacity errors, uncertain
+responses, reports and file script updates cannot authorize this transition.
+Upgrade Core first and reconcile pending refusals before rolling back.
+
 For a workflow with `retry_thread_access: true`, an explicit 403
 `service_access_denied` on a new run in a previously accepted thread
 triggers one fresh admission for the same identities, audience and scope.
 On a second refusal, defer the thread notice until two minutes after the
 refresh. This preserves the Finance receiver's existing delay without
 reserving a run slot. First contact, uncertain outcomes, credential
-conflicts, local policies, reports and active runs do not use this retry.
+conflicts, local policies, reports, active runs and replacement sessions
+do not use this retry.
 
 With `participant_models: true` on a participant route, a verified member
 may use `@bot /model` or send `/model` in a direct message. The receiver

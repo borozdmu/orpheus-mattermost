@@ -169,7 +169,7 @@ func participantFollowUp(t *testing.T, update bool) (*Engine, *accessAPI, *acces
 func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *accessAPI, *accessSource, conversation.Key, config.Workflow) {
 	t.Helper()
 	e, a, mm, _, key, w := protectedFixture(t)
-	corporateDirectory(t)
+	skillDirectory(t)
 	w.Services = []string{"kord"}
 	w.HistoryFilePolicy = &config.HistoryFilePolicy{PolicySpace: "prior"}
 	const priorFile = "ffffffffffffffffffffffffff"
