@@ -279,7 +279,7 @@ func TestStartupBridge(t *testing.T) {
 		if err := r.indexHistory(ctx); err != nil {
 			t.Fatal("history")
 		}
-		for pass := 0; pass < 2; pass++ {
+		for range 2 {
 			r.scanned[fake.s.ch.ID] = time.Time{}
 			r.scan(ctx, r.cfg, nil, r.epoch)
 			if !r.ready.Load() || len(r.jobs) != 2 || r.sequence != 2 {
