@@ -25,7 +25,6 @@ type sample struct {
 	posts, replay []mattermost.Post
 	req           request
 	cfg           config.Config
-	snap          conversation.Snapshot
 }
 
 func startup86Fixture() *sample {
@@ -58,15 +57,16 @@ func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	s := o.s
 	var value any
-	if r.URL.Host == "core.invalid" && r.URL.Path == "/api/v1/sessions" && strings.HasPrefix(r.URL.Query().Get("namespace"), "mattermost/") {
+	switch {
+	case r.URL.Host == "core.invalid" && r.URL.Path == "/api/v1/sessions" && strings.HasPrefix(r.URL.Query().Get("namespace"), "mattermost/"):
 		o.core++
 		q := r.URL.Query()
 		if q.Get("external_key") == "" && o.mode != "released" {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		value = map[string]any{"items": []any{}}
 		if o.mode == "denied" {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		if o.mode == "partial" {
 			value = map[string]any{}
@@ -78,7 +78,7 @@ func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 			value = map[string]any{"items": []any{map[string]any{"namespace": q.Get("namespace"), "external_key": ext, "id": sid}}}
 		}
-	} else if r.URL.Host == "core.invalid" && r.URL.Path == "/api/v1/sessions/"+sid+"/runs" {
+	case r.URL.Host == "core.invalid" && r.URL.Path == "/api/v1/sessions/"+sid+"/runs":
 		o.sessions++
 		status := "completed"
 		if o.mode == "running" {
@@ -88,13 +88,13 @@ func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
 		if o.mode == "prior" {
 			value = map[string]any{"items": []any{}}
 		}
-	} else if r.URL.Host == "core.invalid" && r.URL.Path == "/api/v1/sessions/"+sid+"/history" {
+	case r.URL.Host == "core.invalid" && r.URL.Path == "/api/v1/sessions/"+sid+"/history":
 		o.sessions++
 		value = map[string]any{"items": []any{}}
 		if o.mode == "accepted" {
 			value = map[string]any{"items": []any{map[string]any{"type": "message", "message": map[string]any{"role": "user", "id": sid, "run_id": rid, "external_key": "mm:v1:occupied"}}}}
 		}
-	} else if r.URL.Host == "mm.invalid" {
+	case r.URL.Host == "mm.invalid":
 		o.mm++
 		if o.mode == "changed" && o.core == 10 && r.URL.Path == "/api/v4/users/me" {
 			s.posts[2].Message = "@counsel replaced"
@@ -254,11 +254,11 @@ func TestStartupBridge(t *testing.T) {
 	}
 	m, fake := startupFixture(t, dir, os.Getenv("PAIR_FIXTURE_CASE"), os.Stdout)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
-	err := m.Init(ctx)
-	if err != nil {
+	if err := m.Init(ctx); err != nil {
+		cancel()
 		os.Exit(3)
 	}
+	defer cancel()
 	if fake.core != 20 {
 		t.Fatal("missing validation")
 	}
@@ -267,7 +267,7 @@ func TestStartupBridge(t *testing.T) {
 	fake.mode = "released"
 	for _, conn := range m.connections {
 		r := conn.runtime
-		quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
+		quiet := slog.New(slog.DiscardHandler)
 		r.Logger = quiet
 		r.Engine.logger = quiet
 		r.cfg = r.Engine.Config
@@ -316,7 +316,7 @@ func TestClosedStartup(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			r, w := io.Pipe()
-			defer r.Close()
+			defer func() { _ = r.Close() }()
 			m, fake := startupFixture(t, dir, mode, w)
 			q := request{Operation: sum([]byte("operation")), Phase: "armed"}
 			if mode == "consumed" || mode == "reboot" {
@@ -332,7 +332,7 @@ func TestClosedStartup(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { err := m.Init(ctx); w.Close(); done <- err }()
+			go func() { err := m.Init(ctx); _ = w.Close(); done <- err }()
 			if mode == "missing" || mode == "consumed" || mode == "reboot" {
 				err := <-done
 				if (err == nil) != (mode == "reboot") || fake.mm != 2 || fake.core != 0 {

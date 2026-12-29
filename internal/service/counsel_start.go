@@ -46,7 +46,7 @@ type history interface {
 	Snapshot(context.Context, conversation.Key) (conversation.Snapshot, error)
 }
 
-var invalid = errors.New("source or history not proved")
+var errPairUnproved = errors.New("source or history not proved")
 
 func fingerprint(p mattermost.Post) string {
 	raw, err := json.Marshal([]any{p.ID, p.ChannelID, p.RootID, p.UserID, p.CreateAt, p.EditAt, p.UpdateAt, p.DeleteAt, p.Type, p.Message, p.FileIDs, p.Props})
@@ -130,43 +130,43 @@ func unclaimed(s conversation.Snapshot, k conversation.Key, id string) bool {
 
 func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]string, error) {
 	if len(req.Posts) != 2 || len(cfg.Workflows) != 1 {
-		return nil, invalid
+		return nil, errPairUnproved
 	}
 	a, b := req.Posts[0], req.Posts[1]
 	if a.Channel != b.Channel || a.Root == b.Root || a.ID == b.ID || a.ID == a.Root || b.ID != b.Root {
-		return nil, invalid
+		return nil, errPairUnproved
 	}
 	me, err := mm.Me(ctx)
 	if err != nil || !me.IsBot || me.DeleteAt != 0 || me.Username == "" || !config.ValidID(me.ID) {
-		return nil, invalid
+		return nil, errPairUnproved
 	}
 	ch, err := mm.Channel(ctx, a.Channel)
 	if err != nil || !ch.ActiveLocal(a.Channel) || (ch.Type != "P" && ch.Type != "G") {
-		return nil, invalid
+		return nil, errPairUnproved
 	}
 	w, err := cfg.Route(ch.ID, ch.Type)
 	if err != nil || w == nil || w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting || w.OrdinaryUse() || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != me.ID || w.Draining || w.AdmissionCheckpoint != nil {
-		return nil, invalid
+		return nil, errPairUnproved
 	}
 	var result []string
 	for _, r := range req.Posts {
 		if me.ID != r.Bot || !config.ValidID(r.ID) || !config.ValidID(r.Channel) || !config.ValidID(r.Root) {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		p, err := mm.Post(ctx, r.ID)
 		if err != nil || p.ID != r.ID || p.ChannelID != r.Channel || p.Root() != r.Root || p.CreateAt/60000 != r.Minute || p.CreateAt < w.AdmissionFrom().UnixMilli() || p.DeleteAt != 0 || p.EditAt != 0 || p.Type != "" || len(p.FileIDs) != 0 || p.Props["attachments"] != nil || p.Props["from_webhook"] != nil || !config.ValidID(p.UserID) || w.Access.ReceiveOnly(p.UserID) {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		// Author identity was selected by the real receiver. Do not query profiles
 		// or attempt a new admission. Check the same mention rule, with no writes.
 		if candidateSkip(p, ch, *w, me, cfg.AutoContinueFrom) != "" || !conversation.AddressesBot(p.Message, *w, me.Username) {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		version := fingerprint(p)
 		scope := transition.Read{Context: ctx, Root: r.Root, Channel: r.Channel}
 		thread, err := mm.Thread(scope, r.Root)
 		if err != nil || version == "" || !matches(thread, p.ID, version) {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		rootVersion := ""
 		roots := 0
@@ -177,7 +177,7 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			}
 		}
 		if roots != 1 || rootVersion == "" {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		k := conversation.Key{Source: w.Mattermost.Source(me.ID), Channel: ch.ID, Root: r.Root, Workflow: w.ID}
 		count := 0
@@ -186,15 +186,15 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			probe.Workflow = namespace
 			audit, err := delivery.NewAudit(thread, probe, me.ID)
 			if err != nil {
-				return nil, invalid
+				return nil, errPairUnproved
 			}
 			rejected, err := audit.Rejections()
 			if err != nil || slices.Contains(rejected, p.ID) {
-				return nil, invalid
+				return nil, errPairUnproved
 			}
 			snapshot, err := core.Snapshot(scope, probe)
 			if err != nil || !unclaimed(snapshot, probe, p.ID) {
-				return nil, invalid
+				return nil, errPairUnproved
 			}
 			if len(snapshot.Sessions) > 0 {
 				count++
@@ -202,11 +202,11 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			}
 		}
 		if count > 1 {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		seen, err := mm.AccessRefusals(ctx, me.ID, k.External())
 		if err != nil || seen[waitingVersion(k, p)] {
-			return nil, invalid
+			return nil, errPairUnproved
 		}
 		raw, _ := json.Marshal([]any{version, rootVersion, k, me.ID, w.AdmissionFrom().UnixMilli(), w.EffectiveRevision, k.Invocation(p.ID)})
 		result = append(result, fmt.Sprintf("%x", sha256.Sum256(raw)))
@@ -253,25 +253,25 @@ func readStartup(dir string) (request, error) {
 	var q request
 	f, err := os.OpenFile(filepath.Join(dir, startupFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return q, invalid
+		return q, errPairUnproved
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 4096 || st.Mode().Perm() != 0440 {
-		return q, invalid
+		return q, errPairUnproved
 	}
 	file := st.Sys().(*syscall.Stat_t)
 	if file.Nlink != 1 || file.Uid != 0 && int(file.Uid) != os.Geteuid() {
-		return q, invalid
+		return q, errPairUnproved
 	}
 	b := make([]byte, st.Size())
 	if n, err := f.ReadAt(b, 0); err != nil || n != len(b) || json.Unmarshal(b, &q) != nil {
-		return q, invalid
+		return q, errPairUnproved
 	}
 	canonical, err := json.Marshal(q)
 	op, parseErr := hex.DecodeString(q.Operation)
 	if err != nil || !bytes.Equal(b, canonical) || parseErr != nil || len(op) != 32 {
-		return q, invalid
+		return q, errPairUnproved
 	}
 	return q, nil
 }
@@ -313,10 +313,10 @@ func (m *Manager) startup(ctx context.Context) error {
 		if _, err := os.Lstat(filepath.Join(dir, startupFile)); errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return invalid
+		return errPairUnproved
 	}
 	if len(m.connections) != 1 || len(m.Config.Workflows) != 1 {
-		return invalid
+		return errPairUnproved
 	}
 	var e *Engine
 	for _, c := range m.connections {
@@ -324,17 +324,17 @@ func (m *Manager) startup(ctx context.Context) error {
 	}
 	initial, err := readStartup(dir)
 	if err != nil || initial.Posts != nil {
-		return invalid
+		return errPairUnproved
 	}
 	if initial.Phase == "released" {
 		v, err := hex.DecodeString(initial.Nonce)
 		if err != nil || len(v) != 32 {
-			return invalid
+			return errPairUnproved
 		}
 		return nil
 	}
 	if initial.Phase != "armed" || initial.Nonce != "" {
-		return invalid
+		return errPairUnproved
 	}
 	var challenge [32]byte
 	rand.Read(challenge[:])
@@ -351,35 +351,35 @@ func (m *Manager) startup(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return invalid
+			return errPairUnproved
 		case <-ticker.C:
 		}
 		next, err := readStartup(dir)
 		if err != nil || next.Operation != initial.Operation {
-			return invalid
+			return errPairUnproved
 		}
 		if next.Phase == "armed" && checked == nil && next.Nonce == "" && next.Posts == nil {
 			continue
 		}
 		if next.Nonce != nonce {
-			return invalid
+			return errPairUnproved
 		}
 		if next.Phase == "released" && checked != nil && next.Posts == nil && ctx.Err() == nil {
 			return nil
 		}
 		if next.Phase != "check" {
-			return invalid
+			return errPairUnproved
 		}
 		if checked != nil {
 			if !slices.Equal(next.Posts, checked) {
-				return invalid
+				return errPairUnproved
 			}
 			continue
 		}
 		if !m.checkPair(ctx, e, next) {
 			signal("refused")
 			<-ctx.Done() // stay closed for a clean stop, never auto-retry a refusal
-			return invalid
+			return errPairUnproved
 		}
 		checked = next.Posts
 		signal("matched")
