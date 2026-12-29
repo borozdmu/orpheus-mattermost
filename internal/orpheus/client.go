@@ -26,6 +26,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/reportjob"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
 )
@@ -118,7 +119,13 @@ func (c *Client) Sessions(ctx context.Context, namespace, external string) ([]co
 		if err != nil {
 			return nil, err
 		}
+		if _, strict := ctx.(transition.Read); strict && p.Items == nil {
+			return nil, errors.New("incomplete Orpheus page")
+		}
 		for _, s := range p.Items {
+			if _, strict := ctx.(transition.Read); strict && (external == "" || ptr(s.ExternalKey) != external || s.ID == uuid.Nil) {
+				return nil, errors.New("unexpected startup session")
+			}
 			if ptr(s.Namespace) != namespace {
 				return nil, errors.New("orpheus namespace mismatch")
 			}
@@ -164,6 +171,9 @@ func (c *Client) Runs(ctx context.Context, id string) ([]conversation.Run, error
 		p, err := decode[api.RunPage](c.api.ListRuns(ctx, sid, params)) //nolint:bodyclose // decode owns and closes the response body.
 		if err != nil {
 			return nil, err
+		}
+		if _, strict := ctx.(transition.Read); strict && p.Items == nil {
+			return nil, errors.New("incomplete Orpheus page")
 		}
 		for _, r := range p.Items {
 			result = append(result, run(r))
@@ -255,6 +265,9 @@ func (c *Client) History(ctx context.Context, id string) ([]conversation.Message
 		}
 		if cursor == "" {
 			cursor = p.EventCursor
+		}
+		if _, strict := ctx.(transition.Read); strict && p.Items == nil {
+			return nil, errors.New("incomplete Orpheus page")
 		}
 		for _, item := range p.Items {
 			kind, err := item.Discriminator()
