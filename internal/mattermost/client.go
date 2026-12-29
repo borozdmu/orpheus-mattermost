@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 )
 
 type Post struct {
@@ -315,12 +316,18 @@ func (c *Client) Thread(ctx context.Context, id string) ([]Post, error) {
 		return nil, err
 	}
 	root := target.Root()
+	if scope, strict := ctx.(transition.Read); strict && (target.ID != scope.Root || target.RootID != "" || target.ChannelID != scope.Channel || target.DeleteAt != 0) {
+		return nil, errors.New("source thread changed")
+	}
 	seen := map[string]bool{}
 	var result []Post
 	cursor := root
 	rootPost, err := c.Post(ctx, root)
 	if err != nil {
 		return nil, err
+	}
+	if scope, strict := ctx.(transition.Read); strict && (rootPost.ID != scope.Root || rootPost.RootID != "" || rootPost.ChannelID != scope.Channel || rootPost.DeleteAt != 0) {
+		return nil, errors.New("source root changed")
 	}
 	cursorTime := rootPost.CreateAt
 	for {

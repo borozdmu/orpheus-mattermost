@@ -74,7 +74,7 @@ func (m *Manager) Init(ctx context.Context) error {
 		reload := make(chan config.Config, 1)
 		m.connections[endpoint] = connection{runtime: &Runtime{Engine: engine, Reload: reload, Logger: m.Logger}, reload: reload}
 	}
-	return nil
+	return m.startup(ctx)
 }
 func (m *Manager) Handler() http.Handler {
 	mux := http.NewServeMux()

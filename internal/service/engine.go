@@ -39,6 +39,8 @@ type API interface {
 	Watch(context.Context, string, func()) error
 }
 type MM interface {
+	AccessRefusals(context.Context, string, string) (map[string]bool, error)
+	SaveAccessRefusal(context.Context, string, string, []string) error
 	conversation.ContextSource
 	delivery.Source
 	Channels(context.Context) ([]mattermost.Channel, error)
@@ -58,6 +60,8 @@ type Sandbox interface {
 
 type pending struct {
 	toolAttempted     bool
+	declinedRun       bool
+	refusalExpires    time.Time
 	priorThreadInput  bool
 	accessRetryUntil  time.Time
 	accessRefused     bool
@@ -794,6 +798,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}()
 	}
+	var declined *pending
 	if frozen, ok := e.get(key); ok {
 		if frozen.reportParent != nil {
 			for _, s := range snapshot.Sessions {
@@ -821,6 +826,10 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			// A refused version may still be frozen after a lost Core reply.
 			// Rebuild the remaining input from the current thread below.
 			e.clear(key)
+		case frozen.accessRefused && privateRefusals(frozen.Workflow, frozen.Channel):
+			if err := e.recordGroupRefusal(ctx, key, frozen); err != nil {
+				return err
+			}
 		case frozen.terminalRejection != "":
 			// Core already refused this input. Resume only the notice, even
 			// across a file update or a revision change. Then admit new posts.
@@ -830,6 +839,15 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			e.clear(key)
 		case held.overlaps(frozen.Envelope):
 			// Core now owns the attempt. Rebuild only independent inputs.
+			e.clear(key)
+		case frozen.Envelope.SessionRefusal != nil:
+			// An unconfirmed redemption cannot be submitted twice. An unsent one
+			// must go through the full receipt, lifetime and audience check again.
+			if frozen.toolAttempted {
+				if err := e.reject(ctx, p, frozen.Envelope, frozen.Messages, "Не удалось подтвердить приём вопроса. Автоматически повторять его не буду."); err != nil {
+					return err
+				}
+			}
 			e.clear(key)
 		case frozen.toolAttempted && frozen.Envelope.FileScripts != nil:
 			// Only Core history can settle an uncertain script transition.
@@ -844,7 +862,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 			return nil
 		default:
-			targetLost := false
+			// A confirmed pre-admission refusal rules out retrying the old
+			// target even if a later session list is incomplete or stale.
+			targetLost := frozen.declinedRun
 			if frozen.Run == "" && frozen.Session != "" {
 				for _, session := range snapshot.Sessions {
 					if session.ID == frozen.Session && !canContinue(frozen.Workflow, session) {
@@ -858,9 +878,18 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 					}
 				}
 			}
-			if targetLost && frozen.Workflow.Access != nil {
+			if frozen.declinedRun && run == nil && len(snapshot.Sessions) > 0 {
+				// Core rejected this exact run before acceptance. Rebuild only for
+				// the same thread, latest predecessor and confirmed loss of its sandbox.
+				last := snapshot.Sessions[len(snapshot.Sessions)-1]
+				if last.ID == frozen.Session && last.ExternalKey == key.External() && last.SandboxUnavailable() &&
+					last.Latest() != nil && last.Latest().ID == frozen.Predecessor {
+					declined = &frozen
+				}
+			}
+			if targetLost && frozen.Workflow.Access != nil && declined == nil {
 				// Never reissue under a new snapshot after an uncertain admission.
-				if err := e.reject(ctx, p, frozen.Envelope, frozen.Messages, "The pending protected request lost its session. Send a new mention."); err != nil {
+				if err := e.reject(ctx, p, frozen.Envelope, frozen.Messages, lostProtectedSession); err != nil {
 					return err
 				}
 				e.clear(key)
@@ -870,7 +899,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				// History proves that the clarification was not accepted and
 				// its target no longer accepts input. Rebuild admission below:
 				// the next run needs fresh revision, session and input indexes.
-				e.clear(key)
+				if declined == nil {
+					e.clear(key)
+				}
 			} else {
 				if frozen.Run != "" && run.Status != "running" {
 					return nil
@@ -959,7 +990,19 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
 			len(refused) != 0 && refused[conversation.PostVersion(post)]
 	})
-	posts, err = e.modelCommands(ctx, w, channel, p, posts)
+	posts, waitingModels, err := e.modelCommands(ctx, w, channel, p, posts)
+	if err == nil && privateRefusals(w, channel) && len(posts) > 0 {
+		// No preference lookup for accepted runs, passive traffic or model commands.
+		consumed, _ := snapshot.Known()
+		if slices.ContainsFunc(posts, func(post mattermost.Post) bool {
+			return !consumed[post.ID] && candidateSkip(post, channel, w, e.Bot, e.Config.AutoContinueFrom) == ""
+		}) {
+			posts, err = e.filterRefusals(ctx, key, posts)
+		}
+	}
+	if err == nil && len(posts) == 0 {
+		e.queued(key, waitingModels)
+	}
 	if err != nil || len(posts) == 0 {
 		return err
 	}
@@ -1007,6 +1050,14 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		builder.TriggerOnly = initial || w.Access.LocalPolicy() || w.Access.ConnectorInput ||
 			(run == nil && w.ParticipantRouting && w.AgentID != "")
 	}
+	if run == nil && w.Access != nil {
+		var resumed bool
+		posts, resumed, err = e.independentMentions(ctx, &builder, key, channel, posts, snapshot)
+		if err != nil {
+			return err
+		}
+		initial = initial || resumed
+	}
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
 	if latest != nil {
@@ -1037,7 +1088,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if env.Anchor != "" {
 		ctx = trace.bind(ctx)
 	}
-	e.queued(key, len(env.TriggerIDs))
+	e.queued(key, len(env.TriggerIDs)+len(builder.WaitingMentions)+waitingModels)
 	if env.Anchor == "" {
 		if buildErr != nil {
 			traceFrom(ctx).log("route", "failed", "input_build_failed")
@@ -1198,6 +1249,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				} else {
 					trace.log("route", "failed", "audience_unconfirmed")
 				}
+				// Do not turn a recoverable participant mismatch into a public
+				// rejection receipt. No submission exists for this reservation.
+				if participantGroup(w, channel) {
+					return waitingAudience{err}
+				}
 				// An older, unaccepted mention can own the first batch in this thread.
 				// Select the first new eligible mention for its own notice, without dispatching either batch.
 				if _, denied := errors.AsType[*audienceDenial](err); denied && !e.noticeDue(w, p, env) {
@@ -1302,6 +1358,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			return err
 		}
 	}
+	if rejected := reconcileSessionRefusal(snapshot, declined, &frozen, time.Now()); rejected != nil {
+		if err := e.reject(ctx, p, rejected.Envelope, rejected.Messages, lostProtectedSession); err != nil {
+			return err
+		}
+		e.clear(key)
+		return nil
+	}
 	e.set(key, frozen)
 	return e.submit(ctx, key, frozen, current, run)
 }
@@ -1329,6 +1392,9 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	trace.run = p.Run
 	ctx = trace.bind(ctx)
 	if p.accessRefused {
+		if privateRefusals(p.Workflow, p.Channel) {
+			return e.recordGroupRefusal(ctx, key, p)
+		}
 		if time.Now().Before(p.accessRetryUntil) {
 			trace.log("queue", "waiting", "access_retry")
 			return nil
@@ -1495,6 +1561,12 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			return nil
 		}
 	}
+	if p.Envelope.SessionRefusal != nil && (p.toolAttempted || !time.Now().Before(p.refusalExpires)) {
+		p.terminalRejection = rejectionText("session_unavailable")
+		e.set(key, p)
+		return errors.New("replacement admission no longer valid")
+	}
+	certain := !p.toolAttempted
 	p.toolAttempted = true
 	e.set(key, p)
 	var err error
@@ -1514,11 +1586,25 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		return nil
 	}
 	failure, known := errors.AsType[*orpheus.Error](err)
+	if known && certain && p.Workflow.ParticipantRouting && p.Workflow.AgentID != "" && p.Workflow.Access != nil &&
+		p.Session != "" && p.Run == "" && p.Envelope.Report == nil && p.Envelope.FileScripts == nil &&
+		failure.Status == 409 && failure.Code == "session_unavailable" {
+		p.declinedRun = true
+		e.set(key, p)
+	}
 	refusedUpdate := known && failure.Status == 409 && p.Workflow.SkillBundleSHA256 != "" && p.Envelope.FileScripts != nil &&
 		(failure.Code == "session_unavailable" || failure.Code == "file_script_attempt_conflict")
-	if refusedUpdate {
+	privateDenial := known && privateRefusals(p.Workflow, p.Channel) && (failure.Code == "service_access_denied" || failure.Code == "input_subject_denied")
+	switch {
+	case privateDenial:
+		// A provider outage or an authentication failure is not a decision on this input.
+		if failure.Status != 403 {
+			trace.log("run", "uncertain", "submission_unconfirmed")
+			return err
+		}
+	case refusedUpdate:
 		trace.log("run", "failed", failure.Code)
-	} else {
+	default:
 		trace.log(submissionResult(orpheus.Code(err)))
 	}
 	if orpheus.Code(err) == "run_not_accepting_messages" || errors.Is(err, agentbox.ErrRunEnded) {
@@ -1579,16 +1665,24 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		e.set(key, clean)
 		return e.submit(ctx, key, clean, nil, nil)
 	}
+	if known && failure.Status == 409 && failure.Code == "session_refusal_conflict" {
+		p.terminalRejection = rejectionText("session_unavailable")
+		e.set(key, p)
+		return err
+	}
 	if p.Workflow.OrdinaryUse() && err != nil {
 		return err
 	}
 	// Only a definitive refusal of a new run may refresh the admission.
 	// Never change an uncertain submission, a report or an active run.
 	if failure, ok := errors.AsType[*orpheus.Error](err); ok && failure.Status == 403 && failure.Code == "service_access_denied" &&
-		p.Workflow.RetryThreadAccess && p.Workflow.Access != nil && !p.Workflow.Access.LocalPolicy() && p.Run == "" && p.Envelope.Report == nil && p.Envelope.FileScripts == nil && p.priorThreadInput {
+		p.Envelope.SessionRefusal == nil && p.Workflow.RetryThreadAccess && p.Workflow.Access != nil && !p.Workflow.Access.LocalPolicy() && p.Run == "" && p.Envelope.Report == nil && p.Envelope.FileScripts == nil && p.priorThreadInput {
 		p.accessRefused = true
 		e.set(key, p)
 		if !p.accessRetryUntil.IsZero() {
+			if privateDenial {
+				return e.recordGroupRefusal(ctx, key, p)
+			}
 			return nil
 		}
 		access, proof, checkErr := e.admission(ctx, p.Workflow, key, p.Envelope, p.TriggerPosts)
@@ -1604,6 +1698,9 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			e.set(key, p)
 			return e.submit(ctx, key, p, current, run)
 		}
+	}
+	if privateDenial {
+		return e.recordGroupRefusal(ctx, key, p)
 	}
 	switch code := orpheus.Code(err); code {
 	case "session_unavailable", "file_script_attempt_conflict":

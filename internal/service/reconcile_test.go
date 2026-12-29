@@ -77,6 +77,7 @@ func (f *fakeAPI) Submit(_ context.Context, w config.Workflow, env conversation.
 }
 
 type fakeSource struct {
+	refusals map[string][][]string
 	MM
 	posts []mattermost.Post
 	bot   string

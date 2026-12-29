@@ -52,9 +52,16 @@ func (b *traceCapture) count(t *testing.T, id, stage, result, reason string) (in
 		if err := json.Unmarshal([]byte(line), &m); err != nil {
 			t.Fatal(err)
 		}
+		if m["msg"] == "access_refusal" {
+			continue
+		}
 		for key := range m {
 			switch key {
 			case "time", "level", "msg", "transport", "bot_id", "chat_id", "root_id", "message_id", "run_id", "reply_id", "stage", "result", "reason", "answer_part", "answer_parts", "journal":
+			case "member_issue":
+				if m["stage"] != "route" || m["result"] != "failed" || m["reason"] != "member_unconfirmed" {
+					t.Fatal("member diagnostic on unrelated event")
+				}
 			default:
 				t.Fatalf("unexpected trace field %q", key)
 			}
@@ -140,10 +147,8 @@ func TestMessageTraceCoreDenialIsNotAnswer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	buf.one(t, key.Root, "run", "denied", "service_access_denied")
-	notice := buf.one(t, key.Root, "delivery", "sent", "access_notice")
-	if mm.calls != 1 || notice["reply_id"] != mm.posts[1].ID || notice["run_id"] != "" || strings.Contains(buf.String(), `"reason":"answer"`) {
-		t.Fatal("refusal was mistaken for a successful answer")
+	if mm.calls != 0 || privateEvents(t, buf) != 1 || strings.Contains(buf.String(), `"reason":"answer"`) {
+		t.Fatal("refusal published, repeated or mistaken for a successful answer")
 	}
 }
 
@@ -510,5 +515,44 @@ func TestMessageTraceReplaySkipOnce(t *testing.T) {
 	scan()
 	if len(r.jobs) != 1 || r.jobs[key] == nil || len(r.jobs[key].traceIDs) != 1 || r.jobs[key].traceIDs[0] != reply.ID {
 		t.Fatal("a new mention was swallowed by diagnostic state")
+	}
+}
+
+func TestMessageTraceMemberUnconfirmed(t *testing.T) {
+	id, other := strings.Repeat("n", 26), strings.Repeat("q", 26)
+	for _, tc := range []struct {
+		issue     string
+		expectBot bool
+		user      mattermost.User
+	}{
+		{"id_mismatch", false, mattermost.User{ID: other, DeleteAt: 1, IsBot: true}},
+		{"deleted", false, mattermost.User{ID: id, DeleteAt: 1, IsBot: true}},
+		{"expected_human_got_bot", false, mattermost.User{ID: id, IsBot: true}},
+		{"expected_bot_got_human", true, mattermost.User{ID: id}},
+	} {
+		t.Run(tc.issue, func(t *testing.T) {
+			e, core, mm, box, key, _ := protectedFixture(t)
+			w := skillWorkflow(t, "counsel", "original", "", "", mm)
+			e.SourceID = w.Mattermost.Source(e.Bot.ID)
+			key.Source, key.Workflow = e.SourceID, w.ID
+			if tc.expectBot {
+				w.Access.ServiceRecipient = id
+			}
+			user := tc.user
+			user.Username, user.Email = traceSecret, "private@example.org"
+			mm.users = map[string]mattermost.User{id: user}
+			mm.audience = append(mm.audience, id)
+			log := captureTrace(t, e)
+			if err := e.Thread(t.Context(), w, key, mm.channel, true); err == nil || err.Error() != "unconfirmed audience identity" || len(core.attempts) != 0 || box.prepared != 0 {
+				t.Fatal("admission changed")
+			}
+			n, row := log.count(t, key.Root, "route", "failed", "member_unconfirmed")
+			if n != 1 || row["member_issue"] != tc.issue || strings.Count(log.String(), `"member_issue"`) != 1 {
+				t.Fatal("missing, wrong or repeated member diagnostic")
+			}
+			if strings.Contains(log.String(), id) || strings.Contains(log.String(), other) {
+				t.Fatal("member ID in trace")
+			}
+		})
 	}
 }

@@ -76,15 +76,19 @@ func (k Key) Invocation(anchor string) uuid.UUID {
 }
 
 type Envelope struct {
+	// Digests of unaccepted mentions skipped when the author left the group.
+	WaitingMentions []string `json:"waiting_mentions,omitempty"`
 	// Freeze the chat choice with this request. Historical message metadata
 	// must never supply an override for a later run.
 	ModelProfile *string `json:"-"`
 	// FileScripts belongs to this outgoing CreateRun only. Never accept it
 	// from message metadata or include executable code in history.
-	FileScripts    *api.FileScripts `json:"-"`
-	Report         *reportjob.Stage `json:"report_job,omitzero"`
-	ConnectorInput bool             `json:"connector_input,omitzero"`
-	LocalFiles     bool             `json:"local_files,omitzero"`
+	FileScripts *api.FileScripts `json:"-"`
+	// Only the outbound replacement session can redeem a declined run.
+	SessionRefusal *api.SessionRefusalRef `json:"-"`
+	Report         *reportjob.Stage       `json:"report_job,omitzero"`
+	ConnectorInput bool                   `json:"connector_input,omitzero"`
+	LocalFiles     bool                   `json:"local_files,omitzero"`
 	// LocalFilesOriginal freezes whether the run publishes the relay's original documents.
 	LocalFilesOriginal bool                `json:"local_files_original,omitzero"`
 	AccessContext      *api.AccessContext  `json:"access_context,omitzero"`
@@ -188,6 +192,7 @@ type Session struct {
 	// A missing journal is different from a supported, empty journal.
 	FileScriptAttempts *[]api.FileScriptAttempt
 	ModelRefusals      *[]api.ModelRefusal
+	SessionRefusals    *[]api.SessionRefusal
 	FileScriptRefresh  bool
 	Hooks              FileHooks
 	// Services are the immutable service codes accepted by Core for this session.

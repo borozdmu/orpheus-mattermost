@@ -160,12 +160,14 @@ func TestCoreRefusalDoesNotIdentifyParticipants(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if mm.calls != 1 || len(a.attempts) != 1 || len(a.snapshot.Sessions) != 0 {
-		t.Fatal("refused request duplicated")
+	if mm.calls != 0 || len(a.attempts) != 1 || len(a.snapshot.Sessions) != 0 || len(mm.refusals[key.External()]) != 1 {
+		t.Fatal("refusal was published or request duplicated")
 	}
-	text := mm.posts[len(mm.posts)-1].Message
-	if !strings.Contains(text, "Служба не указала, для какого участника") || strings.Contains(text, "human") || strings.Contains(text, "service_access_denied") {
-		t.Fatal("invented unmapped identity or leaked provider detail")
+	data, _ := json.Marshal(mm.refusals[key.External()])
+	for _, secret := range []string{mm.posts[0].UserID, mm.posts[0].Message, key.Root, "human", "service_access_denied"} {
+		if strings.Contains(string(data), secret) {
+			t.Fatal("refusal identified the request or user")
+		}
 	}
 }
 
@@ -222,6 +224,7 @@ func (a refuseThread) Submit(ctx context.Context, w config.Workflow, env convers
 }
 func TestAcceptedThreadRefreshesOnce(t *testing.T) {
 	e, a, mm, _, key, w := protectedFixture(t)
+	log := captureTrace(t, e)
 	w.RetryThreadAccess = true
 	step := func() {
 		t.Helper()
@@ -239,16 +242,15 @@ func TestAcceptedThreadRefreshesOnce(t *testing.T) {
 		return false
 	}
 	step()
-	p, ok := e.get(key)
-	if !ok || !p.accessRefused || len(a.attempts) != 3 || mm.calls != 1 || a.attempts[1].Envelope.Anchor != a.attempts[2].Envelope.Anchor {
-		t.Fatal("expected one refresh without immediate notice", ok, len(a.attempts), mm.calls)
+	if _, ok := e.get(key); ok || len(a.attempts) != 3 || mm.calls != 1 || a.attempts[1].Envelope.Anchor != a.attempts[2].Envelope.Anchor || len(mm.refusals[key.External()]) != 1 || privateEvents(t, log) != 1 {
+		t.Fatal("expected one refresh, one private receipt and no pending group notice", len(a.attempts), mm.calls)
 	}
-	p.accessRetryUntil = time.Now().Add(-time.Second)
-	e.set(key, p)
 	step()
 	e.Reserve = nil
+	e.API = a
+	appendAccessPost(mm, key, strings.Repeat("y", 26), mm.audience[1], "@orpheus independent", 9000)
 	step()
-	if len(a.attempts) != 3 || mm.calls != 2 {
-		t.Fatal("expected one delayed refusal", len(a.attempts), mm.calls)
+	if len(a.attempts) != 4 || len(a.submitted) != 2 || mm.calls != 1 || a.submitted[1].Envelope.Anchor != strings.Repeat("y", 26) || privateEvents(t, log) != 1 {
+		t.Fatal("a refused question blocked or contaminated the next one")
 	}
 }

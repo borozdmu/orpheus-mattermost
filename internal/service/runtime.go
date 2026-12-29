@@ -26,6 +26,7 @@ type retry struct {
 	Failures       int
 	Permanent      bool // Stop reconciliation, but keep observing run capacity.
 	SnapshotFailed bool
+	AudienceWait   bool // A fresh mention need not wait for an older admission retry.
 }
 type scheduled struct {
 	traceIDs                     []string
@@ -164,6 +165,12 @@ func (r *Runtime) event(event mattermost.Event) {
 	if r.enqueue(key, *w) {
 		j := r.jobs[key]
 		j.note(p.ID)
+		if j.Retry.AudienceWait && !j.Retry.Permanent && !event.Deleted &&
+			candidateSkip(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) == "" &&
+			conversation.AddressesBot(p.Message, *w, r.Engine.Bot.Username) {
+			j.Retry.At = time.Time{}
+			j.Retry.AudienceWait = false
+		}
 		switch {
 		case w.Draining:
 			trace.log("queue", "waiting", "draining")
@@ -477,17 +484,25 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	r.sequence++
 	j.Order = r.sequence
 	j.Next = time.Now().Add(w.PollInterval.Value())
+	_, waiting := errors.AsType[waitingAudience](err)
+	if waiting {
+		// Reconcile failed before any submission. Never release an uncertain run.
+		delete(r.active, key)
+		r.wakeCapacityWaiters()
+	}
 	switch {
 	case err != nil && ctx.Err() == nil:
 		r.failures.Add(1)
 		r.Logger.Error("thread reconciliation failed", "workflow", key.Workflow, "channel", key.Channel, "root", key.Root, "class", errorClass(err))
 		j.Retry.Failures++
 		j.Retry.SnapshotFailed = snapshotFailed
+		j.Retry.AudienceWait = waiting
 		delay := min(5*time.Minute, time.Second*time.Duration(1<<min(j.Retry.Failures, 8)))
 		delay += time.Duration(rand.Int64N(int64(delay/2) + 1))
 		if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok {
 			delay = max(delay, mm.RetryAfter)
-			j.Retry.Permanent = j.Retry.Permanent || mm.Status == 400 || mm.Status == 404 || mm.Status == 413
+			j.Retry.AudienceWait = waiting && mm.Status != 429 && mm.RetryAfter == 0
+			j.Retry.Permanent = j.Retry.Permanent || !waiting && (mm.Status == 400 || mm.Status == 404 || mm.Status == 413)
 		}
 		if errors.Is(err, delivery.ErrConflict) || orpheus.Code(err) == "idempotency_conflict" {
 			j.Retry.Permanent = true
@@ -516,6 +531,16 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	}
 	r.notify()
 }
+
+// Called with r.mu held.
+func (r *Runtime) wakeCapacityWaiters() {
+	for _, j := range r.jobs {
+		if j.CapacityWait {
+			j.Dirty = true
+		}
+	}
+}
+
 func (r *Runtime) observe(ctx context.Context, wg *sync.WaitGroup, key conversation.Key, snapshot conversation.Snapshot) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -562,11 +587,7 @@ func (r *Runtime) observe(ctx context.Context, wg *sync.WaitGroup, key conversat
 		}
 	}
 	if old > r.active[key] || wasUnknown && len(r.unknown) == 0 {
-		for _, j := range r.jobs {
-			if j.CapacityWait {
-				j.Dirty = true
-			}
-		}
+		r.wakeCapacityWaiters()
 	}
 	total := 0
 	for _, n := range r.active {

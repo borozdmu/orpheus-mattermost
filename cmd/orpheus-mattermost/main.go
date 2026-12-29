@@ -65,8 +65,13 @@ func run(args []string) error {
 		}
 		return nil
 	case "validate":
-		_, err := config.Load()
+		cfg, err := config.Load()
 		if err == nil {
+			if len(cfg.Workflows) == 1 && cfg.Workflows[0].AgentID == "counsel" && cfg.Workflows[0].ID == "counsel-mattermost-participants" {
+				if _, err = fmt.Fprintln(os.Stdout, "Counsel transition v1."); err != nil {
+					return err
+				}
+			}
 			_, err = fmt.Fprintln(os.Stdout, "Configuration valid.")
 		}
 		return err

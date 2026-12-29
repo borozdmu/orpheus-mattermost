@@ -152,10 +152,13 @@ const unavailableSelection = "Не удалось подтвердить пра�
 func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Workflow, channel mattermost.Channel, post mattermost.Post, args []string) (string, error) {
 	user, err := e.MM.User(ctx, post.UserID)
 	if w.ParticipantModels && err != nil {
-		return unavailableSelection, nil //nolint:nilerr // A rejected command is terminal and must not block later posts.
+		return unavailableSelection, nil //nolint:nilerr // Leave unconfirmed participant commands pending in groups.
 	}
 	if err != nil {
 		return "", err
+	}
+	if w.ParticipantModels && participantGroup(w, channel) && (user.ID != post.UserID || user.IsBot || user.DeleteAt != 0) {
+		return unavailableSelection, nil
 	}
 	if user.ID != post.UserID || user.IsBot || post.EditAt != 0 {
 		return "Отправьте команду новым сообщением.", nil
@@ -167,7 +170,7 @@ func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Work
 		}
 		roster, _, checkErr := e.confirmAudience(ctx, w, conversation.Key{Source: e.SourceID, Workflow: w.ID, Channel: channel.ID, Root: post.Root()})
 		if checkErr != nil || !slices.Contains(roster, post.UserID) {
-			return unavailableSelection, nil //nolint:nilerr // A rejected command is terminal and must not block later posts.
+			return unavailableSelection, nil //nolint:nilerr // Leave unconfirmed participant commands pending in groups.
 		}
 	} else {
 		admin, err = store.ChatAdmin(ctx, channel, user)
@@ -208,7 +211,8 @@ func (e *Engine) modelReply(ctx context.Context, store chatModels, w config.Work
 	return reply, err
 }
 
-func (e *Engine) modelCommands(ctx context.Context, w config.Workflow, ch mattermost.Channel, p *delivery.Publisher, posts []mattermost.Post) ([]mattermost.Post, error) {
+func (e *Engine) modelCommands(ctx context.Context, w config.Workflow, ch mattermost.Channel, p *delivery.Publisher, posts []mattermost.Post) ([]mattermost.Post, int, error) {
+	waiting := 0
 	handled := map[string]bool{}
 	for _, post := range p.Posts {
 		var id string
@@ -228,20 +232,25 @@ func (e *Engine) modelCommands(ctx context.Context, w config.Workflow, ch matter
 		}
 		store, ok := e.MM.(chatModels)
 		if !ok {
-			return nil, errors.New("chat preferences unavailable")
+			return nil, 0, errors.New("chat preferences unavailable")
 		}
 		trace := e.trace(p.Key, post.ID)
 		reply, err := e.modelReply(trace.bind(ctx), store, w, ch, post, args)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		// Do not post a public refusal or mark a recoverable command done.
+		if w.ParticipantModels && participantGroup(w, ch) && reply == unavailableSelection {
+			waiting++
+			continue
 		}
 		created, err := e.MM.Create(ctx, mattermost.CreatePost{ChannelID: ch.ID, RootID: p.Key.Root, Message: reply, PendingID: "model-" + post.ID, Props: map[string]any{"orpheus_model_command": post.ID}})
 		trace.delivered("model_command", created.ID, true, err)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	return slices.DeleteFunc(posts, func(post mattermost.Post) bool {
 		return slices.Contains(commands, post.ID) || (post.UserID == e.Bot.ID && post.Props["orpheus_model_command"] != nil)
-	}), nil
+	}), waiting, nil
 }
