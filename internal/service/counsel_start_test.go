@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -340,10 +341,17 @@ func TestClosedStartup(t *testing.T) {
 				}
 				return
 			}
-			decode := json.NewDecoder(r)
+			// Drain the complete slog record. A JSON decoder can leave the
+			// newline in the synchronous pipe, blocking Init after "ready".
+			lines := bufio.NewReader(r)
 			event := func(expected string) {
+				t.Helper()
+				line, err := lines.ReadBytes('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
 				var e struct{ Msg, Operation, Boot, Result string }
-				if decode.Decode(&e) != nil || e.Msg != "counsel_transition_v1" || e.Operation != q.Operation || len(e.Boot) != 64 || e.Result != expected || q.Nonce != "" && q.Nonce != e.Boot {
+				if json.Unmarshal(line, &e) != nil || e.Msg != "counsel_transition_v1" || e.Operation != q.Operation || len(e.Boot) != 64 || e.Result != expected || q.Nonce != "" && q.Nonce != e.Boot {
 					t.Fatal("unexpected result", e.Result)
 				}
 				q.Nonce = e.Boot
