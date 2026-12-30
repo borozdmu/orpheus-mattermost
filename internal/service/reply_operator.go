@@ -30,16 +30,18 @@ type routeDecision struct {
 	Issued, Until                      int64
 }
 
-func (d routeDecision) original(dir string) (reference, error) {
+func (d routeDecision) original(cfg config.Config) (reference, error) {
 	x := d.Transition
-	marker, err := readStartup(dir)
+	marker, err := readStartup(cfg.WorkflowsDir)
 	pair, ok := aliases(x)
 	raw, _ := json.Marshal(pair)
 	now := time.Now().Unix()
 	if err != nil || marker.Phase != "released" || x.Phase != "released" || marker.Posts != nil ||
 		marker.Operation != x.Operation || marker.Nonce != x.Nonce || !ok || sum(raw) != startupPin ||
 		d.Index < 1 || d.Index > 2 || d.Issued <= 0 || d.Issued > now || d.Until <= now || d.Until-d.Issued > 1200 ||
-		d.Author.Namespace != "mattermost:"+agentcontract.CounselWorkflow || d.Author.BotID != "" ||
+		len(cfg.Workflows) != 1 || cfg.Workflows[0].Access == nil ||
+		d.Author.Namespace != cfg.Workflows[0].Access.Namespace ||
+		d.Author.Namespace != agentcontract.CounselReplyNamespace(cfg.Workflows[0].Mattermost.BaseURL) || d.Author.BotID != "" ||
 		!config.ValidID(d.Author.ID) || d.Author.PrincipalID == "" || len(d.QuestionSHA256) != 64 {
 		return reference{}, errPairUnproved
 	}
@@ -54,7 +56,7 @@ func (d routeDecision) original(dir string) (reference, error) {
 
 func (e *Engine) approvedRoute(ctx context.Context, d routeDecision) (ReaderQuestion, error) {
 	var zero ReaderQuestion
-	ref, err := d.original(e.Config.WorkflowsDir)
+	ref, err := d.original(e.Config)
 	if err != nil || !e.Bot.IsBot || e.Bot.ID != ref.Bot || e.Bot.DeleteAt != 0 || len(e.Config.Workflows) != 1 {
 		return zero, errPairUnproved
 	}
@@ -149,7 +151,7 @@ func ApproveCounselRoute(ctx context.Context, cfg config.Config, in io.Reader, s
 	if err != nil || len(raw) > 4096 || jsonv2.Unmarshal(raw, &d, jsonv2.RejectUnknownMembers(true)) != nil || len(cfg.Workflows) != 1 {
 		return errPairUnproved
 	}
-	ref, err := d.original(cfg.WorkflowsDir)
+	ref, err := d.original(cfg)
 	w := cfg.Workflows[0]
 	if err != nil || w.ID != agentcontract.CounselWorkflow || w.Access == nil || w.Access.BotID != ref.Bot || w.AgentID != "counsel" {
 		return errPairUnproved
