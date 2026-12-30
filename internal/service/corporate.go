@@ -200,7 +200,7 @@ func (e *Engine) confirmForThread(ctx context.Context, a agentcontract.Assignmen
 		return denied
 	}
 	key := conversation.Key{Source: e.SourceID, Workflow: w.ID, Channel: a.Delivery.Chat, Root: a.Delivery.Thread}
-	roster, _, err := e.confirmAudience(ctx, *w, key)
+	roster, _, err := e.confirmInputAudience(ctx, *w, key, a.Delivery.Message)
 	if err != nil {
 		return errors.Join(denied, err)
 	}
@@ -255,7 +255,14 @@ func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key c
 		return delivery.ErrBinding
 	}
 	if a.ContinuousRun {
-		return e.checkReplyChannel(ctx, key, a)
+		if err := e.checkReplyChannel(ctx, key, a); err != nil {
+			return err
+		}
+		if reviewedQuestion(key, env.Anchor) {
+			// Keep the accepted work. Only release to the same freshly confirmed readers.
+			return e.confirmCorporate(ctx, a)
+		}
+		return nil
 	}
 	if a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()) != nil || validateProtectedContext(env, w) != nil {
 		return errWithholdOutput
@@ -366,6 +373,21 @@ func (e *Engine) confirmBotOutput(ctx context.Context, env conversation.Envelope
 // confirmExternal serves Core. A scheduled assignment is valid only while its
 // approved occurrence is registered and current.
 func (e *Engine) confirmExternal(ctx context.Context, a agentcontract.Assignment) error {
+	if r := a.MattermostReply; r != nil {
+		out, err := e.storedReply(ctx, a)
+		if e.Replies == nil || err != nil || a.Delivery.Source != e.SourceID {
+			return delivery.ErrBinding
+		}
+		ch, err := e.MM.Channel(ctx, r.OriginChat)
+		if err != nil || !ch.ActiveLocal(r.OriginChat) {
+			return delivery.ErrBinding
+		}
+		w, err := e.corporateRoute(r.OriginChat, ch.Type)
+		if err != nil || w.ID != agentcontract.CounselWorkflow {
+			return delivery.ErrBinding
+		}
+		return e.verifyReader(ctx, *w, conversation.Key{Workflow: w.ID, Source: e.SourceID, Channel: r.OriginChat, Root: r.OriginThread}, a, out)
+	}
 	ctx = scheduleTrace(ctx, a.Delivery.Thread, a.Delivery.Message)
 	if a.ScheduledText == nil {
 		if !currentSchedule(a, e.SourceID, time.Now()) {

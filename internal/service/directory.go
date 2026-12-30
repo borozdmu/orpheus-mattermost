@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 )
 
 // The transport observes the membership. The trusted account directory checks
@@ -73,21 +74,21 @@ func confirmBotRecipients(ctx context.Context, access *config.Access, roster []s
 	return confirmDirectory(ctx, "external.confirm_bot_audience", map[string]any{"provider": "mattermost", "agent_key": access.ScopeContext["agent_id"], "bots": bots})
 }
 
-func confirmDirectory(ctx context.Context, method string, params any) error {
+func callDirectory(ctx context.Context, id, method string, params any) ([]byte, error) {
 	denied := errors.New("account directory did not confirm this audience")
 	address, err := accountDirectoryURL(sharedProviderDirectory)
 	token := os.Getenv("ORPHEUS_ACCOUNT_DIRECTORY_TOKEN")
 	if err != nil || len(token) < 32 || strings.ContainsAny(token, "\r\n") {
-		return denied
+		return nil, denied
 	}
-	id := uuid.NewString()
+
 	data, err := json.Marshal(map[string]any{"request_id": id, "method": method, "params": params})
 	if err != nil {
-		return denied
+		return nil, denied
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(data))
 	if err != nil {
-		return denied
+		return nil, denied
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -100,21 +101,33 @@ func confirmDirectory(ctx context.Context, method string, params any) error {
 	response, err := accountDirectoryHTTP.Do(req)
 	if err != nil {
 		request.providerFailure(0)
-		return denied
+		return nil, denied
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		request.providerFailure(response.StatusCode)
-		return denied
+		return nil, denied
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
 	if err != nil || len(body) > 4096 {
 		request.providerFailure(response.StatusCode)
-		return denied
+		return nil, denied
 	}
+	return body, nil
+}
+
+func confirmDirectory(ctx context.Context, method string, params any) error {
+	denied := errors.New("account directory did not confirm this audience")
+	id := uuid.NewString()
+	body, err := callDirectory(ctx, id, method, params)
+	if err != nil {
+		return err
+	}
+	request := traceFrom(ctx)
+	trace, _ := ctx.Value(directoryProbeKey{}).(string)
 	confirmed, valid := directoryDecision(body, id)
 	if !valid {
-		request.providerFailure(response.StatusCode)
+		request.providerFailure(http.StatusOK)
 		return denied
 	}
 	kind := "audience"
@@ -124,6 +137,9 @@ func confirmDirectory(ctx context.Context, method string, params any) error {
 	if !confirmed {
 		request.log("provider", "denied", kind)
 		directoryEvent(trace, id, "decision", "deny")
+		if _, reviewed := ctx.(transition.Read); reviewed && method == "external.confirm_audience" {
+			return errReaderMismatch
+		}
 		return denied
 	}
 	request.log("provider", "allowed", kind)

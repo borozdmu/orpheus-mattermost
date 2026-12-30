@@ -20,11 +20,65 @@ import (
 // Keep diagnostics outside the durable conversation. Never pass posts, receipt
 // blobs, service responses, workflow names or error strings to the logger.
 type messageTrace struct {
+	deleted                 *deletionTrace
 	logger                  *slog.Logger
 	bot, chat, root, run    string
 	ids                     []string
 	answerPart, answerParts int
 	journalUnconfirmed      bool
+}
+
+// Accepted posts stay excluded from ordinary replay. Only a fresh deletion
+// may associate a failed thread read with the original input.
+type deletionTrace struct {
+	ids        []string
+	readFailed bool
+	cancel     *cancelTrace
+}
+type cancelTrace struct {
+	session, run string
+	ids          []string
+}
+
+// A failed root read can affect a different run in the same thread. Attribute
+// cancellation only to inputs that actually belong to the active run.
+func (e *Engine) traceCancel(d *deletionTrace, key conversation.Key, s conversation.Session, r conversation.Run) messageTrace {
+	if d == nil || s.ID == "" || r.ID == "" || r.SessionID != s.ID {
+		return messageTrace{}
+	}
+	env, err := contract(s, r)
+	if err != nil || env.Key() != key {
+		return messageTrace{}
+	}
+	inputs := e.outputTrace(env, s, r.ID)
+	ids := slices.DeleteFunc(slices.Clone(d.ids), func(id string) bool { return !slices.Contains(inputs.ids, id) })
+	if len(ids) == 0 {
+		return messageTrace{}
+	}
+	d.cancel = &cancelTrace{session: s.ID, run: r.ID, ids: ids}
+	return e.trace(key, ids...)
+}
+
+// Successful Cancel can still mean cancelling. Only an observed terminal
+// snapshot for this exact run confirms the outcome, even on a suspended job.
+func (c *cancelTrace) observe(t messageTrace, snapshot conversation.Snapshot) bool {
+	for _, s := range snapshot.Sessions {
+		if s.ID != c.session {
+			continue
+		}
+		for _, r := range s.Runs {
+			if r.ID == c.run && r.Terminal() {
+				t.ids = c.ids
+				if r.Status == "cancelled" {
+					t.log("run", "seen", "cancel_confirmed")
+				} else {
+					t.log("run", "seen", "finished_without_cancel")
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) trace(key conversation.Key, ids ...string) messageTrace {

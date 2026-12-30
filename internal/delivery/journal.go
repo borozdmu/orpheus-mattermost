@@ -41,6 +41,9 @@ func (p *Publisher) prior(r Receipt) (api.DeliveryAttempt, bool) {
 
 func (p *Publisher) transition(ctx context.Context, r Receipt, id uuid.UUID, action api.DeliveryUpdateAction, reply string) (api.DeliveryDecision, error) {
 	u := api.DeliveryUpdate{PartID: partID(r), Part: r.Part, Parts: r.Parts, Action: action}
+	if p.SingleReply && action == "claim" {
+		u.TextSHA256 = &r.Hash
+	}
 	if reply != "" {
 		u.ReplyID = &reply
 	}

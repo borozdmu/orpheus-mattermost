@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -48,6 +49,18 @@ func run(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	switch args[0] {
+	case "approve-counsel-route":
+		cfg, err := config.Load()
+		socket := os.Getenv("ORPHEUS_MM_ROUTE_SIGNER_SOCKET")
+		if len(args) != 1 || err != nil || !filepath.IsAbs(socket) {
+			return errors.New("route decision unavailable")
+		}
+		ctx, stop := context.WithTimeout(ctx, 60*time.Second)
+		defer stop()
+		if service.ApproveCounselRoute(ctx, cfg, os.Stdin, routeSigner(ctx, socket)) != nil {
+			return errors.New("route decision unavailable")
+		}
+		return nil
 	case "healthcheck":
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -68,7 +81,7 @@ func run(args []string) error {
 		cfg, err := config.Load()
 		if err == nil {
 			if len(cfg.Workflows) == 1 && cfg.Workflows[0].AgentID == "counsel" && cfg.Workflows[0].ID == "counsel-mattermost-participants" {
-				if _, err = fmt.Fprintln(os.Stdout, "Counsel transition v1."); err != nil {
+				if _, err = fmt.Fprintln(os.Stdout, "Counsel transition v1.\nCounsel reviewed answers v1."); err != nil {
 					return err
 				}
 			}

@@ -9,6 +9,7 @@ require (
 	github.com/orpheus-agents/orpheus v0.7.0
 	github.com/prometheus/client_golang v1.24.1
 	github.com/yuin/goldmark v1.8.6
+	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -32,4 +33,4 @@ require (
 
 tool golang.org/x/tools/cmd/deadcode
 
-replace github.com/orpheus-agents/orpheus => github.com/borozdmu/orpheus v0.6.2-0.20261228124955-62357471f574
+replace github.com/orpheus-agents/orpheus => github.com/borozdmu/orpheus v0.6.2-0.20261230091114-3a29c52d9498
