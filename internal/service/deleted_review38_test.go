@@ -150,16 +150,17 @@ func TestDeletedDuringReview38(t *testing.T) {
 					if len(second) != 1 || second[0].Status != "confirmed" || second[0].ReplyID == nil || *second[0].ReplyID != independentReply {
 						t.Fatal("missing independent receipt")
 					}
-					if revoked {
+					switch {
+					case revoked:
 						if m.calls != 1 || len(first) != 1 || first[0].Status != "failed" || first[0].Reason != "audience_revoked" || first[0].ReplyID != nil {
 							t.Fatal("revocation lost after removal or recovery")
 						}
-					} else if isolated {
+					case isolated:
 						// Single-reply verification must re-read the removed question.
 						if m.calls != 1 || len(first) != 0 || !j.Retry.AudienceWait {
 							t.Fatal("isolated answer released or lost")
 						}
-					} else if m.calls != 2 || len(first) != 1 || first[0].Status != "confirmed" || first[0].ReplyID == nil || *first[0].ReplyID == independentReply || *first[0].ReplyID != m.posts[len(m.posts)-1].ID {
+					case m.calls != 2 || len(first) != 1 || first[0].Status != "confirmed" || first[0].ReplyID == nil || *first[0].ReplyID == independentReply || *first[0].ReplyID != m.posts[len(m.posts)-1].ID:
 						t.Fatal("ordinary answer did not resume exactly once")
 					}
 				})

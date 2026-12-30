@@ -50,7 +50,7 @@ func TestCounselBeforeWrite(t *testing.T) {
 				return tc.cause
 			}
 			err := p.Publish(t.Context(), part)
-			if err == nil || mm.calls != 0 || len(j.actions) != checks || j.actions[len(j.actions)-1] != tc.want || AudienceRevoked(p.Attempts) != (tc.cause == ErrAudienceRevoked) {
+			if err == nil || mm.calls != 0 || len(j.actions) != checks || j.actions[len(j.actions)-1] != tc.want || AudienceRevoked(p.Attempts) != errors.Is(tc.cause, ErrAudienceRevoked) {
 				t.Fatalf("err=%v actions=%v sends=%d", err, j.actions, mm.calls)
 			}
 			if tc.late && (checks != 2 || j.actions[0] != "claim") {
