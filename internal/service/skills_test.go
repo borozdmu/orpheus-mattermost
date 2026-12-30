@@ -16,6 +16,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/sandbox"
@@ -112,8 +113,20 @@ func TestSkillBundleParticipantThread(t *testing.T) {
 					t.Fatalf("want %d attempts, got %d: %v", count, len(core.attempts), err)
 				}
 			}
+			e.Config.Workflows[0] = old
 			poll(old, 1)
 			s := &core.snapshot.Sessions[0]
+			// Finish delivery before switching the active route or changing readers.
+			finishBefore := func(next config.Workflow) {
+				t.Helper()
+				completeAccessRun(core)
+				p := &delivery.Publisher{MM: mm, Key: key, BotID: mm.bot, Posts: mm.posts}
+				before := mm.calls
+				if err := e.publish(t.Context(), p, *s, *s.Latest(), e.Config.Workflows[0]); err != nil || mm.calls != before+1 {
+					t.Fatalf("expected one completion notice, got %d: %v", mm.calls-before, err)
+				}
+				e.Config.Workflows[0] = next
+			}
 			s.SandboxTemplate = old.SandboxTemplate
 			s.ExternalKey = key.External()
 			unlisted := skillWorkflow(t, agent, "updated", strings.Repeat("b", 64), "unrelated", mm)
@@ -132,7 +145,7 @@ func TestSkillBundleParticipantThread(t *testing.T) {
 				file := fmt.Sprintf("%026d", 100+i)
 				appendAccessPost(mm, key, fmt.Sprintf("%026d", i+1), mm.audience[1], "@orpheus continue", int64(4000+3000*i), file)
 				poll(w, i+1) // Never refresh during a run.
-				completeAccessRun(core)
+				finishBefore(w)
 				previous := s.Latest().ID
 				poll(w, i+2)
 				got := core.submitted[i+1]
@@ -160,7 +173,7 @@ func TestSkillBundleParticipantThread(t *testing.T) {
 					t.Fatal("repeated transition")
 				}
 			}
-			completeAccessRun(core)
+			finishBefore(next)
 			mm.audience = append(mm.audience, strings.Repeat("n", 26))
 			appendAccessPost(mm, key, strings.Repeat("z", 26), mm.audience[1], "@orpheus new audience", 20000)
 			poll(next, 6)
@@ -184,6 +197,7 @@ func skillFollowUp(t *testing.T, agent string) (*Engine, *accessAPI, *accessSour
 	next := skillWorkflow(t, agent, "updated", strings.Repeat("b", 64), "original", mm)
 	e.SourceID = old.Mattermost.Source(e.Bot.ID)
 	key.Source = e.SourceID
+	e.Config.Workflows[0] = old
 	if err := e.Thread(t.Context(), old, key, mm.channel, true); err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +212,7 @@ func skillFollowUp(t *testing.T, agent string) (*Engine, *accessAPI, *accessSour
 	if err := e.Thread(t.Context(), old, key, mm.channel, true); err != nil {
 		t.Fatal(err)
 	}
+	e.Config.Workflows[0] = next
 	id := strings.Repeat("q", 26)
 	appendAccessPost(mm, key, id, mm.audience[1], "@orpheus continue", 4000, strings.Repeat("f", 26))
 	return e, core, mm, key, next

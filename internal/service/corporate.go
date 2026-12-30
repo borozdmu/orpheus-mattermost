@@ -227,7 +227,7 @@ func (e *Engine) confirmForThread(ctx context.Context, a agentcontract.Assignmen
 	}
 	readers, err := corporateReaders(*w, roster)
 	if err != nil {
-		return denied
+		return errors.Join(denied, err)
 	}
 	current.Readers = readers
 	descriptor, err := e.describeAudience(ctx, *w, key, roster)
@@ -242,9 +242,22 @@ func (e *Engine) confirmForThread(ctx context.Context, a agentcontract.Assignmen
 	}
 	current.Audience = descriptor
 	if current.Digest() != a.Digest() {
-		return denied
+		return errors.Join(denied, errObservedDenial)
 	}
 	return nil
+}
+
+func recheckParticipantOutput(w config.Workflow, key conversation.Key, anchor string) bool {
+	if reviewedQuestion(key, anchor) {
+		return true
+	}
+	if w.AgentID != "counsel" || w.Access == nil {
+		return false
+	}
+	// Use the configured recipient, even when Beta was absent at admission.
+	// The full signed roster must catch joins as well as departures.
+	return len(w.Access.BotRecipients) > 0 ||
+		w.ID == agentcontract.CounselWorkflow && w.Access.ServiceRecipient != ""
 }
 
 // Only the signed opt-in authorizes the new journal. A receipt never
@@ -258,9 +271,18 @@ func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key c
 		if err := e.checkReplyChannel(ctx, key, a); err != nil {
 			return err
 		}
-		if reviewedQuestion(key, env.Anchor) {
-			// Keep the accepted work. Only release to the same freshly confirmed readers.
-			return e.confirmCorporate(ctx, a)
+		if a.Agent == "finance" || recheckParticipantOutput(w, key, env.Anchor) {
+			// Only the verified original assignment can turn a negative
+			// observation into a permanent decision for this run.
+			protected := a.Agent == "counsel" || a.Agent == "finance"
+			if protected {
+				ctx = context.WithValue(ctx, acceptedRosterKey{}, env.AccessProof.AudienceSubjects)
+			}
+			err := e.confirmCorporate(ctx, a)
+			if protected && errors.Is(err, errObservedDenial) {
+				return delivery.ErrAudienceRevoked
+			}
+			return err
 		}
 		return nil
 	}

@@ -73,6 +73,12 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
+		if directoryRefusal(res, reqID) {
+			if reviewed && len(humans) > 1 {
+				return access, errors.Join(errReaderMismatch, errObservedDenial)
+			}
+			return access, errObservedDenial
+		}
 		trace.providerFailure(res.StatusCode)
 		return access, denied
 	}
@@ -114,7 +120,7 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 		}
 		value := strconv.FormatInt(uid, 10)
 		if prev, ok := subjects[id]; ok && string(prev) != value {
-			return access, denied
+			return access, errors.Join(denied, errObservedDenial)
 		}
 		subjects[id] = config.SubjectID(value)
 	}

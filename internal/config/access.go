@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -145,10 +146,21 @@ func (id *SubjectID) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func (a Access) Validate() error {
+	if len(a.BotRecipients) > 0 && a.ScopeContext["agent_id"] == "counsel" {
+		if a.ServiceRecipient == "" || len(a.BotRecipients) != 1 || a.IdentityProjection.BotOwnersField != "reader_bot_owners" || a.BotRecipients[0].ID == a.ServiceRecipient {
+			return errors.New("Counsel requires a distinct registered reader and service recipient")
+		}
+		bot := a.BotRecipients[0]
+		for _, raw := range []SubjectID{bot.BotID, bot.OwnerUserID} {
+			if n, err := strconv.ParseInt(string(raw), 10, 64); err != nil || n < 1 || strconv.FormatInt(n, 10) != string(raw) {
+				return errors.New("Counsel requires positive numeric bot and owner IDs")
+			}
+		}
+	}
 	if id := a.ServiceRecipient; id != "" {
 		_, mapped := a.IdentityProjection.Subjects[id]
 		if !a.participants || !a.ConnectorInput || !a.VerifyAccountCards || !a.LocalFiles || a.LocalPolicy() ||
-			!ValidID(id) || a.BotID == id || mapped || a.Peer != nil || len(a.BotRecipients) > 0 {
+			!ValidID(id) || a.BotID == id || mapped || a.Peer != nil || len(a.BotRecipients) > 0 && a.ScopeContext["agent_id"] != "counsel" {
 			return errors.New("service recipient requires separate verified participant input")
 		}
 	}

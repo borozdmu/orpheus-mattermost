@@ -253,6 +253,26 @@ func (e *Engine) confirmInputAudience(ctx context.Context, w config.Workflow, ke
 	return e.confirmAudience(ctx, w, key)
 }
 
+type acceptedRosterKey struct{}
+
+// Compare only a complete successful observation with the signed roster.
+// A malformed response is not evidence that a reader joined or left.
+func audienceChanged(accepted, observed []string) bool {
+	if len(accepted) == 0 || len(observed) == 0 {
+		return false
+	}
+	current := slices.Clone(observed)
+	slices.Sort(current)
+	for i, id := range current {
+		if !config.ValidID(id) || i > 0 && current[i-1] == id {
+			return false
+		}
+	}
+	frozen := slices.Clone(accepted)
+	slices.Sort(frozen)
+	return !slices.Equal(frozen, current)
+}
+
 // readAudience optionally retains public usernames from the same verified membership scan.
 func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conversation.Key, usernames map[string]string) ([]string, time.Time, error) {
 	if w.OrdinaryUse() {
@@ -296,6 +316,10 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		traceFrom(ctx).log("route", "failed", "roster_unavailable")
 		return nil, time.Time{}, err
 	}
+	accepted, checkingOutput := ctx.Value(acceptedRosterKey{}).([]string)
+	if checkingOutput && audienceChanged(accepted, audience) {
+		return nil, time.Time{}, errObservedDenial
+	}
 	if w.ParticipantRouting && ch.Type == "D" && len(audience) != 2 {
 		traceFrom(ctx).log("route", "failed", "direct_roster_mismatch")
 		return nil, time.Time{}, errors.New("unconfirmed participant channel")
@@ -327,6 +351,9 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		expectBot := w.Access.ReceiveOnly(id)
 		if user.ID != id || user.DeleteAt != 0 || user.IsBot != expectBot {
 			traceFrom(ctx).memberUnconfirmed(user.ID != id, user.DeleteAt != 0, expectBot)
+			if checkingOutput && user.ID == id {
+				return nil, time.Time{}, errors.Join(errReaderMismatch, errObservedDenial)
+			}
 			return nil, time.Time{}, errReaderMismatch
 		}
 		if _, wanted := usernames[id]; wanted && !user.IsBot {

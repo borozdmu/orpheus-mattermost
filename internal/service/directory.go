@@ -17,6 +17,27 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 )
 
+// This signal requires either a valid negative result or an authenticated
+// directory refusal correlated with this request. A bare 403 is insufficient.
+var errObservedDenial = errors.New("confirmed audience refusal")
+
+func directoryRefusal(response *http.Response, id string) bool {
+	if response.StatusCode != http.StatusForbidden {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	if err != nil || len(raw) > 4096 {
+		return false
+	}
+	fields, ok := exactFields(raw, "request_id", "ok", "error")
+	var got string
+	if !ok || string(fields["ok"]) != "false" || json.Unmarshal(fields["request_id"], &got) != nil || got != id {
+		return false
+	}
+	detail, ok := exactFields(fields["error"], "code")
+	return ok && string(detail["code"]) == `"agent_access_denied"`
+}
+
 // The transport observes the membership. The trusted account directory checks
 // the expected human mapping and agent grants without returning any card data.
 func confirmAccountCards(ctx context.Context, access *config.Access, roster []string) error {
@@ -105,6 +126,12 @@ func callDirectory(ctx context.Context, id, method string, params any) ([]byte, 
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
+		if (method == "external.confirm_audience" || method == "external.confirm_bot_audience") && directoryRefusal(response, id) {
+			if _, reviewed := ctx.(transition.Read); reviewed && method == "external.confirm_audience" {
+				return nil, errors.Join(errReaderMismatch, errObservedDenial)
+			}
+			return nil, errObservedDenial
+		}
 		request.providerFailure(response.StatusCode)
 		return nil, denied
 	}
@@ -138,9 +165,9 @@ func confirmDirectory(ctx context.Context, method string, params any) error {
 		request.log("provider", "denied", kind)
 		directoryEvent(trace, id, "decision", "deny")
 		if _, reviewed := ctx.(transition.Read); reviewed && method == "external.confirm_audience" {
-			return errReaderMismatch
+			return errors.Join(errReaderMismatch, errObservedDenial)
 		}
-		return denied
+		return errors.Join(denied, errObservedDenial)
 	}
 	request.log("provider", "allowed", kind)
 	directoryEvent(trace, id, "decision", "allow")

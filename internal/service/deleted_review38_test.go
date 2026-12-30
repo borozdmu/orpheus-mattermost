@@ -72,7 +72,13 @@ func TestDeletedDuringReview38(t *testing.T) {
 					if m.calls != 0 || len(a.attempts) != 1 {
 						t.Fatal("output released or execution repeated during review")
 					}
-					if !j.Retry.AudienceWait {
+					revoked := !isolated && fault == "roster"
+					if revoked {
+						ds := a.snapshot.Sessions[0].Runs[0].Deliveries
+						if j.Retry.AudienceWait || len(ds) != 1 || ds[0].Reason != "audience_revoked" || ds[0].Status != "failed" || ds[0].ReplyID != nil {
+							t.Fatal("confirmed change did not stop the original delivery")
+						}
+					} else if !j.Retry.AudienceWait {
 						t.Error("review wait not recognized")
 					}
 					if src.ID == k.Root {
@@ -127,6 +133,10 @@ func TestDeletedDuringReview38(t *testing.T) {
 					independentReply := m.posts[len(m.posts)-1].ID
 					m.audience = saved
 					t.Setenv("ORPHEUS_AUDIENCE_SECRET", oldKey)
+					if revoked {
+						// A settled revocation needs no timer. Simulate a fresh hint.
+						r.hint(k)
+					}
 					work()
 					for range 2 {
 						r.event(mattermost.Event{Post: src, Deleted: true})
@@ -140,7 +150,11 @@ func TestDeletedDuringReview38(t *testing.T) {
 					if len(second) != 1 || second[0].Status != "confirmed" || second[0].ReplyID == nil || *second[0].ReplyID != independentReply {
 						t.Fatal("missing independent receipt")
 					}
-					if isolated {
+					if revoked {
+						if m.calls != 1 || len(first) != 1 || first[0].Status != "failed" || first[0].Reason != "audience_revoked" || first[0].ReplyID != nil {
+							t.Fatal("revocation lost after removal or recovery")
+						}
+					} else if isolated {
 						// Single-reply verification must re-read the removed question.
 						if m.calls != 1 || len(first) != 0 || !j.Retry.AudienceWait {
 							t.Fatal("isolated answer released or lost")

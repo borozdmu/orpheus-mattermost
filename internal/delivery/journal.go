@@ -18,9 +18,11 @@ type Journal interface {
 }
 
 var (
-	ErrUnconfirmed = errors.New("native delivery not confirmed")
-	ErrRejected    = errors.New("native delivery refused")
-	ErrBinding     = errors.New("unverified original delivery route")
+	ErrAudienceRevoked  = errors.New("audience authorization revoked")
+	ErrCheckUnavailable = errors.New("fresh audience check unavailable")
+	ErrUnconfirmed      = errors.New("native delivery not confirmed")
+	ErrRejected         = errors.New("native delivery refused")
+	ErrBinding          = errors.New("unverified original delivery route")
 )
 
 func partID(r Receipt) string {
@@ -106,6 +108,31 @@ func (p *Publisher) reconcileReceipt(ctx context.Context, r Receipt, reply strin
 	}
 	return err
 }
+
+// AudienceRevoked is scoped to the delivery records of one accepted run.
+func AudienceRevoked(attempts []api.DeliveryAttempt) bool {
+	return slices.ContainsFunc(attempts, func(a api.DeliveryAttempt) bool {
+		return a.Status == "failed" && a.Reason == api.DeliveryAttemptReasonAudienceRevoked
+	})
+}
+
+// RevokeExport records a pre-upload refusal for this run, even if the
+// manifest has no text part. It never creates a post or a claim.
+func (p *Publisher) RevokeExport(ctx context.Context, sid, rid string) error {
+	return p.revoke(ctx, Receipt{Source: p.Key.Source, Workflow: p.Key.Workflow, SessionID: sid, RunID: rid, MessageID: "attachment_export", Parts: 1})
+}
+
+func (p *Publisher) revoke(ctx context.Context, r Receipt) error {
+	if p.Journal == nil {
+		return ErrUnconfirmed
+	}
+	d, err := p.transition(ctx, r, uuid.New(), api.DeliveryUpdateActionAudienceRevoked, "")
+	if err != nil || d.Attempt.Status != "failed" || d.Attempt.Reason != "audience_revoked" {
+		return ErrUnconfirmed
+	}
+	return ErrRejected
+}
+
 func (p *Publisher) preflightFailure(ctx context.Context, r Receipt, cause error) error {
 	if p.Journal == nil {
 		return cause
@@ -247,7 +274,7 @@ func (p *Publisher) CheckLocalExport(sid, rid, mid string) (bool, error) {
 	}
 	switch attempt.Status {
 	case "failed":
-		if attempt.Reason == "send_rejected" {
+		if attempt.Reason == "send_rejected" || attempt.Reason == "audience_revoked" {
 			return false, ErrRejected
 		}
 		return false, nil

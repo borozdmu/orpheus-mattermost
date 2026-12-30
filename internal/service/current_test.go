@@ -344,13 +344,13 @@ func TestCurrentPair(t *testing.T) {
 							t.Fatal("unexpected output state")
 						}
 						if mode == "during_claim" {
-							if checks != 2 || pub.Attempts[0].Reason != "send_rejected" {
+							if checks != 2 || pub.Attempts[0].Reason != "audience_revoked" {
 								t.Fatal("changed roster after claim")
 							}
 							if !errors.Is(pub.PublishOnce(ctx, part), delivery.ErrRejected) || checks != 2 {
 								t.Fatal("repeated rejected delivery")
 							}
-						} else if checks != 1 || pub.Attempts[0].Reason != "pre_send_check" {
+						} else if checks != 1 || pub.Attempts[0].Reason != "audience_revoked" {
 							t.Fatal("missing preflight refusal")
 						}
 						return
@@ -375,8 +375,8 @@ func TestCurrentPair(t *testing.T) {
 					}
 					err = e.participantOutput(ctx, *w, key, env)
 					if mode == "unrelated" {
-						if err != nil {
-							t.Fatal("unrelated contract changed")
+						if !errors.Is(err, delivery.ErrAudienceRevoked) {
+							t.Fatal("roster change must also block other Counsel replies")
 						}
 						return
 					}

@@ -481,6 +481,9 @@ func (c *Config) validate() error {
 			return errors.New("local before-run Python requires local services and at most 64 KiB without NUL")
 		}
 		if a := w.Access; a != nil {
+			if a.ServiceRecipient != "" && len(a.BotRecipients) > 0 && (w.ID != agentcontract.CounselWorkflow || w.AgentID != "counsel") {
+				return errors.New("mixed service and registered readers require the Counsel participant workflow")
+			}
 			if slices.ContainsFunc(w.TriggerBotIDs, a.ReceiveOnly) {
 				return errors.New("protected receive-only recipient cannot trigger runs")
 			}

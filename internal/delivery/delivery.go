@@ -268,7 +268,7 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 		case "sending", "uncertain":
 			return ErrUnconfirmed
 		case "failed":
-			if prior.Reason == "send_rejected" {
+			if prior.Reason == "send_rejected" || prior.Reason == "audience_revoked" {
 				return ErrRejected
 			}
 		}
@@ -325,6 +325,9 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	key := partID(part.Receipt)
 	if p.BeforeCreate != nil {
 		if err := p.BeforeCreate(ctx); err != nil {
+			if errors.Is(err, ErrAudienceRevoked) {
+				return p.revoke(ctx, part.Receipt)
+			}
 			return err
 		}
 	}
@@ -340,9 +343,20 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	if p.Journal != nil && p.BeforeCreate != nil {
 		if err := p.BeforeCreate(ctx); err != nil {
 			id := claim.Attempt.AttemptID
-			d, recordErr := p.transition(ctx, part.Receipt, id, api.DeliveryUpdateActionSendRejected, "")
-			if recordErr != nil || d.Attempt.AttemptID != id || d.Attempt.Status != "failed" || d.Attempt.Reason != "send_rejected" {
+			action := api.DeliveryUpdateActionSendRejected
+			switch {
+			case errors.Is(err, ErrAudienceRevoked):
+				action = api.DeliveryUpdateActionAudienceRevoked
+			case errors.Is(err, ErrCheckUnavailable):
+				// Only this code path knows Create has never been called.
+				action = api.DeliveryUpdateActionSendNotStarted
+			}
+			d, recordErr := p.transition(ctx, part.Receipt, id, action, "")
+			if recordErr != nil || d.Attempt.AttemptID != id || d.Attempt.Status != "failed" || string(d.Attempt.Reason) != string(action) {
 				return ErrUnconfirmed
+			}
+			if action == api.DeliveryUpdateActionAudienceRevoked {
+				return ErrRejected
 			}
 			return err
 		}

@@ -194,6 +194,7 @@ func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *
 	if update {
 		initial.EffectiveRevision = "1:95d81b68bf2e376d9c373c72c6eec622f9cc14d6515281aafe01b60ce9fc554a"
 	}
+	e.Config.Workflows[0] = initial
 	if err := e.Thread(t.Context(), initial, key, mm.channel, true); err != nil {
 		t.Fatal(err)
 	}
@@ -208,13 +209,15 @@ func participantFollowUpFor(t *testing.T, update bool, agent string) (*Engine, *
 	s.Services = slices.Clone(a.attempts[0].Workflow.Services)
 	r := &s.Runs[0]
 	r.FinalMessageID = "answer"
-	s.Messages = append(s.Messages, conversation.Message{ID: r.FinalMessageID, Role: "assistant", Kind: "answer", RunID: r.ID, Position: len(s.Messages)})
-	raw, err := json.Marshal(delivery.Receipt{Schema: 1, Source: key.Source, Workflow: key.Workflow, SessionID: s.ID, RunID: r.ID, MessageID: r.FinalMessageID})
+	const answer = "Private prior answer"
+	s.Messages = append(s.Messages, conversation.Message{ID: r.FinalMessageID, Role: "assistant", Kind: "answer", RunID: r.ID, Position: len(s.Messages), Text: answer})
+	raw, err := json.Marshal(delivery.Parts(key, s.ID, r.ID, r.FinalMessageID, answer, a.submitted[0].Envelope.Render, nil)[0].Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	appendAccessPost(mm, key, strings.Repeat("x", 26), mm.audience[1], "side comment", 1500, strings.Repeat("y", 26))
-	mm.posts = append(mm.posts, mattermost.Post{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbb", UserID: e.Bot.ID, ChannelID: key.Channel, RootID: key.Root, Message: "Private prior answer", CreateAt: 2000, Props: map[string]json.RawMessage{delivery.Property: raw}})
+	mm.posts = append(mm.posts, mattermost.Post{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbb", UserID: e.Bot.ID, ChannelID: key.Channel, RootID: key.Root, Message: answer, CreateAt: 2000, Props: map[string]json.RawMessage{delivery.Property: raw}})
+	e.Config.Workflows[0] = w
 	const followUp = "ssssssssssssssssssssssssss"
 	appendAccessPost(mm, key, followUp, mm.audience[1], "add the formulas", 4000, currentFile)
 	return e, a, mm, key, w
