@@ -644,13 +644,33 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		env = map[string]string{}
 		envFrom = []string{}
 	}
+	var reply *agentcontract.MattermostReply
 	if e.Report == nil && access != nil && access.Assignment != nil {
 		var candidate struct {
-			ReportJob *agentcontract.ReportJob `json:"report_job"`
+			Reply     *agentcontract.MattermostReply `json:"mattermost_reply"`
+			ReportJob *agentcontract.ReportJob       `json:"report_job"`
 		}
 		if err := json.Unmarshal(*access.Assignment, &candidate); err != nil || candidate.ReportJob != nil {
 			return conversation.Accepted{}, errors.New("unexpected report authority on ordinary input")
 		}
+		reply = candidate.Reply
+	}
+	if e.SingleReply || reply != nil {
+		if !e.SingleReply || reply == nil || !w.ParticipantRouting || localPolicy || w.ID != agentcontract.CounselWorkflow ||
+			w.AgentID != "counsel" || e.Workflow != w.ID || sessionID != "" || runID != "" || predecessor != "" || e.FileScripts != nil || e.SessionRefusal != nil ||
+			e.Report != nil || e.ContextStart != nil || e.AccessProof != nil || e.ModelProfile != nil || len(e.Request.Files)+len(e.InputSubjects)+len(e.ContextIDs) != 0 ||
+			len(input) != 1 || e.Kind != "initial" || e.Channel != reply.OriginChat || e.Root != reply.OriginThread || e.Anchor != reply.OriginMessage ||
+			!slices.Equal(e.TriggerIDs, []string{e.Anchor}) || reply.Mode == "author_dm" && !slices.Contains(w.Services, "kord") {
+			return conversation.Accepted{}, errors.New("invalid single reply session")
+		}
+		a, err := agentcontract.Decode(*access.Assignment)
+		if err != nil || a.Verify(os.Getenv("ORPHEUS_AUDIENCE_SECRET"), time.Now()) != nil ||
+			a.Delivery.Source != e.Source || access.InvocationID != a.InvocationID || a.InvocationID != e.Key().Invocation(e.Anchor) ||
+			a.Author.ID != access.Subject.ID || a.Author.Namespace != access.Subject.Namespace || a.Text != input[0].Text ||
+			!a.Confirmation.ObservedAt.Equal(access.ContextObservedAt) {
+			return conversation.Accepted{}, errors.New("unconfirmed single reply assignment")
+		}
+		env, envFrom = map[string]string{}, []string{}
 	}
 	var methodCard reportjob.Card
 	var methodAssignment agentcontract.Assignment
@@ -754,6 +774,14 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 		if e.Report != nil {
 			sessionBody.AllowMultipleRuns = new(false)
 		}
+		if reply != nil {
+			services := []string{}
+			if reply.Mode == "author_dm" {
+				services = []string{"kord"}
+			}
+			sessionBody.AllowMultipleRuns = new(false)
+			sessionBody.Configuration = api.ConfigurationInput{Agent: api.AgentInput{Profile: w.Profile}, Sandbox: api.SandboxInput{Template: w.SandboxTemplate, Services: &services, Env: &env, EnvFrom: &envFrom}, Limits: conf.Limits}
+		}
 		request = sessionBody
 		key = e.Key().Operation(e.Anchor, "session", e.Key().External(), predecessor)
 	}
@@ -782,7 +810,7 @@ func (c *Client) Submit(ctx context.Context, w config.Workflow, e conversation.E
 				return conversation.Accepted{}, err
 			}
 		}
-		if a.ContinuousRun {
+		if a.ContinuousRun || a.MattermostReply != nil {
 			editors = append(editors, func(_ context.Context, req *http.Request) error {
 				return agentcontract.SignAssignmentRequest(req, os.Getenv("ORPHEUS_AUDIENCE_SECRET"))
 			})

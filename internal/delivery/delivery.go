@@ -54,6 +54,10 @@ type Source interface {
 	File(context.Context, string) (mattermost.FileInfo, error)
 }
 type Publisher struct {
+	// SingleReply requires Core approval of this exact one-part answer.
+	SingleReply bool
+	// DirectRoot binds a single new top-level post to a verified D channel.
+	DirectRoot      bool
 	Journal         Journal
 	Attempts        []api.DeliveryAttempt
 	MM              Source
@@ -75,7 +79,11 @@ func (p *Publisher) Refresh(ctx context.Context) error {
 }
 func (p *Publisher) receipt(post mattermost.Post) (Receipt, bool) {
 	var r Receipt
-	if post.UserID != p.BotID || post.ChannelID != p.Key.Channel || post.Root() != p.Key.Root || post.DeleteAt != 0 {
+	sameRoot := post.Root() == p.Key.Root
+	if p.DirectRoot {
+		sameRoot = p.Key.Root == "" && post.RootID == "" && post.ID != ""
+	}
+	if post.UserID != p.BotID || post.ChannelID != p.Key.Channel || !sameRoot || post.DeleteAt != 0 {
 		return r, false
 	}
 	if json.Unmarshal(post.Props[Property], &r) != nil || r.Schema != 1 || r.Source != p.Key.Source || r.Workflow != p.Key.Workflow {
@@ -226,6 +234,10 @@ func (p *Publisher) Publish(ctx context.Context, part Part) error {
 func (p *Publisher) PublishOnce(ctx context.Context, part Part) error { return p.publishOne(ctx, part) }
 
 func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
+	if p.SingleReply && (p.Journal == nil || p.BeforeCreate == nil || part.Receipt.Parts != 1 || part.Receipt.Part != 0 || len(part.Receipt.Attachments) > 0 || part.Text == "" || part.Receipt.Hash != attachments.Hash([]byte(part.Text))) {
+		return ErrBinding
+	}
+
 	post, r, found, e := p.find(part)
 	if e != nil {
 		return p.preflightFailure(ctx, part.Receipt, e)

@@ -81,6 +81,7 @@ type VoiceTranscriber interface {
 }
 
 type Engine struct {
+	readerClaims     sync.Map
 	logger           *slog.Logger
 	submittingReport *pending
 	currentReport    acceptedReport
@@ -89,6 +90,7 @@ type Engine struct {
 	corporateMu      sync.RWMutex
 	corporateConfig  *config.Config
 	Voice            VoiceTranscriber
+	Replies          *ReplyAuthority
 
 	Config       config.Config
 	MM           MM
@@ -275,6 +277,10 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	}
 	if w.Access != nil {
 		defer func() {
+			if errors.Is(result, errReviewPending) {
+				result = errReviewPending
+				return
+			}
 			if errors.Is(result, errWithholdOutput) || errors.Is(result, delivery.ErrBinding) {
 				result = nil
 				return
@@ -295,7 +301,15 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		}()
 		p.BeforeCreate = func(ctx context.Context) error {
 			if w.ParticipantRouting {
-				return e.participantOutput(ctx, w, p.Key, env)
+				err := e.participantOutput(ctx, w, p.Key, env)
+				if err != nil && r.Status == "completed" && reviewedQuestion(p.Key, env.Anchor) {
+					if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok && (mm.Status == 429 || mm.RetryAfter > 0) {
+						return err
+					}
+					// Preserve the journal reason while holding only this result.
+					return errors.Join(errReviewPending, err)
+				}
+				return err
 			}
 			if err := validateProtectedContext(env, w); err != nil {
 				// A later workflow revision cannot authorize a missing post from a
@@ -689,6 +703,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
+	// Separate single-answer sessions before the ordinary continuation,
+	// publication and history paths. Their external key still owns the question.
+	var replies []conversation.Session
+	if inScope && key.Workflow == agentcontract.CounselWorkflow {
+		snapshot.Sessions, replies = splitReaderSessions(snapshot.Sessions)
+	}
 	archivedReport, err := e.resumeReportClose(ctx, w, key, snapshot)
 	if err != nil {
 		return err
@@ -736,10 +756,26 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if mattermost.Status(err) == 403 {
 			reason = "thread_read_denied"
 		}
-		traceFrom(ctx).log("route", "failed", reason)
+		trace := traceFrom(ctx)
+		if d := trace.deleted; d != nil {
+			d.readFailed = true
+			trace.ids = append(trace.ids, d.ids...)
+		}
+		trace.log("route", "failed", reason)
 		if run != nil && (mattermost.Status(err) == 403 || mattermost.Status(err) == 404) {
+			cancel := e.traceCancel(trace.deleted, key, *current, *run)
+			cancel.log("run", "waiting", "cancel_requested")
 			cancelErr := e.API.Cancel(ctx, current.ID, run.ID)
-			if cancelErr != nil && orpheus.Code(cancelErr) != "run_not_cancellable" {
+			switch {
+			case cancelErr == nil:
+				cancel.log("run", "seen", "cancel_acknowledged")
+			case orpheus.Code(cancelErr) == "run_not_cancellable":
+				if trace.deleted != nil {
+					trace.deleted.cancel = nil
+				}
+				cancel.log("run", "skipped", "run_not_cancellable")
+			default:
+				cancel.log("run", "uncertain", "cancel_unconfirmed")
 				return cancelErr
 			}
 		}
@@ -751,9 +787,46 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	postCount := len(p.Posts)
+	singleAccepted := map[string]bool{}
+	// Detect conflicting ordinary and isolated acceptances before any release.
+	type heldResult struct {
+		env  conversation.Envelope
+		task agentcontract.Assignment
+	}
+	claimed := make([]heldResult, len(replies))
+	if len(replies) > 0 {
+		ordinary, _ := snapshot.Known()
+		for i, session := range replies {
+			env, task, err := readerInput(key, session)
+			if err != nil || singleAccepted[env.Anchor] || ordinary[env.Anchor] {
+				return delivery.ErrBinding
+			}
+			singleAccepted[env.Anchor] = true
+			claimed[i] = heldResult{env, task}
+		}
+	}
+	var replyWait error
+	for i, session := range replies {
+		env, task := claimed[i].env, claimed[i].task
+		if err = e.finishReader(ctx, w, p, session, env, task); err != nil {
+			traceFrom(ctx).log("route", "waiting", "reply_unconfirmed")
+			// An uncertain write takes priority over an outstanding review.
+			if err != errReviewPending {
+				replyWait = delivery.ErrUnconfirmed
+			} else if replyWait == nil {
+				replyWait = errReviewPending
+			}
+		}
+	}
 	for _, s := range snapshot.Sessions {
 		for _, r := range s.Runs {
 			if err = e.publish(ctx, p, s, r, w); err != nil {
+				if err == errReviewPending {
+					if replyWait == nil {
+						replyWait = err
+					}
+					continue
+				}
 				// Stop the dependent parts of this run. An unrelated answer or a
 				// new explicit request in the same thread must still make progress.
 				if errors.Is(err, delivery.ErrUnconfirmed) || errors.Is(err, delivery.ErrRejected) {
@@ -762,6 +835,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				return err
 			}
 		}
+	}
+	if replyWait != nil {
+		defer func() {
+			if result == nil {
+				result = replyWait
+			}
+		}()
 	}
 	refresh := len(p.Posts) != postCount
 	now := time.Now()
@@ -987,7 +1067,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
-		return rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
+		return singleAccepted[post.ID] || rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
 			len(refused) != 0 && refused[conversation.PostVersion(post)]
 	})
 	posts, waitingModels, err := e.modelCommands(ctx, w, channel, p, posts)
@@ -1252,6 +1332,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				// Do not turn a recoverable participant mismatch into a public
 				// rejection receipt. No submission exists for this reservation.
 				if participantGroup(w, channel) {
+					if policy := e.Replies; policy != nil && w.ID == agentcontract.CounselWorkflow && w.AgentID == "counsel" && errors.Is(err, errReaderMismatch) {
+						return e.startReader(ctx, w, key, frozen, policy)
+					}
 					return waitingAudience{err}
 				}
 				// An older, unaccepted mention can own the first batch in this thread.
@@ -1345,6 +1428,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}
 		if err := corporateAssignment(&frozen); err != nil {
+			if participantGroup(w, channel) && reviewedQuestion(key, env.Anchor) && frozen.Envelope.Report == nil {
+				// Signing failed before the first submission. Release the slot,
+				// leaving the original available for a fresh audience check.
+				return waitingAudience{err}
+			}
 			return err
 		}
 	}
@@ -1502,7 +1590,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		if proof == nil {
 			return errors.New("missing tool proof")
 		}
-		roster, _, observeErr := e.confirmAudience(ctx, p.Workflow, key)
+		roster, _, observeErr := e.confirmInputAudience(ctx, p.Workflow, key, p.Envelope.Anchor)
 		if observeErr != nil {
 			return observeErr
 		}

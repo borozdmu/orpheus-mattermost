@@ -63,6 +63,18 @@ func audienceConfirmationHandler(logger *slog.Logger, confirm, reportStage func(
 		}
 		return nil
 	})
+	// Delivery has a distinct authenticated request and response. The
+	// regular guard must continue to enforce freshness for new admission.
+	handler = agentcontract.MattermostReplyDeliveryHandler(func() string { return os.Getenv("ORPHEUS_AUDIENCE_SECRET") }, func(ctx context.Context, a agentcontract.Assignment, b agentcontract.ReplyDelivery) error {
+		if confirm == nil || a.MattermostReply == nil {
+			return errReplyUnconfirmed
+		}
+		err := confirm(context.WithValue(ctx, replyDeliveryKey{}, b), a)
+		if event, ok := ctx.Value(confirmationLogKey{}).(*confirmationLog); ok {
+			event.reason = audienceCheckResult(err)
+		}
+		return err
+	}, handler)
 	return withDirectoryProbe(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(r.Context(), audienceReadBudget)

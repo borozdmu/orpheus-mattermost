@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 )
 
 // resolveLiveHumans fills only missing identities for the current observation.
@@ -55,6 +56,7 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 	if err != nil {
 		return access, denied
 	}
+	_, reviewed := ctx.(transition.Read)
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, addr, bytes.NewReader(body))
@@ -86,7 +88,19 @@ func resolveLiveHumans(ctx context.Context, access config.Access, roster []strin
 		Result    map[string]int64 `json:"result"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 65537))
-	if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &response) != nil || !response.OK || response.RequestID != reqID || len(response.Result) != len(humans) {
+	if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &response) != nil || !response.OK || response.RequestID != reqID {
+		return access, denied
+	}
+	// Provider returns a correlated null for an unresolved group. No partial
+	// account set is usable. Only a separate, independently reviewed reply
+	// can be considered, never the ordinary assignment.
+	if reviewed && len(humans) > 1 && response.Result == nil {
+		if fields, ok := exactFields(raw, "request_id", "ok", "result"); ok && string(fields["result"]) == "null" {
+			valid = true
+			return access, errReaderMismatch
+		}
+	}
+	if len(response.Result) != len(humans) {
 		return access, denied
 	}
 	subjects := maps.Clone(access.IdentityProjection.Subjects)

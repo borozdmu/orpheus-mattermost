@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -195,9 +196,30 @@ func (c *Client) json(ctx context.Context, method, path string, input, output an
 	return nil
 }
 func (c *Client) Me(ctx context.Context) (User, error) { return c.User(ctx, "me") }
+
+// ErrMemberStatus never confirms a profile, including when a required field is absent.
+var ErrMemberStatus = errors.New("unconfirmed member status")
+
 func (c *Client) User(ctx context.Context, id string) (User, error) {
+	path := "/users/" + url.PathEscape(id)
+	if _, strict := ctx.(transition.Read); strict {
+		// A missing, null or duplicated deletion marker cannot confirm an active member.
+		var raw json.RawMessage
+		if err := c.json(ctx, "GET", path, nil, &raw); err != nil {
+			return User{}, err
+		}
+		var row struct {
+			User
+			Deleted *int64 `json:"delete_at"`
+		}
+		if jsonv2.Unmarshal(raw, &row) != nil || row.Deleted == nil {
+			return User{}, ErrMemberStatus
+		}
+		row.User.DeleteAt = *row.Deleted
+		return row.User, nil
+	}
 	var v User
-	err := c.json(ctx, "GET", "/users/"+url.PathEscape(id), nil, &v)
+	err := c.json(ctx, "GET", path, nil, &v)
 	return v, err
 }
 

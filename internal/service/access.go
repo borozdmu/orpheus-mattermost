@@ -11,6 +11,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 
 	"github.com/orpheus-agents/orpheus/agentcontract"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -245,6 +246,13 @@ func (e *Engine) confirmAudience(ctx context.Context, w config.Workflow, key con
 	return e.readAudience(ctx, w, key, nil)
 }
 
+func (e *Engine) confirmInputAudience(ctx context.Context, w config.Workflow, key conversation.Key, anchor string) ([]string, time.Time, error) {
+	if reviewedQuestion(key, anchor) {
+		ctx = transition.Read{Context: ctx, Channel: key.Channel, Root: key.Root}
+	}
+	return e.confirmAudience(ctx, w, key)
+}
+
 // readAudience optionally retains public usernames from the same verified membership scan.
 func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conversation.Key, usernames map[string]string) ([]string, time.Time, error) {
 	if w.OrdinaryUse() {
@@ -296,20 +304,30 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 		traceFrom(ctx).log("route", "failed", "bot_missing")
 		return nil, time.Time{}, errors.New("bot missing from audience")
 	}
+	// Missing status must not silently admit a participant thread. Only the
+	// reviewed pair can request independent routing on this new failure.
+	memberCtx := ctx
+	_, reviewed := ctx.(transition.Read)
+	if !reviewed && w.AgentID == "counsel" && w.ID == agentcontract.CounselWorkflow && key.Root != "" && (ch.Type == "P" || ch.Type == "G") {
+		memberCtx = transition.Read{Context: ctx, Channel: key.Channel, Root: key.Root}
+	}
 	// Confirm every recipient other than the authenticated execution bot.
 	for _, id := range audience {
 		if id == e.Bot.ID {
 			continue
 		}
-		user, err := e.MM.User(ctx, id)
+		user, err := e.MM.User(memberCtx, id)
 		if err != nil {
 			traceFrom(ctx).log("route", "failed", "member_read_failed")
+			if reviewed && errors.Is(err, mattermost.ErrMemberStatus) {
+				return nil, time.Time{}, errReaderMismatch
+			}
 			return nil, time.Time{}, err
 		}
 		expectBot := w.Access.ReceiveOnly(id)
 		if user.ID != id || user.DeleteAt != 0 || user.IsBot != expectBot {
 			traceFrom(ctx).memberUnconfirmed(user.ID != id, user.DeleteAt != 0, expectBot)
-			return nil, time.Time{}, errors.New("unconfirmed audience identity")
+			return nil, time.Time{}, errReaderMismatch
 		}
 		if _, wanted := usernames[id]; wanted && !user.IsBot {
 			usernames[id] = user.Username
@@ -335,7 +353,7 @@ func (e *Engine) readAudience(ctx context.Context, w config.Workflow, key conver
 // Admission is called after the coordinator reserves a run slot. The result is
 // frozen in the existing pending input, then in the core's accepted metadata.
 func (e *Engine) admission(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope, posts []mattermost.Post) (*api.AccessContext, *conversation.AccessProof, error) {
-	audience, observed, err := e.confirmAudience(ctx, w, key)
+	audience, observed, err := e.confirmInputAudience(ctx, w, key, env.Anchor)
 	if err != nil {
 		return nil, nil, err
 	}

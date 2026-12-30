@@ -44,7 +44,7 @@ func (m *Manager) Init(ctx context.Context) error {
 			return err
 		}
 		mm := mattermost.New(endpoint.BaseURL, token, cfg.HTTPTimeout.Value())
-		engine := &Engine{Config: cfg, MM: mm, API: m.API, logger: m.Logger}
+		engine := &Engine{Config: cfg, MM: mm, API: m.API, logger: m.Logger, Replies: loadReplyAuthority()}
 		if cfg.Transcription.URL != "" {
 			raw, err := os.ReadFile(os.Getenv("TRANSCRIPTION_API_KEY_FILE"))
 			if err != nil || len(raw) > 4096 {

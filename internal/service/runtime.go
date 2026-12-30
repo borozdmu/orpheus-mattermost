@@ -29,6 +29,8 @@ type retry struct {
 	AudienceWait   bool // A fresh mention need not wait for an older admission retry.
 }
 type scheduled struct {
+	deletedIDs                   []string
+	cancellation                 *cancelTrace
 	traceIDs                     []string
 	Cancel                       context.CancelFunc
 	Workflow                     config.Workflow
@@ -165,6 +167,9 @@ func (r *Runtime) event(event mattermost.Event) {
 	if r.enqueue(key, *w) {
 		j := r.jobs[key]
 		j.note(p.ID)
+		if event.Deleted && !slices.Contains(j.deletedIDs, p.ID) {
+			j.deletedIDs = append(j.deletedIDs, p.ID)
+		}
 		if j.Retry.AudienceWait && !j.Retry.Permanent && !event.Deleted &&
 			candidateSkip(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) == "" &&
 			conversation.AddressesBot(p.Message, *w, r.Engine.Bot.Username) {
@@ -454,6 +459,8 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	j0 := r.jobs[key]
 	trace := r.Engine.trace(key, j0.traceIDs...)
 	j0.traceIDs = nil
+	deleted, pending := j0.deletedIDs, j0.cancellation
+	j0.deletedIDs = nil
 	prior := j0.Retry
 	observeOnly := r.unknown[key] && !prior.SnapshotFailed && time.Now().Before(prior.At)
 	r.mu.Unlock()
@@ -464,13 +471,28 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	}
 	if err == nil {
 		r.observe(watchCtx, wg, key, snapshot)
+		if pending != nil && pending.observe(trace, snapshot) {
+			pending = nil
+		}
 		if !prior.Permanent && !observeOnly {
-			if len(trace.ids) > 0 {
+			if len(trace.ids) > 0 || len(deleted) > 0 {
 				known, _ := snapshot.Known()
 				trace.ids = slices.DeleteFunc(trace.ids, func(id string) bool { return known[id] })
+				deleted = slices.DeleteFunc(deleted, func(id string) bool { return !known[id] || pending != nil && slices.Contains(pending.ids, id) })
+				if len(deleted) > 0 {
+					trace.deleted = &deletionTrace{ids: deleted}
+				}
 			}
 			err = r.Engine.reconcile(trace.bind(ctx), w, key, ch, inScope, snapshot)
-
+			if d := trace.deleted; d != nil && d.readFailed {
+				trace.ids = append(trace.ids, d.ids...)
+				if d.cancel != nil {
+					if pending != nil && pending.session == d.cancel.session && pending.run == d.cancel.run {
+						d.cancel.ids = append(d.cancel.ids, pending.ids...)
+					}
+					pending = d.cancel
+				}
+			}
 		}
 	}
 	r.cycleNanos.Add(int64(time.Since(started)))
@@ -478,6 +500,14 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	j := r.jobs[key]
+	j.cancellation = pending
+	if snapshotFailed || observeOnly {
+		for _, id := range deleted {
+			if !slices.Contains(j.deletedIDs, id) {
+				j.deletedIDs = append(j.deletedIDs, id)
+			}
+		}
+	}
 	j.Working = false
 	j.Cancel = nil
 	r.running--
@@ -491,12 +521,16 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		r.wakeCapacityWaiters()
 	}
 	switch {
+	case err == errReviewPending && (j.Dirty || r.active[key] > 0):
+		// Keep watching the saved answer, without delaying another request
+		// or releasing its reservation. Idle reviews retain their backoff.
+		j.Retry = retry{Permanent: j.Retry.Permanent}
 	case err != nil && ctx.Err() == nil:
 		r.failures.Add(1)
 		r.Logger.Error("thread reconciliation failed", "workflow", key.Workflow, "channel", key.Channel, "root", key.Root, "class", errorClass(err))
 		j.Retry.Failures++
 		j.Retry.SnapshotFailed = snapshotFailed
-		j.Retry.AudienceWait = waiting
+		j.Retry.AudienceWait = waiting || err == errReviewPending
 		delay := min(5*time.Minute, time.Second*time.Duration(1<<min(j.Retry.Failures, 8)))
 		delay += time.Duration(rand.Int64N(int64(delay/2) + 1))
 		if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok {

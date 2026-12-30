@@ -232,16 +232,33 @@ func aliases(q request) (pairScope, bool) {
 			!config.ValidID(p.Bot) || !config.ValidID(p.Root) || !config.ValidID(p.ID) {
 			return pairScope{}, false
 		}
-		for j, id := range []string{"", p.Root, p.ID} {
-			pre := []string{"counsel.mm", p.Channel}
-			if id != "" {
-				pre = append(pre, id)
-			}
-			b, _ := json.Marshal(pre)
-			scope[i][j] = sum([]byte(strings.ReplaceAll(string(b), ",", ", ")))[:16]
-		}
+		scope[i] = originAlias(p)
 	}
 	return scope, true
+}
+
+func originAlias(p reference) (row [3]string) {
+	for j, id := range []string{"", p.Root, p.ID} {
+		pre := []string{"counsel.mm", p.Channel}
+		if id != "" {
+			pre = append(pre, id)
+		}
+		b, _ := json.Marshal(pre)
+		row[j] = sum([]byte(strings.ReplaceAll(string(b), ",", ", ")))[:16]
+	}
+	return row
+}
+
+// SHA-256 of each anonymous row already bound together by startupPin.
+// These select extra checks only, never permission to run or deliver.
+var reviewedOrigins = [2]string{"02f232ac17184ba48d1f2b15fcbbdd89159ec88fbbd4de9ff644d77373e59c31", "9ac0edde3b1e81c5418fd4181c0ba8ea594b0b22ff0e375bf611d2bb1587b32b"}
+
+func reviewedQuestion(key conversation.Key, message string) bool {
+	if key.Workflow != "counsel-mattermost-participants" {
+		return false
+	}
+	raw, _ := json.Marshal(originAlias(reference{Channel: key.Channel, Root: key.Root, ID: message}))
+	return slices.Contains(reviewedOrigins[:], sum(raw))
 }
 
 // This transition build is restricted to the two approved anonymous references.
