@@ -97,8 +97,16 @@ func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	case r.URL.Host == "mm.invalid":
 		o.mm++
-		if o.mode == "changed" && o.core == 10 && r.URL.Path == "/api/v4/users/me" {
-			s.posts[2].Message = "@counsel replaced"
+		if o.core == 10 && r.URL.Path == "/api/v4/users/me" {
+			switch o.mode {
+			case "changed":
+				s.posts[2].Message = "@counsel replaced"
+			case "fileOrder":
+				ids := s.posts[1].FileIDs
+				ids[0], ids[1] = ids[1], ids[0]
+			case "fileDropped":
+				s.posts[2].FileIDs = nil
+			}
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4")
 		switch path {
@@ -142,6 +150,9 @@ func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
 					break
 				}
 				if path == "/posts/"+p.Root()+"/thread" {
+					if o.mode == "fileThread" && p.ID == s.posts[1].ID {
+						p.FileIDs = []string{strings.Repeat("v", 26)}
+					}
 					page.Posts[p.ID] = p
 					page.Order = append(page.Order, p.ID)
 					value = page
@@ -237,6 +248,29 @@ func startupFixture(t *testing.T, dir, mode string, out io.Writer) (*Manager, *o
 	if mode == "mention" {
 		fake.s.posts[2].Message = "passive"
 	}
+	if strings.HasPrefix(mode, "file") {
+		p, q := &fake.s.posts[1], &fake.s.posts[2]
+		p.FileIDs = []string{strings.Repeat("f", 26), strings.Repeat("g", 26)}
+		q.FileIDs = []string{strings.Repeat("h", 26)}
+		switch mode {
+		case "fileInvalid":
+			p.FileIDs[0] = "invalid"
+		case "fileDuplicate":
+			p.FileIDs[1] = p.FileIDs[0]
+		case "fileReused":
+			q.FileIDs[0] = p.FileIDs[0]
+		case "fileEdited":
+			p.EditAt = 1
+		case "fileOther":
+			p.UserID = fake.s.me.ID
+		case "fileNoText":
+			p.Message = ""
+		case "fileForwarded", "fileWebhook", "fileBot", "fileAttachments", "fileDelivery":
+			key := map[string]string{"fileForwarded": "forwarded_post", "fileWebhook": "from_webhook",
+				"fileBot": "from_bot", "fileAttachments": "attachments", "fileDelivery": "orpheus_delivery"}[mode]
+			p.Props = map[string]json.RawMessage{key: json.RawMessage("true")}
+		}
+	}
 	prev, pin := http.DefaultTransport, startupPin
 	http.DefaultTransport = fake
 	startupPin = testPin()
@@ -263,6 +297,11 @@ func TestStartupBridge(t *testing.T) {
 	if fake.core != 20 {
 		t.Fatal("missing validation")
 	}
+	verifyReleasedReplay(t, ctx, m, fake)
+}
+
+func verifyReleasedReplay(t *testing.T, ctx context.Context, m *Manager, fake *offline) {
+	t.Helper()
 	// After release only: ordinary replay, with synthetic channels, no workers.
 	// Two discovery passes must retain one job per original thread.
 	fake.mode = "released"
@@ -313,12 +352,36 @@ func saveStartup(t *testing.T, dir string, q request) {
 }
 
 func TestClosedStartup(t *testing.T) {
-	for _, mode := range []string{"ok", "prior", "missingInput", "reroute", "missing", "reboot", "consumed", "badboot", "scope", "third", "edited", "deleted", "time", "mention", "changed", "denied", "partial", "partialRuns", "partialHistory", "foreign", "running", "accepted", "preference", "history", "cancel", "early", "stale"} {
+	// Only the existing refusal record may gain a fixed stage. No source
+	// references, post data or transport error strings may reach the log.
+	failures := map[string]string{
+		"history": "history_namespaces", "reroute": "thread_read",
+		"scope": "pair_pin", "third": "pair_pin", "edited": "post_edited",
+		"deleted": "post_deleted", "time": "post_time", "mention": "post_no_trigger",
+		"changed": "pair_changed", "denied": "core_snapshot", "partial": "core_page",
+		"partialRuns": "core_page", "partialHistory": "core_page", "foreign": "core_session",
+		"accepted": "core_input", "running": "run_contract", "missingInput": "run_contract",
+		"preference": "receipt_read", "public": "channel_open", "notbot": "bot_identity",
+		"fileThread": "thread_mismatch", "fileOrder": "pair_changed", "fileDropped": "pair_changed",
+		"fileInvalid": "post_files", "fileDuplicate": "post_files", "fileReused": "post_files",
+		"fileEdited": "post_edited", "fileOther": "post_own", "fileNoText": "post_no_trigger",
+		"fileForwarded": "post_type", "fileBot": "post_type", "fileDelivery": "post_type",
+		"fileWebhook": "post_webhook", "fileAttachments": "post_attachments",
+	}
+	for _, mode := range []string{"ok", "prior", "missingInput", "reroute", "missing", "reboot", "consumed", "badboot", "scope", "third", "edited", "deleted", "time", "mention", "changed", "denied", "partial", "partialRuns", "partialHistory", "foreign", "running", "accepted", "preference", "history", "cancel", "early", "stale", "public", "notbot",
+		"files", "fileThread", "fileOrder", "fileDropped", "fileInvalid", "fileDuplicate", "fileReused",
+		"fileEdited", "fileOther", "fileNoText", "fileForwarded", "fileBot", "fileDelivery", "fileWebhook", "fileAttachments"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			r, w := io.Pipe()
 			defer func() { _ = r.Close() }()
 			m, fake := startupFixture(t, dir, mode, w)
+			switch mode {
+			case "public":
+				fake.s.ch.Type = "O"
+			case "notbot":
+				fake.s.me.IsBot = false
+			}
 			q := request{Operation: sum([]byte("operation")), Phase: "armed"}
 			if mode == "consumed" || mode == "reboot" {
 				q.Nonce = sum([]byte("old"))
@@ -350,9 +413,18 @@ func TestClosedStartup(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var e struct{ Msg, Operation, Boot, Result string }
-				if json.Unmarshal(line, &e) != nil || e.Msg != "counsel_transition_v1" || e.Operation != q.Operation || len(e.Boot) != 64 || e.Result != expected || q.Nonce != "" && q.Nonce != e.Boot {
+				var e struct{ Time, Level, Msg, Operation, Boot, Result, Stage string }
+				dec := json.NewDecoder(bytes.NewReader(line))
+				dec.DisallowUnknownFields()
+				if dec.Decode(&e) != nil || e.Msg != "counsel_transition_v1" || e.Operation != q.Operation || len(e.Boot) != 64 || e.Result != expected || q.Nonce != "" && q.Nonce != e.Boot {
 					t.Fatal("unexpected result", e.Result)
+				}
+				if expected == "refused" {
+					if e.Stage == "" || e.Stage != failures[mode] {
+						t.Errorf("wrong refusal stage: got %q want %q", e.Stage, failures[mode])
+					}
+				} else if bytes.Contains(line, []byte(`"stage"`)) {
+					t.Error("unexpected stage on success")
 				}
 				q.Nonce = e.Boot
 			}
@@ -372,7 +444,7 @@ func TestClosedStartup(t *testing.T) {
 			}
 			saveStartup(t, dir, q)
 			switch mode {
-			case "ok", "prior", "cancel", "stale":
+			case "ok", "prior", "cancel", "stale", "files":
 				event("matched")
 				select {
 				case <-done:
@@ -395,7 +467,7 @@ func TestClosedStartup(t *testing.T) {
 				cancel()
 			}
 			err := <-done
-			if (err == nil) != (mode == "ok" || mode == "prior") {
+			if (err == nil) != (mode == "ok" || mode == "prior" || mode == "files") {
 				t.Fatal("unexpected startup status")
 			}
 			if err == nil && fake.core != 20 {
@@ -408,6 +480,12 @@ func TestClosedStartup(t *testing.T) {
 				if c.runtime.ready.Load() || c.runtime.initialized || c.runtime.running != 0 {
 					t.Fatal("runtime started inside guard")
 				}
+			}
+			if mode == "files" {
+				if fake.mm != 26 || fake.sessions != 0 {
+					t.Fatal("unexpected read for native files")
+				}
+				verifyReleasedReplay(t, ctx, m, fake)
 			}
 		})
 	}

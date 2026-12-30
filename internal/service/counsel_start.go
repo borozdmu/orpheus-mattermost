@@ -20,6 +20,7 @@ import (
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/transition"
 )
 
@@ -56,58 +57,92 @@ func fingerprint(p mattermost.Post) string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-func matches(list []mattermost.Post, id, version string) bool {
+func threadMatch(list []mattermost.Post, id, version string) pairStage {
+	if version == "" {
+		return "thread_fingerprint"
+	}
 	n := 0
 	for _, p := range list {
 		if p.ID == id {
 			n++
 			if fingerprint(p) != version {
-				return false
+				return "thread_mismatch"
 			}
 		}
 	}
-	return n == 1
+	if n == 0 {
+		return "thread_missing"
+	}
+	if n != 1 {
+		return "thread_duplicate"
+	}
+	return ""
 }
 
-func unclaimed(s conversation.Snapshot, k conversation.Key, id string) bool {
+// Values are closed literals. Never include a transport error or an identifier.
+type pairStage string
+
+func snapshotStage(err error) pairStage {
+	if e, ok := errors.AsType[*orpheus.Error](err); ok && (e.Status == 401 || e.Status == 403) {
+		return "core_access"
+	}
+	switch err.Error() {
+	case "incomplete Orpheus page":
+		return "core_page"
+	case "unexpected startup session", "orpheus namespace mismatch":
+		return "core_session"
+	case "foreign input in owned Orpheus session", "input batch lacks Mattermost metadata":
+		return "core_input"
+	default:
+		return "core_snapshot"
+	}
+}
+
+func claimStage(s conversation.Snapshot, k conversation.Key, id string) pairStage {
 	known, _ := s.Known()
 	if known[id] {
-		return false
+		return "known"
 	}
 	sessions := make(map[string]bool)
 	for _, session := range s.Sessions {
 		if sessions[session.ID] || session.ID == "" || session.ExternalKey != k.External() {
-			return false
+			return "session_identity"
 		}
 		sessions[session.ID] = true
 		runs := make(map[string]bool)
 		for _, run := range session.Runs {
 			env, err := contract(session, run)
-			if err != nil || env.Key() != k || runs[run.ID] || run.ID == "" || run.SessionID != session.ID || !run.Terminal() {
-				return false
+			if err != nil {
+				return "run_contract"
+			}
+			if env.Key() != k || runs[run.ID] || run.ID == "" || run.SessionID != session.ID {
+				return "run_identity"
+			}
+			if !run.Terminal() {
+				return "run_active"
 			}
 			runs[run.ID] = true
 		}
 		for _, m := range session.Messages {
 			if !runs[m.RunID] || m.ExternalKey == k.MessageKey(id) {
-				return false
+				return "message_identity"
 			}
 		}
 		if session.FileScriptAttempts != nil {
 			for _, a := range *session.FileScriptAttempts {
 				if a.Anchor == id || slices.Contains(a.TriggerPostIds, id) {
-					return false
+					return "file_attempt"
 				}
 			}
 		}
 		if session.ModelRefusals != nil {
 			for _, a := range *session.ModelRefusals {
 				if a.Anchor == id {
-					return false
+					return "model_refusal"
 				}
 				for _, v := range a.Versions {
 					if v.ID == id {
-						return false
+						return "model_refusal"
 					}
 				}
 			}
@@ -115,58 +150,129 @@ func unclaimed(s conversation.Snapshot, k conversation.Key, id string) bool {
 		if session.SessionRefusals != nil {
 			for _, a := range *session.SessionRefusals {
 				if a.Anchor == id || a.InvocationID == k.Invocation(id) {
-					return false
+					return "session_refusal"
 				}
 				for _, v := range a.Versions {
 					if v.ID == id {
-						return false
+						return "session_refusal"
 					}
 				}
 			}
 		}
 	}
-	return true
+	return ""
 }
 
-func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]string, error) {
+func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]string, pairStage) {
 	if len(req.Posts) != 2 || len(cfg.Workflows) != 1 {
-		return nil, errPairUnproved
+		return nil, "pair_shape"
 	}
 	a, b := req.Posts[0], req.Posts[1]
 	if a.Channel != b.Channel || a.Root == b.Root || a.ID == b.ID || a.ID == a.Root || b.ID != b.Root {
-		return nil, errPairUnproved
+		return nil, "pair_shape"
 	}
 	me, err := mm.Me(ctx)
-	if err != nil || !me.IsBot || me.DeleteAt != 0 || me.Username == "" || !config.ValidID(me.ID) {
-		return nil, errPairUnproved
+	if err != nil {
+		return nil, "bot_read"
+	}
+	if !me.IsBot || me.DeleteAt != 0 || me.Username == "" || !config.ValidID(me.ID) {
+		return nil, "bot_identity"
 	}
 	ch, err := mm.Channel(ctx, a.Channel)
-	if err != nil || !ch.ActiveLocal(a.Channel) || (ch.Type != "P" && ch.Type != "G") {
-		return nil, errPairUnproved
+	if err != nil {
+		return nil, "channel_read"
+	}
+	if !ch.ActiveLocal(a.Channel) {
+		switch {
+		case ch.ID != a.Channel || a.Channel == "":
+			return nil, "channel_identity"
+		case ch.DeleteAt != 0:
+			return nil, "channel_deleted"
+		case ch.Shared == mattermost.SharedChannel:
+			return nil, "channel_not_local"
+		default:
+			return nil, "channel_local_unknown"
+		}
+	}
+	switch ch.Type {
+	case "P", "G":
+	case "O":
+		return nil, "channel_open"
+	case "D":
+		return nil, "channel_direct"
+	default:
+		return nil, "channel_type"
 	}
 	w, err := cfg.Route(ch.ID, ch.Type)
 	if err != nil || w == nil || w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting || w.OrdinaryUse() || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != me.ID || w.Draining || w.AdmissionCheckpoint != nil {
-		return nil, errPairUnproved
+		return nil, "channel_route"
 	}
 	var result []string
+	files := make(map[string]bool)
 	for _, r := range req.Posts {
 		if me.ID != r.Bot || !config.ValidID(r.ID) || !config.ValidID(r.Channel) || !config.ValidID(r.Root) {
-			return nil, errPairUnproved
+			return nil, "post_reference"
 		}
 		p, err := mm.Post(ctx, r.ID)
-		if err != nil || p.ID != r.ID || p.ChannelID != r.Channel || p.Root() != r.Root || p.CreateAt/60000 != r.Minute || p.CreateAt < w.AdmissionFrom().UnixMilli() || p.DeleteAt != 0 || p.EditAt != 0 || p.Type != "" || len(p.FileIDs) != 0 || p.Props["attachments"] != nil || p.Props["from_webhook"] != nil || !config.ValidID(p.UserID) || w.Access.ReceiveOnly(p.UserID) {
-			return nil, errPairUnproved
+		switch {
+		case err != nil:
+			return nil, "post_read"
+		case p.ID != r.ID || p.ChannelID != r.Channel || p.Root() != r.Root:
+			return nil, "post_identity"
+		case p.CreateAt/60000 != r.Minute:
+			return nil, "post_time"
+		case p.CreateAt < w.AdmissionFrom().UnixMilli():
+			return nil, "post_cutover"
+		case p.DeleteAt != 0:
+			return nil, "post_deleted"
+		case p.EditAt != 0:
+			return nil, "post_edited"
+		case p.Type != "":
+			return nil, "post_type"
+		case len(p.FileIDs) != 0 && (p.Props["forwarded_post"] != nil || p.Props["from_bot"] != nil || p.Props[delivery.Property] != nil):
+			return nil, "post_type"
+		case p.Props["attachments"] != nil:
+			return nil, "post_attachments"
+		case p.Props["from_webhook"] != nil:
+			return nil, "post_webhook"
+		case !config.ValidID(p.UserID) || w.Access.ReceiveOnly(p.UserID):
+			return nil, "post_author"
 		}
+
+		// Only the two pinned posts reach this check. The fingerprint binds
+		// ordered native IDs to the direct post and thread on both passes.
+		// Metadata and bytes remain subject to normal admission after release.
+		for _, id := range p.FileIDs {
+			if !config.ValidID(id) || files[id] {
+				return nil, "post_files"
+			}
+			files[id] = true
+		}
+
 		// Author identity was selected by the real receiver. Do not query profiles
 		// or attempt a new admission. Check the same mention rule, with no writes.
-		if candidateSkip(p, ch, *w, me, cfg.AutoContinueFrom) != "" || !conversation.AddressesBot(p.Message, *w, me.Username) {
-			return nil, errPairUnproved
+		switch candidateSkip(p, ch, *w, me, cfg.AutoContinueFrom) {
+		case "":
+		case "own_post":
+			return nil, "post_own"
+		case "empty_post":
+			return nil, "post_empty"
+		case "no_trigger":
+			return nil, "post_no_trigger"
+		default:
+			return nil, "post_skip"
+		}
+		if !conversation.AddressesBot(p.Message, *w, me.Username) {
+			return nil, "post_mention"
 		}
 		version := fingerprint(p)
 		scope := transition.Read{Context: ctx, Root: r.Root, Channel: r.Channel}
 		thread, err := mm.Thread(scope, r.Root)
-		if err != nil || version == "" || !matches(thread, p.ID, version) {
-			return nil, errPairUnproved
+		if err != nil {
+			return nil, "thread_read"
+		}
+		if failed := threadMatch(thread, p.ID, version); failed != "" {
+			return nil, failed
 		}
 		rootVersion := ""
 		roots := 0
@@ -177,7 +283,7 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			}
 		}
 		if roots != 1 || rootVersion == "" {
-			return nil, errPairUnproved
+			return nil, "thread_root"
 		}
 		k := conversation.Key{Source: w.Mattermost.Source(me.ID), Channel: ch.ID, Root: r.Root, Workflow: w.ID}
 		count := 0
@@ -186,32 +292,42 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			probe.Workflow = namespace
 			audit, err := delivery.NewAudit(thread, probe, me.ID)
 			if err != nil {
-				return nil, errPairUnproved
+				return nil, "thread_audit"
 			}
 			rejected, err := audit.Rejections()
-			if err != nil || slices.Contains(rejected, p.ID) {
-				return nil, errPairUnproved
+			if err != nil {
+				return nil, "rejection_audit"
+			}
+			if slices.Contains(rejected, p.ID) {
+				return nil, "prior_rejection"
 			}
 			snapshot, err := core.Snapshot(scope, probe)
-			if err != nil || !unclaimed(snapshot, probe, p.ID) {
-				return nil, errPairUnproved
+			if err != nil {
+				return nil, snapshotStage(err)
 			}
+			if refused := claimStage(snapshot, probe, p.ID); refused != "" {
+				return nil, refused
+			}
+
 			if len(snapshot.Sessions) > 0 {
 				count++
 				k.Workflow = namespace
 			}
 		}
 		if count > 1 {
-			return nil, errPairUnproved
+			return nil, "multiple_namespaces"
 		}
 		seen, err := mm.AccessRefusals(ctx, me.ID, k.External())
-		if err != nil || seen[waitingVersion(k, p)] {
-			return nil, errPairUnproved
+		if err != nil {
+			return nil, "receipt_read"
+		}
+		if seen[waitingVersion(k, p)] {
+			return nil, "prior_access_refusal"
 		}
 		raw, _ := json.Marshal([]any{version, rootVersion, k, me.ID, w.AdmissionFrom().UnixMilli(), w.EffectiveRevision, k.Invocation(p.ID)})
 		result = append(result, fmt.Sprintf("%x", sha256.Sum256(raw)))
 	}
-	return result, nil
+	return result, ""
 }
 
 func sum(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -293,29 +409,52 @@ func readStartup(dir string) (request, error) {
 	return q, nil
 }
 
-func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) bool {
+func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage {
 	scope, ok := aliases(q)
 	raw, err := json.Marshal(scope)
-	if !ok || err != nil || sum(raw) != startupPin || len(e.Config.Workflows) != 1 || e.Bot.ID != q.Posts[0].Bot {
-		return false
+	if !ok || err != nil || sum(raw) != startupPin {
+		return "pair_pin"
+	}
+	if len(e.Config.Workflows) != 1 || e.Bot.ID != q.Posts[0].Bot {
+		return "workflow"
 	}
 	w := e.Config.Workflows[0]
 	namespaces := slices.Clone(w.HistoryNamespaces)
 	slices.Sort(namespaces)
-	if !slices.Equal(namespaces, []string{"counsel-legal", "counsel-ordinary", "counsel-personal", "counsel-test"}) ||
-		w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting ||
+	if !slices.Equal(namespaces, []string{"counsel-legal", "counsel-ordinary", "counsel-personal", "counsel-test"}) {
+		return "history_namespaces"
+	}
+	if w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting ||
 		!strings.HasPrefix(w.Mattermost.BaseURL, "https://") || w.Draining || w.AdmissionCheckpoint != nil ||
-		w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != e.Bot.ID || !e.Bot.IsBot || e.API == nil {
-		return false
+		w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != e.Bot.ID {
+		return "workflow"
+	}
+	if !e.Bot.IsBot {
+		return "bot_identity"
+	}
+	if e.API == nil {
+		return "core_client"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	first, err := inspectPair(ctx, e.Config, e.MM, e.API, q)
-	if err != nil || len(first) != 2 || first[0] == first[1] {
-		return false
+	first, failed := inspectPair(ctx, e.Config, e.MM, e.API, q)
+	if failed != "" {
+		return failed
 	}
-	second, err := inspectPair(ctx, e.Config, e.MM, e.API, q)
-	return err == nil && slices.Equal(first, second) && ctx.Err() == nil
+	if len(first) != 2 || first[0] == first[1] {
+		return "pair_identity"
+	}
+	second, failed := inspectPair(ctx, e.Config, e.MM, e.API, q)
+	if failed != "" {
+		return failed
+	}
+	if !slices.Equal(first, second) {
+		return "pair_changed"
+	}
+	if ctx.Err() != nil {
+		return "deadline"
+	}
+	return ""
 }
 
 // Called synchronously before Init returns. No listeners, subscriptions, scans
@@ -356,10 +495,9 @@ func (m *Manager) startup(ctx context.Context) error {
 	var challenge [32]byte
 	rand.Read(challenge[:])
 	nonce := hex.EncodeToString(challenge[:])
-	signal := func(result string) {
-		m.Logger.Info("counsel_transition_v1", "operation", initial.Operation, "boot", nonce, "result", result)
-	}
-	signal("ready")
+	const event = "counsel_transition_v1"
+	log := m.Logger.With("operation", initial.Operation, "boot", nonce)
+	log.Info(event, "result", "ready")
 	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(150 * time.Millisecond)
@@ -393,12 +531,12 @@ func (m *Manager) startup(ctx context.Context) error {
 			}
 			continue
 		}
-		if !m.checkPair(ctx, e, next) {
-			signal("refused")
+		if stage := m.checkPair(ctx, e, next); stage != "" {
+			log.Info(event, "result", "refused", "stage", string(stage))
 			<-ctx.Done() // stay closed for a clean stop, never auto-retry a refusal
 			return errPairUnproved
 		}
 		checked = next.Posts
-		signal("matched")
+		log.Info(event, "result", "matched")
 	}
 }
