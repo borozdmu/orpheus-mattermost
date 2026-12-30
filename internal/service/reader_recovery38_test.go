@@ -84,7 +84,7 @@ func TestReviewedRecovery38(t *testing.T) {
 					t.Setenv("ORPHEUS_AUDIENCE_SECRET", strings.Repeat("b", 32))
 				}
 				holdErr := poll()
-				if _, outputs, _ := e.queues(); holdErr != errReviewPending || outputs != 1 {
+				if _, outputs, _ := e.queues(); !errors.Is(holdErr, errReviewPending) || outputs != 1 {
 					t.Errorf("held output lost or blocking: outputs=%d wait=%v", outputs, holdErr)
 				}
 				if m.calls != 0 || len(a.attempts) != 1 {

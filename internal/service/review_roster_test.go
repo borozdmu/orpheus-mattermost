@@ -23,7 +23,7 @@ type statusMM struct {
 
 func (s *statusMM) User(ctx context.Context, id string) (mattermost.User, error) {
 	if _, bad := s.status.profiles[id]; bad {
-		return s.status.Client.User(ctx, id)
+		return s.status.User(ctx, id)
 	}
 	return s.readerMM.User(ctx, id)
 }
@@ -69,7 +69,7 @@ func TestReviewedUnrelatedQuestion(t *testing.T) {
 }
 
 func TestReviewedDirectoryDecision(t *testing.T) {
-	for _, mode := range strings.Fields("unlinked false malformed duplicate wrong_request no_result http disabled unrelated") {
+	for mode := range strings.FieldsSeq("unlinked false malformed duplicate wrong_request no_result http disabled unrelated") {
 		t.Run(mode, func(t *testing.T) {
 			fixtureOrigins(t)
 			e, api, m, key, w := currentReader(t, 48)
@@ -89,7 +89,7 @@ func TestReviewedDirectoryDecision(t *testing.T) {
 				t.Setenv("ORPHEUS_LIVE_AUDIENCE", "false")
 			}
 			accountDirectoryHTTP = &http.Client{Transport: localRoundTrip(func(req *http.Request) (*http.Response, error) {
-				defer req.Body.Close()
+				defer func() { _ = req.Body.Close() }()
 				var in struct {
 					ID     string `json:"request_id"`
 					Method string `json:"method"`

@@ -215,7 +215,7 @@ func (c *Client) User(ctx context.Context, id string) (User, error) {
 		if jsonv2.Unmarshal(raw, &row) != nil || row.Deleted == nil {
 			return User{}, ErrMemberStatus
 		}
-		row.User.DeleteAt = *row.Deleted
+		row.DeleteAt = *row.Deleted
 		return row.User, nil
 	}
 	var v User

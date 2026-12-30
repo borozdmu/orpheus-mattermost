@@ -520,8 +520,9 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		delete(r.active, key)
 		r.wakeCapacityWaiters()
 	}
+	reviewPending := errors.Is(err, errReviewPending)
 	switch {
-	case err == errReviewPending && (j.Dirty || r.active[key] > 0):
+	case reviewPending && (j.Dirty || r.active[key] > 0):
 		// Keep watching the saved answer, without delaying another request
 		// or releasing its reservation. Idle reviews retain their backoff.
 		j.Retry = retry{Permanent: j.Retry.Permanent}
@@ -530,7 +531,7 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		r.Logger.Error("thread reconciliation failed", "workflow", key.Workflow, "channel", key.Channel, "root", key.Root, "class", errorClass(err))
 		j.Retry.Failures++
 		j.Retry.SnapshotFailed = snapshotFailed
-		j.Retry.AudienceWait = waiting || err == errReviewPending
+		j.Retry.AudienceWait = waiting || reviewPending
 		delay := min(5*time.Minute, time.Second*time.Duration(1<<min(j.Retry.Failures, 8)))
 		delay += time.Duration(rand.Int64N(int64(delay/2) + 1))
 		if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok {

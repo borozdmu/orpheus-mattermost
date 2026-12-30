@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -95,7 +96,7 @@ func (s *currentRoster) RoundTrip(req *http.Request) (*http.Response, error) {
 // In-process simulation of the existing directory. Never resolve a person
 // outside the returned roster or grant a missing permission.
 func (s *currentRoster) directory(req *http.Request) (*http.Response, error) {
-	defer req.Body.Close()
+	defer func() { _ = req.Body.Close() }()
 	var q struct {
 		ID     string `json:"request_id"`
 		Method string
@@ -181,7 +182,7 @@ func TestCurrentPair(t *testing.T) {
 	fixtureOrigins(t)
 	for i, label := range []string{"1348", "1353"} {
 		for _, kind := range []string{"P", "G"} {
-			for _, mode := range strings.Fields("still_deleted multiple_deleted service_deleted removed active_again missing null duplicate wrong_id unavailable wrong_type author_left author_deleted bot_left incomplete missing_count duplicate_member wrong_page grant_denied swapped_before deleted_before changed_after deleted_after revoked_after unavailable_after null_after restored_after channel_changed unrelated during_claim before_claim reader_left_after service_left_after count_changed missing_before") {
+			for mode := range strings.FieldsSeq("still_deleted multiple_deleted service_deleted removed active_again missing null duplicate wrong_id unavailable wrong_type author_left author_deleted bot_left incomplete missing_count duplicate_member wrong_page grant_denied swapped_before deleted_before changed_after deleted_after revoked_after unavailable_after null_after restored_after channel_changed unrelated during_claim before_claim reader_left_after service_left_after count_changed missing_before") {
 				t.Run(label+"/"+kind+"/"+mode, func(t *testing.T) {
 					e, core, _, _, _, _ := protectedFixture(t)
 					skillDirectory(t)
@@ -346,7 +347,7 @@ func TestCurrentPair(t *testing.T) {
 							if checks != 2 || pub.Attempts[0].Reason != "send_rejected" {
 								t.Fatal("changed roster after claim")
 							}
-							if pub.PublishOnce(ctx, part) != delivery.ErrRejected || checks != 2 {
+							if !errors.Is(pub.PublishOnce(ctx, part), delivery.ErrRejected) || checks != 2 {
 								t.Fatal("repeated rejected delivery")
 							}
 						} else if checks != 1 || pub.Attempts[0].Reason != "pre_send_check" {

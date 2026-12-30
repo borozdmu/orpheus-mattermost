@@ -44,8 +44,9 @@ func (d routeDecision) original(dir string) (reference, error) {
 		return reference{}, errPairUnproved
 	}
 	p := x.Posts[d.Index-1]
-	if !(d.Scope == "question_only" && d.Destination == p.Channel ||
-		d.Scope == "author_sources" && config.ValidID(d.Destination) && d.Destination != p.Channel) {
+	inThread := d.Scope == "question_only" && d.Destination == p.Channel
+	toAuthor := d.Scope == "author_sources" && config.ValidID(d.Destination) && d.Destination != p.Channel
+	if !inThread && !toAuthor {
 		return reference{}, errPairUnproved
 	}
 	return p, nil

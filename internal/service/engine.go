@@ -811,7 +811,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		if err = e.finishReader(ctx, w, p, session, env, task); err != nil {
 			traceFrom(ctx).log("route", "waiting", "reply_unconfirmed")
 			// An uncertain write takes priority over an outstanding review.
-			if err != errReviewPending {
+			if !errors.Is(err, errReviewPending) {
 				replyWait = delivery.ErrUnconfirmed
 			} else if replyWait == nil {
 				replyWait = errReviewPending
@@ -821,7 +821,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	for _, s := range snapshot.Sessions {
 		for _, r := range s.Runs {
 			if err = e.publish(ctx, p, s, r, w); err != nil {
-				if err == errReviewPending {
+				if errors.Is(err, errReviewPending) {
 					if replyWait == nil {
 						replyWait = err
 					}

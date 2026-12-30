@@ -73,7 +73,7 @@ func TestReaderCoreWitness(t *testing.T) {
 				t.Fatal(err)
 			}
 			var status int
-			handler := audienceConfirmationHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), e.confirmExternal, nil)
+			handler := audienceConfirmationHandler(slog.New(slog.DiscardHandler), e.confirmExternal, nil)
 			cl := &http.Client{Transport: localRoundTrip(func(r *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
 				handler.ServeHTTP(rec, r)
