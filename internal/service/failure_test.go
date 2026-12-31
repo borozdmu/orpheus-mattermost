@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -153,7 +154,7 @@ func TestFailureNoticeSurvivesReplay(t *testing.T) {
 					t.Fatal("full history did not resolve pending notice")
 				}
 				mm.posts[len(mm.posts)-1].Message += "edited"
-				if err := e.Thread(t.Context(), w, key, channel, true); err != delivery.ErrConflict || mm.calls != len(parts) {
+				if err := e.Thread(t.Context(), w, key, channel, true); !errors.Is(err, delivery.ErrConflict) || mm.calls != len(parts) {
 					t.Fatal("edited fragment accepted or reissued", err)
 				}
 			}

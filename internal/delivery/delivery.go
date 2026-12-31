@@ -586,8 +586,8 @@ func (p *Publisher) ReconcileLegacyFailure(ctx context.Context, sid string, r co
 	}
 	for i, part := range Parts(p.Key, sid, r.ID, "run_status", text, render, nil) {
 		post, rec, found, err := p.find(part)
-		if i == 0 && err != nil {
-			// A new notice has a different hash. Let Publish verify it as usual.
+		if i == 0 && found && rec.Hash != part.Receipt.Hash {
+			// Publish must still verify the complete receipt for the new text.
 			return false, nil
 		}
 		if err != nil {

@@ -249,7 +249,7 @@ func reloadCompatible(a, b config.Config) bool {
 }
 func errorClass(err error) string {
 	if failure, ok := errors.AsType[unsubmittedInput](err); ok {
-		if step, ok := failure.error.(inputStep); ok {
+		if step, ok := errors.AsType[inputStep](failure.error); ok {
 			return string(step)
 		}
 		return "input_preparation"
