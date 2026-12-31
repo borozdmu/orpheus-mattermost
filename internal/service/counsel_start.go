@@ -163,7 +163,14 @@ func claimStage(s conversation.Snapshot, k conversation.Key, id string) pairStag
 	return ""
 }
 
-func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]string, pairStage) {
+// These references are valid only in the process which completed both
+// closed passes. Neither an address nor the release nonce is a version.
+type checkedInput struct {
+	key                        conversation.Key
+	id, version, waiting, seal string
+}
+
+func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]checkedInput, pairStage) {
 	if len(req.Posts) != 2 || len(cfg.Workflows) != 1 {
 		return nil, "pair_shape"
 	}
@@ -207,7 +214,7 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 	if err != nil || w == nil || w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting || w.OrdinaryUse() || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != me.ID || w.Draining || w.AdmissionCheckpoint != nil {
 		return nil, "channel_route"
 	}
-	var result []string
+	var result []checkedInput
 	files := make(map[string]bool)
 	for _, r := range req.Posts {
 		if me.ID != r.Bot || !config.ValidID(r.ID) || !config.ValidID(r.Channel) || !config.ValidID(r.Root) {
@@ -325,7 +332,7 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			return nil, "prior_access_refusal"
 		}
 		raw, _ := json.Marshal([]any{version, rootVersion, k, me.ID, w.AdmissionFrom().UnixMilli(), w.EffectiveRevision, k.Invocation(p.ID)})
-		result = append(result, fmt.Sprintf("%x", sha256.Sum256(raw)))
+		result = append(result, checkedInput{key: k, id: p.ID, version: version, waiting: waitingVersion(k, p), seal: sum(raw)})
 	}
 	return result, ""
 }
@@ -441,7 +448,7 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 	if failed != "" {
 		return failed
 	}
-	if len(first) != 2 || first[0] == first[1] {
+	if len(first) != 2 || first[0].seal == first[1].seal {
 		return "pair_identity"
 	}
 	second, failed := inspectPair(ctx, e.Config, e.MM, e.API, q)
@@ -454,7 +461,26 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 	if ctx.Err() != nil {
 		return "deadline"
 	}
+	e.checkedInputs = first
 	return ""
+}
+
+// Check only the pinned trigger. Subsequent posts in the same thread
+// are independent. Never turn a later observation into a new baseline.
+func (e *Engine) confirmCheckedInput(ctx context.Context, key conversation.Key, triggers []string, posts []mattermost.Post) error {
+	for _, c := range e.checkedInputs {
+		if !slices.Contains(triggers, c.id) {
+			continue
+		}
+		if key != c.key || threadMatch(posts, c.id, c.version) != "" {
+			return inputStep("input_source_changed")
+		}
+		current, err := e.MM.Post(ctx, c.id)
+		if err != nil || fingerprint(current) != c.version {
+			return inputStep("input_source_changed")
+		}
+	}
+	return nil
 }
 
 // Called synchronously before Init returns. No listeners, subscriptions, scans

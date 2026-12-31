@@ -86,6 +86,8 @@ type queuedInput struct {
 }
 
 type Engine struct {
+	checkedInputs []checkedInput // immutable after closed startup
+
 	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
 
 	readerClaims     sync.Map
@@ -1129,6 +1131,24 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}
 	}
+	// A changed question must not become a command, a different
+	// request or passive context. Keep only the original version pending.
+	var changed []string
+	for _, c := range e.checkedInputs {
+		if c.key != key && !slices.ContainsFunc(p.Posts, func(post mattermost.Post) bool { return post.ID == c.id }) {
+			continue
+		}
+		if c.key == key && threadMatch(p.Posts, c.id, c.version) == "" {
+			continue
+		}
+		accepted, _ := snapshot.Known()
+		if !accepted[c.id] && !singleAccepted[c.id] && !rejected[c.id] {
+			rejected[c.id] = true
+			if c.key == key {
+				changed = append(changed, c.waiting)
+			}
+		}
+	}
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
 		return singleAccepted[post.ID] || rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
 			len(refused) != 0 && refused[conversation.PostVersion(post)]
@@ -1144,7 +1164,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 	}
 	if err == nil && len(posts) == 0 {
-		e.queued(key, waitingModels)
+		e.queued(key, waitingModels+len(changed))
 	}
 	if err != nil || len(posts) == 0 {
 		return err
@@ -1201,6 +1221,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		initial = initial || resumed
 	}
+	builder.WaitingMentions = append(builder.WaitingMentions, changed...)
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
 	if latest != nil {
@@ -1722,6 +1743,13 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		p.terminalRejection = rejectionText("session_unavailable")
 		e.set(key, p)
 		return errors.New("replacement admission no longer valid")
+	}
+	if !p.toolAttempted {
+		if err := e.confirmCheckedInput(ctx, key, p.Envelope.TriggerIDs, p.TriggerPosts); err != nil {
+			e.clear(key)
+			e.queued(key, len(p.Envelope.TriggerIDs)+len(p.Envelope.WaitingMentions))
+			return unsubmittedInput{err}
+		}
 	}
 	certain := !p.toolAttempted
 	p.toolAttempted = true
