@@ -153,10 +153,23 @@ func (e *Engine) deliveryClaims(ctx context.Context, p registeredOccurrence, v a
 		return nil, false
 	}
 	readers := make([]deliveryReader, 0, len(task.Readers))
-	seen := map[string]bool{}
+	// A human and one registered bot may share an owner. The signed
+	// assignment already requires distinct Mattermost accounts.
+	humans, owners, bots := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, person := range task.Readers {
 		if !config.ValidID(person.ID) || person.ID == e.Bot.ID || person.Namespace != task.Author.Namespace ||
-			!deliveryNumber(person.PrincipalID) || seen[person.PrincipalID] || person.BotID != "" && !deliveryNumber(person.BotID) {
+			!deliveryNumber(person.PrincipalID) {
+			return nil, false
+		}
+		seen := humans
+		if person.BotID != "" {
+			if !deliveryNumber(person.BotID) || bots[person.BotID] {
+				return nil, false
+			}
+			bots[person.BotID] = true
+			seen = owners
+		}
+		if seen[person.PrincipalID] {
 			return nil, false
 		}
 		seen[person.PrincipalID] = true

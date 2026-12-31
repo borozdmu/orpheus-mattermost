@@ -163,8 +163,7 @@ func claimStage(s conversation.Snapshot, k conversation.Key, id string) pairStag
 	return ""
 }
 
-// These references are valid only in the process which completed both
-// closed passes. Neither an address nor the release nonce is a version.
+// These observations identify inputs, never a reusable access grant.
 type checkedInput struct {
 	key                        conversation.Key
 	id, version, waiting, seal string
@@ -377,9 +376,11 @@ func originAlias(p reference) (row [3]string) {
 var reviewedOrigins = [2]string{"02f232ac17184ba48d1f2b15fcbbdd89159ec88fbbd4de9ff644d77373e59c31", "9ac0edde3b1e81c5418fd4181c0ba8ea594b0b22ff0e375bf611d2bb1587b32b"}
 
 func reviewedQuestion(key conversation.Key, message string) bool {
-	if key.Workflow != "counsel-mattermost-participants" {
-		return false
-	}
+	return key.Workflow == "counsel-mattermost-participants" && reviewedOrigin(key, message)
+}
+
+// Check the same origins even if history selected an older namespace.
+func reviewedOrigin(key conversation.Key, message string) bool {
 	raw, _ := json.Marshal(originAlias(reference{Channel: key.Channel, Root: key.Root, ID: message}))
 	return slices.Contains(reviewedOrigins[:], sum(raw))
 }
@@ -468,7 +469,14 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 // Check only the pinned trigger. Subsequent posts in the same thread
 // are independent. Never turn a later observation into a new baseline.
 func (e *Engine) confirmCheckedInput(ctx context.Context, key conversation.Key, triggers []string, posts []mattermost.Post) error {
-	for _, c := range e.checkedInputs {
+	if e.released {
+		for _, id := range triggers {
+			if reviewedOrigin(key, id) && !slices.ContainsFunc(posts, func(p mattermost.Post) bool { return p.ID == id }) {
+				return inputStep("input_source_changed")
+			}
+		}
+	}
+	for _, c := range e.releasedInputs(ctx, key, posts) {
 		if !slices.Contains(triggers, c.id) {
 			continue
 		}
@@ -513,6 +521,7 @@ func (m *Manager) startup(ctx context.Context) error {
 		if err != nil || len(v) != 32 {
 			return errPairUnproved
 		}
+		e.released = true
 		return nil
 	}
 	if initial.Phase != "armed" || initial.Nonce != "" {
@@ -546,6 +555,16 @@ func (m *Manager) startup(ctx context.Context) error {
 			return errPairUnproved
 		}
 		if next.Phase == "released" && checked != nil && next.Posts == nil && ctx.Err() == nil {
+			e.released = true
+			// A receipt is not a transition event. Do not expose source IDs
+			// here or block unrelated traffic on the preference service.
+			save, stop := context.WithTimeout(ctx, 10*time.Second)
+			for _, c := range e.checkedInputs {
+				// Reconciliation independently verifies persistence, and
+				// holds only this question if confirmation is unavailable.
+				e.original(save, c.key, c.id)
+			}
+			stop()
 			return nil
 		}
 		if next.Phase != "check" {

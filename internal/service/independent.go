@@ -34,7 +34,7 @@ func (e *Engine) noteWaitingFile(key conversation.Key, p pending, err error) {
 		return
 	}
 	switch step {
-	case "input_file_manifest", "input_file_download", "input_file_limit", "input_file_unavailable", "input_batch_limit", "input_file_rejected", "input_file_processor":
+	case "input_file_manifest", "input_file_download", "input_file_limit", "input_file_unavailable", "input_file_changed", "input_file_unconfirmed", "input_batch_limit", "input_file_rejected", "input_file_processor":
 	default:
 		return
 	}
@@ -60,7 +60,7 @@ func (e *Engine) waitingFile(key conversation.Key) string {
 
 // Select independent mentions before the batch window is applied. Never use
 // this for an ongoing run, a frozen submission or a passive continuation.
-func (e *Engine) independentMentions(ctx context.Context, b *conversation.Builder, key conversation.Key, ch mattermost.Channel, posts []mattermost.Post, s conversation.Snapshot) ([]mattermost.Post, bool, error) {
+func (e *Engine) independentMentions(ctx context.Context, b *conversation.Builder, key conversation.Key, ch mattermost.Channel, posts []mattermost.Post, s conversation.Snapshot, verifiedWaiting string) ([]mattermost.Post, bool, error) {
 	w := b.Workflow
 	if !b.TriggerOnly || !participantGroup(w, ch) {
 		return posts, false, nil
@@ -94,7 +94,14 @@ func (e *Engine) independentMentions(ctx context.Context, b *conversation.Builde
 		}
 		saved := len(waiting) > 0 && waiting[waitingVersion(key, p)]
 		if start := b.ContextStart; !saved && start != nil && (p.CreateAt < start.CreatedAt || p.CreateAt == start.CreatedAt && p.ID < start.PostID) {
-			continue
+			// A newer question may have moved the boundary while preferences
+			// were offline. Only the verified original can resume without a
+			// waiting digest in that newer question's Core history.
+			if verifiedWaiting == "" || waitingVersion(key, p) != verifiedWaiting {
+				continue
+			}
+			waiting[verifiedWaiting] = true
+			saved = true
 		}
 		resume = resume || saved
 		candidates = append(candidates, p)

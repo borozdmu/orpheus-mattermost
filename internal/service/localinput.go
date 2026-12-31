@@ -35,7 +35,8 @@ var errLocalInputRejected = errors.New("local input rejected")
 
 // The local processor owns extraction and masking. The sandbox receives only
 // approved text. Never give it original attachments or a Mattermost credential.
-func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
+func (e *Engine) projectLocalInput(ctx context.Context, p *pending) error {
+	mm := e.MM
 	source, ok := mm.(attachments.InputSource)
 	if !ok {
 		return errors.New("local file source unavailable")
@@ -83,6 +84,9 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 			}
 			if total > p.Envelope.Request.Limits.MaxBatchBytes {
 				return inputStep("input_batch_limit")
+			}
+			if err := e.checkInputFile(ctx, p.Envelope.Key(), f); err != nil {
+				return err
 			}
 			mime, _, _ := strings.Cut(f.MIME, ";")
 			s, err := transform(mime, b)
