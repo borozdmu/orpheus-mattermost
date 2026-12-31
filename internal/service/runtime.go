@@ -26,7 +26,7 @@ type retry struct {
 	Failures       int
 	Permanent      bool // Stop reconciliation, but keep observing run capacity.
 	SnapshotFailed bool
-	FileWait       bool // A text mention may proceed while an earlier file is unavailable.
+	InputWait      bool // A text mention may proceed while an earlier input is unavailable.
 	AudienceWait   bool // A fresh mention need not wait for an older admission retry.
 }
 type scheduled struct {
@@ -171,13 +171,13 @@ func (r *Runtime) event(event mattermost.Event) {
 		if event.Deleted && !slices.Contains(j.deletedIDs, p.ID) {
 			j.deletedIDs = append(j.deletedIDs, p.ID)
 		}
-		freshText := j.Retry.FileWait && len(p.FileIDs) == 0
+		freshText := j.Retry.InputWait && len(p.FileIDs) == 0 && waitingVersion(key, p) != r.Engine.waitingInput(key)
 		if (j.Retry.AudienceWait || freshText) && !j.Retry.Permanent && !event.Deleted &&
 			candidateSkip(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) == "" &&
 			conversation.AddressesBot(p.Message, *w, r.Engine.Bot.Username) {
 			j.Retry.At = time.Time{}
 			j.Retry.AudienceWait = false
-			j.Retry.FileWait = false
+			j.Retry.InputWait = false
 		}
 		switch {
 		case w.Draining:
@@ -543,7 +543,7 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		j.Retry.Failures++
 		j.Retry.SnapshotFailed = snapshotFailed
 		j.Retry.AudienceWait = waiting || reviewPending
-		j.Retry.FileWait = unsubmitted && r.Engine.waitingFile(key) != ""
+		j.Retry.InputWait = unsubmitted && r.Engine.waitingInput(key) != ""
 		delay := min(5*time.Minute, time.Second*time.Duration(1<<min(j.Retry.Failures, 8)))
 		delay += time.Duration(rand.Int64N(int64(delay/2) + 1))
 		if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok {

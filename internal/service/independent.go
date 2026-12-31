@@ -28,34 +28,41 @@ func waitingVersion(key conversation.Key, p mattermost.Post) string {
 
 // Keep only a version digest alongside the existing queue gauge. Do not
 // attribute a multi-file-post batch failure to an arbitrary author.
-func (e *Engine) noteWaitingFile(key conversation.Key, p pending, err error) {
+func (e *Engine) noteWaitingInput(key conversation.Key, p pending, err error) {
 	step, ok := errors.AsType[inputStep](err)
 	if !ok {
 		return
 	}
-	switch step {
-	case "input_file_manifest", "input_file_download", "input_file_limit", "input_file_unavailable", "input_file_changed", "input_file_unconfirmed", "input_batch_limit", "input_file_rejected", "input_file_processor":
-	default:
+	rows := p.TriggerPosts
+	if len(rows) == 0 || rows[0].ID != p.Envelope.Anchor {
 		return
 	}
-	rows := p.TriggerPosts
-	if len(rows) == 0 || rows[0].ID != p.Envelope.Anchor || len(rows[0].FileIDs) == 0 ||
-		slices.ContainsFunc(rows[1:], func(post mattermost.Post) bool { return len(post.FileIDs) > 0 }) {
+	switch step {
+	case "input_text_rejected", "input_text_processor":
+		// Attribute a text failure only to one unambiguous original.
+		if len(rows) != 1 || len(p.Messages) != 1 || p.Messages[0].PostID != rows[0].ID {
+			return
+		}
+	case "input_file_manifest", "input_file_download", "input_file_limit", "input_file_unavailable", "input_file_changed", "input_file_unconfirmed", "input_batch_limit", "input_file_rejected", "input_file_processor":
+		if len(rows[0].FileIDs) == 0 || slices.ContainsFunc(rows[1:], func(post mattermost.Post) bool { return len(post.FileIDs) > 0 }) {
+			return
+		}
+	default:
 		return
 	}
 	hash := waitingVersion(key, rows[0])
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if q, ok := e.inputQueue[key]; ok {
-		q.fileVersion = hash
+		q.inputVersion = hash
 		e.inputQueue[key] = q
 	}
 }
 
-func (e *Engine) waitingFile(key conversation.Key) string {
+func (e *Engine) waitingInput(key conversation.Key) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.inputQueue[key].fileVersion
+	return e.inputQueue[key].inputVersion
 }
 
 // Select independent mentions before the batch window is applied. Never use
@@ -107,9 +114,9 @@ func (e *Engine) independentMentions(ctx context.Context, b *conversation.Builde
 		candidates = append(candidates, p)
 		authors[p.UserID] = true
 	}
-	// Do not change healthy batching. A failed attachment may yield to a
+	// Do not change healthy batching. A failed input may yield to a
 	// later explicit text request, never to passive context or to an edit.
-	held := e.waitingFile(key)
+	held := e.waitingInput(key)
 	separate := held != "" && w.Access.ConnectorInput && len(candidates) > 1 &&
 		held == waitingVersion(key, candidates[0]) && len(candidates[1].FileIDs) == 0
 	if len(authors) < 2 && !resume && !separate {

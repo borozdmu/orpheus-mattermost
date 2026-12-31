@@ -81,8 +81,8 @@ type VoiceTranscriber interface {
 }
 
 type queuedInput struct {
-	count       int
-	fileVersion string // scheduling only, never evidence of admission
+	count        int
+	inputVersion string // scheduling only, never evidence of admission
 }
 
 type Engine struct {
@@ -1562,7 +1562,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if participantGroup(w, channel) {
 					// Only this fresh admission precedes both e.set and Submit.
 					// Never release an attempted submission on the same error.
-					e.noteWaitingFile(key, frozen, err)
+					e.noteWaitingInput(key, frozen, err)
 					return unsubmittedInput{err}
 				}
 				return err
