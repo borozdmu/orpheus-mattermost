@@ -257,6 +257,33 @@ func (e *Engine) projectLocalOutput(ctx context.Context, p *delivery.Publisher, 
 		}
 	}
 	uploaded := map[string]bool{}
+	send := func(ctx context.Context, artifact *attachments.Artifact, data []byte) error {
+		info, err := upload.Upload(ctx, env.Channel, artifact.Name, bytes.NewReader(data))
+		if err != nil {
+			if original && uncertainOriginalWrite(err) {
+				e.holdOriginalWrite(r.ID)
+				return delivery.ErrUnconfirmed
+			}
+			if original && mattermost.Status(err) == http.StatusTooManyRequests {
+				return delivery.ErrUnconfirmed
+			}
+			return err
+		}
+		if original && (!delivery.ValidOriginalFile(info, env.Channel) || info.PostID != "" || uploaded[info.ID]) {
+			e.holdOriginalWrite(r.ID)
+			return delivery.ErrUnconfirmed
+		}
+		if info.ID == "" || info.PostID != "" {
+			return errors.New("invalid local upload receipt")
+		}
+		uploaded[info.ID] = true
+		artifact.FileID = info.ID
+		artifact.Path = "snapshot/" + artifact.ArtifactID + "/" + artifact.Name
+		return nil
+	}
+	// For ordinary participant runs retain the verified bytes only for this
+	// publication. No upload may precede the claim for its actual post.
+	queued := make(map[string][]byte)
 	for i, artifact := range manifest.Files {
 		var data []byte
 		if original {
@@ -272,6 +299,11 @@ func (e *Engine) projectLocalOutput(ctx context.Context, p *delivery.Publisher, 
 			output.Files = append(output.Files, artifact)
 			continue
 		}
+		if p.BeforeClaim != nil {
+			queued[artifact.ArtifactID] = data
+			output.Files = append(output.Files, artifact)
+			continue
+		}
 		// Uploading is a disclosure too. Verify the destination before both the
 		// file upload and the subsequent post creation.
 		if err = p.BeforeCreate(ctx); err != nil {
@@ -281,28 +313,20 @@ func (e *Engine) projectLocalOutput(ctx context.Context, p *delivery.Publisher, 
 			}
 			return output, err
 		}
-		info, err := upload.Upload(ctx, env.Channel, artifact.Name, bytes.NewReader(data))
-		if err != nil {
-			if original && uncertainOriginalWrite(err) {
-				e.holdOriginalWrite(r.ID)
-				return output, delivery.ErrUnconfirmed
-			}
-			if original && mattermost.Status(err) == http.StatusTooManyRequests {
-				return output, delivery.ErrUnconfirmed
-			}
+		if err := send(ctx, &artifact, data); err != nil {
 			return output, err
 		}
-		if original && (!delivery.ValidOriginalFile(info, env.Channel) || info.PostID != "" || uploaded[info.ID]) {
-			e.holdOriginalWrite(r.ID)
-			return output, delivery.ErrUnconfirmed
-		}
-		if info.ID == "" || info.PostID != "" {
-			return output, errors.New("invalid local upload receipt")
-		}
-		uploaded[info.ID] = true
-		artifact.FileID = info.ID
-		artifact.Path = "snapshot/" + artifact.ArtifactID + "/" + artifact.Name
 		output.Files = append(output.Files, artifact)
+	}
+	if len(queued) != 0 {
+		p.UploadPending = func(ctx context.Context, artifact *attachments.Artifact) error {
+			data, ok := queued[artifact.ArtifactID]
+			if !ok || artifact.FileID != "" || artifact.SHA256 != attachments.Hash(data) {
+				return delivery.ErrConflict
+			}
+			delete(queued, artifact.ArtifactID)
+			return send(ctx, artifact, data)
+		}
 	}
 	return output, nil
 }

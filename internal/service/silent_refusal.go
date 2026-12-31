@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
@@ -44,6 +45,37 @@ func (e *Engine) recordGroupRefusal(ctx context.Context, key conversation.Key, p
 		}
 		versions = append(versions, waitingVersion(key, post))
 	}
+	if err := e.saveRefusal(ctx, key, versions); err != nil {
+		return err
+	}
+	if e.logger != nil {
+		e.logger.Warn("access_refusal", "transport", "mattermost", "status", "403", "receipt", mattermost.RefusalID(versions))
+	}
+	e.clear(key)
+	return nil
+}
+
+// A refusal can only veto an output. It does not settle a delivery or
+// authorize a retry. The per-run domain never matches an input version.
+type outputRefusal struct {
+	key             string
+	observed, saved bool
+}
+
+// Core did not acknowledge a verified revocation. Keep that denial in
+// memory until Core or the bot's private preferences confirm it.
+func (e *Engine) saveOutputRefusal(ctx context.Context, key conversation.Key, hash string) error {
+	e.pendingOutputRefusals.Store(hash, struct{}{})
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := e.saveRefusal(ctx, key, []string{hash}); err != nil {
+		return err
+	}
+	e.pendingOutputRefusals.Delete(hash)
+	return nil
+}
+
+func (e *Engine) saveRefusal(ctx context.Context, key conversation.Key, versions []string) error {
 	// A successful HTTP status alone cannot establish that the preference
 	// was saved. A read also settles a write whose response was lost.
 	writeErr := e.MM.SaveAccessRefusal(ctx, e.Bot.ID, key.External(), versions)
@@ -54,9 +86,5 @@ func (e *Engine) recordGroupRefusal(ctx context.Context, key conversation.Key, p
 		}
 		return errors.New("private refusal readback mismatch")
 	}
-	if e.logger != nil {
-		e.logger.Warn("access_refusal", "transport", "mattermost", "status", "403", "receipt", mattermost.RefusalID(versions))
-	}
-	e.clear(key)
 	return nil
 }

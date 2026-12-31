@@ -322,9 +322,10 @@ Assistant.
 	if err = e.publish(t.Context(), pub, oldSession, busy, w); err == nil || mm.calls != 0 {
 		t.Fatal("missing drain guard", err, mm.calls)
 	}
-	if err = e.publish(t.Context(), pub, session, r, w); err != nil || mm.calls != 1 {
-		t.Fatal("private subset publish", err, mm.calls)
+	if err = e.publish(t.Context(), pub, session, r, w); !errors.Is(err, errReviewPending) || mm.calls != 0 || mm.reads <= reads {
+		t.Fatal("unconfirmed private audience", err, mm.calls)
 	}
+	reads = mm.reads
 	mm.audience = append(slices.Clone(before), strings.Repeat("z", 26))
 	if err = e.participantOutput(t.Context(), w, key, current); err != nil || mm.reads != reads {
 		t.Fatal("new members must not reopen an admitted run", err)
