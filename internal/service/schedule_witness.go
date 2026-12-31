@@ -151,12 +151,20 @@ func (e *Engine) observeSchedule(ctx context.Context, p registeredOccurrence) (*
 	}
 	key := conversation.Key{Source: e.SourceID, Workflow: w.ID, Channel: p.Chat, Root: thread}
 	roster, observed, err := e.confirmAudience(ctx, *w, key)
+	// The initial membership check already consults the live directory.
+	// Preserve a confirmed refusal at either read, never a partial roster.
+	if errors.Is(err, errObservedDenial) {
+		return nil, agentcontract.Assignment{}, errObservedDenial
+	}
 	if err != nil {
 		return nil, agentcontract.Assignment{}, denied
 	}
 	// Use one directory projection for both the service scope and the
 	// signed readers. Only the per-request workflow copy receives it.
 	resolved, err := resolveLiveHumans(ctx, *w.Access, roster)
+	if errors.Is(err, errObservedDenial) {
+		return nil, agentcontract.Assignment{}, errObservedDenial
+	}
 	if err != nil {
 		return nil, agentcontract.Assignment{}, denied
 	}

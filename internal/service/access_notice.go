@@ -193,6 +193,18 @@ func (e *Engine) accessNotice(ctx context.Context, w config.Workflow, p *deliver
 				}
 			}
 		}
+		if waiting {
+			// A waiting notice must never veto the question. Record only its send attempt.
+			seen, err := e.MM.AccessRefusals(ctx, e.Bot.ID, p.Key.External())
+			if err != nil {
+				return err
+			}
+			ready := attachments.ObjectHash([]any{"mark:waiting", group, part.Receipt.Part})
+			if err := e.publishDirectNotice(ctx, &safe, part, ready, seen); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := safe.Publish(ctx, part); err != nil {
 			return err
 		}
@@ -343,6 +355,15 @@ func (e *Engine) directRefusal(ctx context.Context, w config.Workflow, pub *deli
 	part := parts[0]
 	part.Receipt.TriggerIDs = []string{post.ID}
 	part.Receipt.InputVersions = []conversation.Version{conversation.PostVersion(post)}
+	safe.BeforeCreate = func(ctx context.Context) error {
+		return e.checkDirectRefusal(ctx, key, post, seen)
+	}
+	return e.publishDirectNotice(ctx, &safe, part, ready, seen)
+}
+
+func (e *Engine) publishDirectNotice(ctx context.Context, safe *delivery.Publisher, part delivery.Part, ready string, seen map[string]bool) error {
+	key, check := safe.Key, safe.BeforeCreate
+	defer func() { safe.BeforeCreate = check }()
 	// A definitive HTTP 429 is the only result that reopens an attempt.
 	attempt := attachments.Hash([]byte("sending:" + ready))
 	retry := attachments.Hash([]byte("429:" + attempt))
@@ -356,7 +377,7 @@ func (e *Engine) directRefusal(ctx context.Context, w config.Workflow, pub *deli
 		if seen[attempt] {
 			return delivery.ErrUnconfirmed
 		}
-		if err := e.checkDirectRefusal(ctx, key, post, seen); err != nil {
+		if err := check(ctx); err != nil {
 			return err
 		}
 		if err := e.saveRefusal(ctx, key, []string{attempt}); err != nil {

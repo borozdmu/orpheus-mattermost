@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -141,6 +142,17 @@ func (e *Engine) deliveryClaims(ctx context.Context, p registeredOccurrence, v a
 		return nil, false
 	}
 	_, task, err := e.observeSchedule(ctx, p)
+	if errors.Is(err, errObservedDenial) && p.participants() {
+		// Sign only a negative observation for this completed occurrence.
+		// No audience or authority to send is asserted.
+		return map[string]any{
+			"workspace_id": v.WorkspaceID, "schedule_id": v.ScheduleID, "occurrence_id": v.OccurrenceID, "scheduled_at": v.ScheduledAt,
+			"registration_sha256": v.RegistrationSHA256, "target_sha256": v.TargetSHA256, "intent_sha256": v.IntentSHA256,
+			"session_id": v.SessionID, "run_id": v.RunID, "payload_sha256": payload,
+			"source": e.SourceID, "bot": e.Bot.ID, "chat": p.Chat, "topic": p.RootID,
+			"owner": deliveryReader{ID: p.Actor, PrincipalID: p.Principal}, "denial": "agent_access_denied",
+		}, false
+	}
 	if err != nil || !task.Audience.Complete || task.Audience.ChannelID != p.Chat {
 		return nil, false
 	}
@@ -241,7 +253,7 @@ func (h *addressWitness) deliveryAudience(w http.ResponseWriter, r *http.Request
 	ctx, timeout := context.WithTimeout(ctx, 3500*time.Millisecond)
 	defer timeout()
 	claims, ok := rt.Engine.deliveryClaims(ctx, p, v, q.PayloadSHA256)
-	if !ok {
+	if !ok && claims["denial"] != "agent_access_denied" {
 		deny()
 		return
 	}

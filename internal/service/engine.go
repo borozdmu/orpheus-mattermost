@@ -86,11 +86,14 @@ type queuedInput struct {
 }
 
 type Engine struct {
+	heldPost      string         // immutable, never a post version or a grant
 	checkedInputs []checkedInput // immutable after closed startup
 	initialFiles  sync.Map       // original authorized bodies for the checked posts
 	released      bool           // only the approved transition uses original receipts
 
 	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
+
+	verifiedCancellations sync.Map // original run -> native post, once per receiver
 
 	readerClaims     sync.Map
 	logger           *slog.Logger
@@ -154,6 +157,10 @@ func (e *Engine) clear(key conversation.Key) {
 func (e *Engine) queues() (inputs, outputs int, uncertain time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// This hold outlives scans, visibility and admission of other messages.
+	if e.heldPost != "" {
+		inputs++
+	}
 	for _, q := range e.inputQueue {
 		inputs += q.count
 	}
@@ -217,7 +224,7 @@ func hookOutput(s conversation.Session, r conversation.Run, env conversation.Env
 	return attachments.Output{}, errors.New("export result unknown")
 }
 func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversation.Session, r conversation.Run, w config.Workflow) (result error) {
-	env, err := contract(s, r)
+	env, initial, err := initialInput(s, r)
 	if err == nil && env.Report != nil {
 		return nil
 	}
@@ -592,6 +599,30 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		if handled, err := p.ReconcileLegacyFailure(ctx, s.ID, r, env.Render, cost); handled {
 			return err
 		}
+		// Historical Finance notices could be posted without a Core attempt.
+		// A missing post after access recovers cannot authorize another write.
+		if w.AgentID == "finance" && refusal != nil && r.Status == "cancelled" && r.StopReason != "token_limit" &&
+			initial.Delivery == "rejected" && !env.CancellationJournal {
+			for _, part := range delivery.Parts(p.Key, s.ID, r.ID, "run_status", appendCost(text), env.Render, nil) {
+				part.Receipt.CostFooter = frozenCost
+				reply, err := p.ReconcileCancellation(ctx, part)
+				if err == nil && reply != "" && part.Receipt.Parts == 1 {
+					err = e.verifyCancellation(w, p.Key, env, initial, r.ID, reply)
+				}
+				if err != nil {
+					if errors.Is(err, delivery.ErrUnconfirmed) {
+						e.mu.Lock()
+						pending := e.outputQueue[r.ID]
+						e.mu.Unlock()
+						if !pending {
+							trace.observe(part.Receipt, "", false, err)
+						}
+					}
+					return err
+				}
+			}
+			return nil
+		}
 		return send("run_status", appendCost(text), nil)
 	}
 	if !hasAnswer && !stopped {
@@ -770,6 +801,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
+	if e.heldPost != "" {
+		known, _ := snapshot.Known()
+		if known[e.heldPost] {
+			return errPairUnproved
+		}
+	}
 	// Separate single-answer sessions before the ordinary continuation,
 	// publication and history paths. Their external key still owns the question.
 	var replies []conversation.Session
@@ -848,6 +885,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		return err
 	}
+	e.excludeHeld(p)
 	if run != nil && run.Status == "running" && !run.CancelRequested && !w.Draining && w.ParticipantRouting {
 		if _, ok := e.API.(decisionAPI); ok {
 			e.observeDecisions(ctx, w, p, *current, *run)
@@ -926,6 +964,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if run != nil && !w.OrdinaryUse() {
 		_ = e.MM.Typing(ctx, key.Channel, key.Root)
 	}
+	e.excludeHeld(p)
 	if w.Draining {
 		traceFrom(ctx).log("queue", "waiting", "draining")
 		return nil
@@ -1536,6 +1575,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				return waitingAudience{err}
 			}
 			return err
+		}
+		if w.AgentID == "finance" && w.ParticipantRouting && frozen.Envelope.Kind == "initial" && frozen.Envelope.Report == nil {
+			frozen.Envelope.CancellationJournal = true
 		}
 	}
 	if w.RetryThreadAccess {

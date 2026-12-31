@@ -417,7 +417,7 @@ func readStartup(dir string) (request, error) {
 	return q, nil
 }
 
-func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage {
+func pairBinding(e *Engine, q request) pairStage {
 	scope, ok := aliases(q)
 	raw, err := json.Marshal(scope)
 	if !ok || err != nil || sum(raw) != startupPin {
@@ -433,7 +433,7 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 		return "history_namespaces"
 	}
 	if w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting ||
-		!strings.HasPrefix(w.Mattermost.BaseURL, "https://") || w.Draining || w.AdmissionCheckpoint != nil ||
+		!strings.HasPrefix(w.Mattermost.BaseURL, "https://") || w.AdmissionCheckpoint != nil ||
 		w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != e.Bot.ID {
 		return "workflow"
 	}
@@ -442,6 +442,17 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 	}
 	if e.API == nil {
 		return "core_client"
+	}
+	return ""
+}
+
+func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage {
+	if failed := pairBinding(e, q); failed != "" {
+		return failed
+	}
+	// Only the passive hold can be proved while admission is paused.
+	if e.Config.Workflows[0].Draining {
+		return "workflow"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -466,12 +477,25 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 	return ""
 }
 
+// Match the native ID within this bot's source even if the current
+// post claims a different root. Do not remove any other thread history.
+func (e *Engine) excludeHeld(p *delivery.Publisher) {
+	if e.heldPost == "" {
+		return
+	}
+	held := func(post mattermost.Post) bool { return post.ID == e.heldPost }
+	if slices.ContainsFunc(p.Posts, held) {
+		p.Posts = slices.DeleteFunc(slices.Clone(p.Posts), held)
+	}
+}
+
 // Check only the pinned trigger. Subsequent posts in the same thread
 // are independent. Never turn a later observation into a new baseline.
 func (e *Engine) confirmCheckedInput(ctx context.Context, key conversation.Key, triggers []string, posts []mattermost.Post) error {
 	if e.released {
 		for _, id := range triggers {
-			if reviewedOrigin(key, id) && !slices.ContainsFunc(posts, func(p mattermost.Post) bool { return p.ID == id }) {
+			if (e.heldPost != "" && id == e.heldPost) ||
+				reviewedOrigin(key, id) && !slices.ContainsFunc(posts, func(p mattermost.Post) bool { return p.ID == id }) {
 				return inputStep("input_source_changed")
 			}
 		}
@@ -513,7 +537,23 @@ func (m *Manager) startup(ctx context.Context) error {
 		e = c.runtime.Engine
 	}
 	initial, err := readStartup(dir)
-	if err != nil || initial.Posts != nil {
+	if err != nil {
+		return errPairUnproved
+	}
+	// A previously released pair, not a new check. The second post has
+	// no trusted baseline. The protected record grants no admission and
+	// deliberately cannot start an older receiver.
+	if initial.Phase == "held" {
+		if pairBinding(e, initial) != "" || e.SourceID != e.Config.Workflows[0].Mattermost.Source(e.Bot.ID) {
+			return errPairUnproved
+		}
+		e.heldPost = initial.Posts[1].ID
+		e.released = true
+		raw, _ := json.Marshal(initial)
+		m.Logger.Info("counsel_transition_v1", "operation", initial.Operation, "result", "held", "binding", sum(raw))
+		return nil
+	}
+	if initial.Posts != nil {
 		return errPairUnproved
 	}
 	if initial.Phase == "released" {

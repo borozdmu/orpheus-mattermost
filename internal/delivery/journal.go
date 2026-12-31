@@ -2,6 +2,8 @@ package delivery
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"slices"
 
@@ -107,6 +109,64 @@ func (p *Publisher) reconcileReceipt(ctx context.Context, r Receipt, reply strin
 		p.Observe(r, reply, false, err)
 	}
 	return err
+}
+
+// ReconcileCancellation checks existing evidence only. Never claim or send.
+// A nonempty reply identifies a native receipt with no Core attempt.
+func (p *Publisher) ReconcileCancellation(ctx context.Context, part Part) (string, error) {
+	post, receipt, found, err := p.find(part)
+	if err != nil {
+		return "", err
+	}
+	a, ok := p.prior(part.Receipt)
+	if ok && (a.AttemptID == uuid.Nil || a.Part != part.Receipt.Part || a.Parts != part.Receipt.Parts) {
+		return "", ErrUnconfirmed
+	}
+	if ok && a.Status == "confirmed" {
+		if a.Reason != "receipt_verified" || a.ReplyID == nil || !config.ValidID(*a.ReplyID) {
+			return "", ErrUnconfirmed
+		}
+		if !found {
+			return "", nil
+		}
+	}
+	if !found || !config.ValidID(post.ID) {
+		return "", ErrUnconfirmed
+	}
+	if len(p.Attempts) == 0 {
+		// A missing part index also decodes to zero. Require explicit receipt
+		// fields and run the read-only audit on this exact post, not the thread.
+		var fields struct {
+			Receipt
+			Part        *int           `json:"part"`
+			Attachments jsontext.Value `json:"attachments"`
+		}
+		if post.ID == p.Key.Root || post.RootID != p.Key.Root || post.CreateAt <= 0 ||
+			jsonv2.Unmarshal(post.Props[Property], &fields, jsonv2.RejectUnknownMembers(true)) != nil || fields.Part == nil || len(fields.Attachments) == 0 {
+			return "", ErrUnconfirmed
+		}
+		// A native post ID and the part layout must each be unambiguous.
+		matches := 0
+		for _, other := range p.Posts {
+			if other.ID == post.ID {
+				matches++
+				continue
+			}
+			if v, ok := p.receipt(other); ok && v.RunID == receipt.RunID && v.MessageID == receipt.MessageID &&
+				(v.SessionID != receipt.SessionID || v.Parts != receipt.Parts || v.Part < 0 || v.Part >= receipt.Parts) {
+				return "", ErrConflict
+			}
+		}
+		if matches != 1 {
+			return "", ErrConflict
+		}
+		audit, err := NewAudit([]mattermost.Post{post}, p.Key, p.BotID)
+		if err != nil || audit.Verify(ctx, p.MM, part) != nil {
+			return "", ErrUnconfirmed
+		}
+		return post.ID, nil
+	}
+	return "", p.reconcileReceipt(ctx, receipt, post.ID)
 }
 
 // AudienceRevoked is scoped to the delivery records of one accepted run.

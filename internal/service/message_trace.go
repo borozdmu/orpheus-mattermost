@@ -176,6 +176,28 @@ func submissionResult(code string) (string, string, string) {
 	}
 }
 
+// A verified historical notice is not a new delivery. Recheck the binding
+// on every observation, even after this process has logged the receipt.
+func (e *Engine) verifyCancellation(w config.Workflow, key conversation.Key, env conversation.Envelope, initial conversation.Message, run, reply string) error {
+	id, err := uuid.Parse(run)
+	if err != nil || id == uuid.Nil || id.String() != run || !config.ValidID(env.Anchor) || reply == env.Anchor || initial.ExternalKey != key.MessageKey(env.Anchor) {
+		return delivery.ErrUnconfirmed
+	}
+	if _, err := e.signedThreadInput(w, key, env); err != nil {
+		return delivery.ErrUnconfirmed
+	}
+	if previous, seen := e.verifiedCancellations.LoadOrStore(run, reply); seen {
+		if previous != reply {
+			return delivery.ErrConflict
+		}
+		return nil
+	}
+	trace := e.trace(key, env.Anchor)
+	trace.run = run
+	trace.record("delivery", "verified", "cancellation_receipt_verified", reply)
+	return nil
+}
+
 // A run can contain multiple accepted user batches. A quoted or deferred post
 // is context only and must never be reported as having started this run.
 func (e *Engine) outputTrace(env conversation.Envelope, s conversation.Session, run string) messageTrace {
