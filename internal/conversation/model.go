@@ -76,7 +76,9 @@ func (k Key) Invocation(anchor string) uuid.UUID {
 }
 
 type Envelope struct {
-	SingleReply bool `json:"single_reply,omitempty"`
+	// Set only at initial admission under mandatory cancellation journaling.
+	CancellationJournal bool `json:"cancellation_journal,omitempty"`
+	SingleReply         bool `json:"single_reply,omitempty"`
 	// Digests of unaccepted mentions skipped when the author left the group.
 	WaitingMentions []string `json:"waiting_mentions,omitempty"`
 	// Freeze the chat choice with this request. Historical message metadata

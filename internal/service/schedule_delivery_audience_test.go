@@ -40,6 +40,7 @@ type deliveryFixture struct {
 	keys         addressKeys
 	request      deliveryEvidenceRequest
 	ownerAccount atomic.Int64
+	refuseLookup atomic.Bool
 }
 
 func (f *deliveryFixture) directory(t *testing.T) {
@@ -62,6 +63,12 @@ func (f *deliveryFixture) directory(t *testing.T) {
 		var result any
 		switch req.Method {
 		case "external.resolve_audience_accounts":
+			if f.refuseLookup.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "request_id": req.ID,
+					"error": map[string]string{"code": "agent_access_denied"}})
+				return
+			}
 			accounts := map[string]int64{}
 			for _, id := range req.Params.IDs {
 				accounts[id] = users[id]
@@ -239,6 +246,9 @@ func (f *deliveryFixture) ask(t *testing.T, q deliveryEvidenceRequest, want int,
 		RequestSHA string `json:"request_sha256"`
 		Expires    int64  `json:"expires_at"`
 		Claims     struct {
+			Denial              string
+			RunID               string `json:"run_id"`
+			Topic               string
 			Complete            bool
 			Route               map[string]string
 			Owner               deliveryReader
@@ -251,6 +261,14 @@ func (f *deliveryFixture) ask(t *testing.T, q deliveryEvidenceRequest, want int,
 		t.Fatal("invalid signed response")
 	}
 	c := reply.Claims
+	if f.refuseLookup.Load() {
+		if c.Denial != "agent_access_denied" || c.RunID != f.proof.RunID || c.Topic != f.reg.RootID ||
+			c.Owner.ID != f.reg.Actor || c.Complete || c.Readers != nil || c.Recipients != nil ||
+			bytes.Contains(body, []byte(f.run.FinalMessage.Text)) {
+			t.Fatal("refusal must bind the accepted run without authorizing any audience")
+		}
+		return
+	}
 	if !c.Complete || c.Route["topic"] != f.reg.RootID || c.Route["bot"] != f.mm.bot || c.Route["chat"] != f.reg.Chat || c.Owner.ID != f.reg.Actor ||
 		!slices.Equal(c.Readers, c.Recipients) || len(c.Readers) != len(f.mm.audience)-1 || c.Readers[0] != c.Owner || bytes.Contains(body, []byte(f.run.FinalMessage.Text)) {
 		t.Fatal("wrong readers, owner, thread or payload disclosure")
@@ -287,6 +305,17 @@ func TestScheduleDeliveryAudience(t *testing.T) {
 			f.ask(t, f.next(), 200, nil)
 		})
 	}
+}
+
+func TestScheduleDeliverySignedRefusal(t *testing.T) {
+	f := newDeliveryFixture(t, "P", uuid.New(), uuid.New(), uuid.New(), time.Now().Add(-time.Hour))
+	f.refuseLookup.Store(true)
+	f.ask(t, f.next(), 200, nil)
+	f.refuseLookup.Store(false)
+	f.mm.fail = true
+	f.ask(t, f.next(), 403, nil)
+	f.mm.fail = false
+	f.ask(t, f.next(), 200, nil)
 }
 
 func TestScheduleDeliveryBindsAcceptanceAndResult(t *testing.T) {
