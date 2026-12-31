@@ -530,9 +530,21 @@ permissions for the full audience at admission. A new task needs its own
 assignment. The accepted task retains its original permissions through renewal
 and answer delivery. Before uploading files or posting, the receiver verifies
 the sealed assignment, bot, original channel, thread and local channel type.
-It never reevaluates this run against a later roster. A registered receive-only
-service bot cannot author input. Reports keep their separate publication journal
-and source permits.
+For Finance and Counsel routes with registered service recipients, the
+receiver also compares the current audience with the signed roster and
+checks the readers before publication. This includes the two reviewed
+Counsel requests. A registered receive-only bot can read a reply but
+cannot submit a question, approve an action or grant access.
+
+Use the shared Core delivery journal (Orpheus #75) before enabling this
+receiver. A confirmed change of readers or a revoked permission closes
+the remaining parts of that answer (`audience_revoked`), even after a
+restart. An incomplete observation with no send in progress defers the
+answer until the receiver can verify access. Only the current sender can
+record `send_not_started` after a claim and before attempting a post.
+Neither outcome resubmits the question. Other eligible questions in the
+thread can proceed. Reports keep their own publication journal and
+source permits.
 
 Core records an attempt in the existing session operations journal before
 Mattermost receives a post. Only the winning claim can send. A missing response

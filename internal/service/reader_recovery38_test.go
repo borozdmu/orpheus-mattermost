@@ -60,7 +60,7 @@ func recoveryFixture(t *testing.T, i, minute int) (*Engine, *accessAPI, *readerM
 func TestReviewedRecovery38(t *testing.T) {
 	fixtureOrigins(t)
 	for i, minute := range []int{48, 53} {
-		for _, fault := range []string{"roster", "key"} {
+		for _, fault := range []string{"roster", "key_then_denied", "key"} {
 			t.Run(fmt.Sprintf("13%02d/%s", minute, fault), func(t *testing.T) {
 				e, a, m, k, w, src := recoveryFixture(t, i, minute)
 				e.API = recovery38Core{a}
@@ -75,7 +75,10 @@ func TestReviewedRecovery38(t *testing.T) {
 					t.Fatal("missing initial acceptance")
 				}
 				finishOrdinary(a, k)
-				prior := a.snapshot.Sessions[0].Runs[0].ID
+				const original = "Answer to the original question."
+				session := &a.snapshot.Sessions[0]
+				session.Messages[len(session.Messages)-1].Text = original
+				prior := session.Runs[0].ID
 				saved := slices.Clone(m.audience)
 				oldKey := os.Getenv("ORPHEUS_AUDIENCE_SECRET")
 				if fault == "roster" {
@@ -84,8 +87,13 @@ func TestReviewedRecovery38(t *testing.T) {
 					t.Setenv("ORPHEUS_AUDIENCE_SECRET", strings.Repeat("b", 32))
 				}
 				holdErr := poll()
-				if _, outputs, _ := e.queues(); !errors.Is(holdErr, errReviewPending) || outputs != 1 {
-					t.Errorf("held output lost or blocking: outputs=%d wait=%v", outputs, holdErr)
+				_, outputs, _ := e.queues()
+				if fault != "roster" {
+					if !errors.Is(holdErr, errReviewPending) || outputs != 1 {
+						t.Fatalf("technical hold lost: outputs=%d wait=%v", outputs, holdErr)
+					}
+				} else if holdErr != nil || outputs != 0 || !delivery.AudienceRevoked(a.snapshot.Sessions[0].Runs[0].Deliveries) {
+					t.Fatalf("changed roster must close only this output: outputs=%d wait=%v", outputs, holdErr)
 				}
 				if m.calls != 0 || len(a.attempts) != 1 {
 					t.Fatal("early release or duplicate")
@@ -100,36 +108,64 @@ func TestReviewedRecovery38(t *testing.T) {
 				proof := second.Envelope.AccessProof
 				if second.Envelope.Anchor != next || proof == nil || len(second.Envelope.TriggerIDs) != 1 ||
 					strings.Contains(joinedInput(second.Messages), "notice period") ||
-					slices.Contains(proof.AudienceSubjects, src.UserID) != (fault == "key") || !slices.Contains(proof.AudienceSubjects, reader86) {
+					slices.Contains(proof.AudienceSubjects, src.UserID) != (fault != "roster") || !slices.Contains(proof.AudienceSubjects, reader86) {
 					t.Fatal("wrong new audience or input")
 				}
 				finishOrdinary(a, k)
 				err = poll()
-				if m.calls != 1 || len(a.attempts) != 2 || m.posts[len(m.posts)-1].RootID != k.Root {
+				reply := m.posts[len(m.posts)-1]
+				if m.calls != 1 || len(a.attempts) != 2 || reply.ChannelID != k.Channel || reply.RootID != k.Root || reply.Message != ordinaryAnswer {
 					t.Fatalf("no independent reply calls=%d err=%v", m.calls, err)
 				}
 				m.audience = saved
 				t.Setenv("ORPHEUS_AUDIENCE_SECRET", oldKey)
-				// Both accounts have valid profiles, but the Provider withdraws access.
-				roster := &currentRoster{t: t, ids: []string{author86, reader86}, denied: true}
+				// A restored key alone permits recovery. A confirmed denial is final for this run.
+				roster := &currentRoster{t: t, ids: []string{author86, reader86}, denied: fault == "key_then_denied"}
 				accountDirectoryHTTP = &http.Client{Transport: localRoundTrip(roster.directory)}
-				_ = poll()
-				if m.calls != 1 || len(a.attempts) != 2 || roster.checks == 0 {
-					t.Fatal("output despite revoked member, missing recheck or repeat")
-				}
-				roster.denied = false
-				roster.checks = 0
-				m.loseReply = true
-				for range 3 {
+				wantCalls := 1
+				if fault == "key" {
+					wantCalls = 2
+					m.loseReply = true
 					err = poll()
+					post := m.posts[len(m.posts)-1]
+					pending := a.snapshot.Sessions[0].Runs[0].Deliveries
+					if err != nil || len(pending) != 1 || pending[0].Status != "uncertain" ||
+						pending[0].Reason != "send_unconfirmed" || roster.checks < 2 || m.calls != 2 ||
+						post.ChannelID != k.Channel || post.RootID != k.Root || post.Message != original {
+						t.Fatalf("unconfirmed recovery calls=%d checks=%d err=%v journal=%v", m.calls, roster.checks, err, pending)
+					}
+				} else {
+					err = poll()
+					if err != nil || m.calls != 1 || (roster.checks > 0) != roster.denied ||
+						!delivery.AudienceRevoked(a.snapshot.Sessions[0].Runs[0].Deliveries) {
+						t.Fatalf("denial not retained calls=%d checks=%d err=%v", m.calls, roster.checks, err)
+					}
+					roster.denied = false
 				}
-				if err != nil || m.calls != 2 || roster.checks < 2 || len(a.attempts) != 2 || len(m.private) != 0 || a.snapshot.Sessions[0].Runs[0].ID != prior {
-					t.Fatalf("after recovery calls=%d attempts=%d err=%v", m.calls, len(a.attempts), err)
+				roster.checks = 0
+				for range 3 {
+					if err := poll(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if m.calls != wantCalls || fault != "key" && roster.checks != 0 || len(a.attempts) != 2 || len(m.private) != 0 || a.snapshot.Sessions[0].Runs[0].ID != prior {
+					t.Fatalf("after recovery calls=%d attempts=%d checks=%d", m.calls, len(a.attempts), roster.checks)
 				}
 				for _, s := range a.snapshot.Sessions {
 					for _, run := range s.Runs {
-						if len(run.Deliveries) != 1 || run.Deliveries[0].Status != "confirmed" {
-							t.Fatal("lost receipt")
+						if run.ID == prior && fault != "key" {
+							if len(run.Deliveries) != 1 || !delivery.AudienceRevoked(run.Deliveries) {
+								t.Fatal("missing durable denial")
+							}
+							continue
+						}
+						id := reply.ID
+						if run.ID == prior {
+							id = m.posts[len(m.posts)-1].ID
+						}
+						if len(run.Deliveries) != 1 || run.Deliveries[0].Status != "confirmed" ||
+							run.Deliveries[0].ReplyID == nil || *run.Deliveries[0].ReplyID != id {
+							t.Fatal("lost or mismatched receipt")
 						}
 					}
 				}

@@ -230,6 +230,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	if err != nil {
 		return err
 	}
+	var protectedAnswer bool
 	// The old receiver drains before cutover. It did not persist attempts in
 	// Core, so historical output (including a deleted receipt) must never be
 	// reinterpreted as permission to claim, upload a file or send a notice.
@@ -240,6 +241,10 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			if err != nil {
 				return delivery.ErrBinding
 			}
+		}
+		protectedAnswer = task.ContinuousRun && (task.Agent == "counsel" || task.Agent == "finance") && task.MattermostReply == nil
+		if protectedAnswer && delivery.AudienceRevoked(r.Deliveries) {
+			return nil // no upload, repair, alternate route or later fragment
 		}
 		if !task.UsesDeliveryJournal() {
 			if r.Terminal() {
@@ -277,6 +282,10 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	}
 	if w.Access != nil {
 		defer func() {
+			if protectedAnswer && errors.Is(result, delivery.ErrRejected) && delivery.AudienceRevoked(p.Attempts) {
+				result = nil // durable refusal, no pending work for this run
+				return
+			}
 			if errors.Is(result, errReviewPending) {
 				result = errReviewPending
 				return
@@ -302,6 +311,15 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		p.BeforeCreate = func(ctx context.Context) error {
 			if w.ParticipantRouting {
 				err := e.participantOutput(ctx, w, p.Key, env)
+				if err != nil && protectedAnswer && (w.AgentID == "finance" || recheckParticipantOutput(w, p.Key, env.Anchor)) {
+					if errors.Is(err, delivery.ErrAudienceRevoked) {
+						return err
+					}
+					if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok && (mm.Status == 429 || mm.RetryAfter > 0) {
+						return errors.Join(delivery.ErrCheckUnavailable, err)
+					}
+					return errors.Join(errReviewPending, delivery.ErrCheckUnavailable, err)
+				}
 				if err != nil && r.Status == "completed" && reviewedQuestion(p.Key, env.Anchor) {
 					if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok && (mm.Status == 429 || mm.RetryAfter > 0) {
 						return err
@@ -433,6 +451,12 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 			output, err = hookOutput(s, r, env, e.Bot.ID)
 		}
 		if err != nil {
+			if errors.Is(err, delivery.ErrAudienceRevoked) {
+				return p.RevokeExport(ctx, s.ID, r.ID)
+			}
+			if errors.Is(err, delivery.ErrCheckUnavailable) {
+				return err
+			}
 			// A temporary read error is not a permanent export failure.
 			// A notice would suppress this run's originals on every retry.
 			if original && errors.Is(err, delivery.ErrUnconfirmed) {

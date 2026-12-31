@@ -18,7 +18,8 @@ func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
 			e, a, mm, _, key, w := protectedFixture(t)
 			root := mm.posts[0]
 			corporateDirectory(t)
-			e.SourceID = key.Source
+			e.SourceID = w.Mattermost.Source(e.Bot.ID)
+			key.Source = e.SourceID
 			w.AgentID = "finance"
 			w.Access.VerifyAccountCards = true
 			w.Access.ScopeContext = map[string]any{"agent_id": "finance", "policy_space_id": "finance-test"}
@@ -75,6 +76,7 @@ func TestDeferredRootWaitsForExplicitThreadRequest(t *testing.T) {
 				mm.channel.Shared = ""
 			}
 			fresh := strings.Repeat("z", 26)
+			e.Config.Workflows[0] = w
 			appendAccessPost(mm, key, fresh, author, "@orpheus please continue", 3000)
 			err := e.Thread(t.Context(), w, key, mm.channel, true)
 			if mode == "missing card" || mode == "unknown locality" {
