@@ -382,23 +382,31 @@ var startupPin = "ce210bdec8c87a5ba0b6d7ea3202f37f09073dbc450f6d1e9db95e9c54bed5
 
 const startupFile = ".counsel-transition-v1"
 
-func readStartup(dir string) (request, error) {
-	var q request
+func startupBytes(dir string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(filepath.Join(dir, startupFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return q, errPairUnproved
+		return nil, errPairUnproved
 	}
 	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 4096 || st.Mode().Perm() != 0440 {
-		return q, errPairUnproved
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > limit || st.Mode().Perm() != 0440 {
+		return nil, errPairUnproved
 	}
 	file := st.Sys().(*syscall.Stat_t)
 	if file.Nlink != 1 || file.Uid != 0 && int(file.Uid) != os.Geteuid() {
-		return q, errPairUnproved
+		return nil, errPairUnproved
 	}
 	b := make([]byte, st.Size())
-	if n, err := f.ReadAt(b, 0); err != nil || n != len(b) || json.Unmarshal(b, &q) != nil {
+	if n, err := f.ReadAt(b, 0); err != nil || n != len(b) {
+		return nil, errPairUnproved
+	}
+	return b, nil
+}
+
+func readStartup(dir string) (request, error) {
+	var q request
+	b, err := startupBytes(dir, 4096)
+	if err != nil || json.Unmarshal(b, &q) != nil {
 		return q, errPairUnproved
 	}
 	canonical, err := json.Marshal(q)
@@ -465,10 +473,17 @@ func (m *Manager) startup(ctx context.Context) error {
 		required = required || w.AgentID == "counsel" || w.ID == "counsel-mattermost-participants"
 	}
 	dir := m.Config.WorkflowsDir
+	pin, spelled := os.LookupEnv(holdPin)
 	if !required {
-		if _, err := os.Lstat(filepath.Join(dir, startupFile)); errors.Is(err, os.ErrNotExist) {
-			return nil
+		if !spelled {
+			if _, err := os.Lstat(filepath.Join(dir, startupFile)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return errPairUnproved
 		}
+		return m.restoreHolds(ctx, dir, pin)
+	}
+	if spelled {
 		return errPairUnproved
 	}
 	if len(m.connections) != 1 || len(m.Config.Workflows) != 1 {
@@ -538,5 +553,14 @@ func (m *Manager) startup(ctx context.Context) error {
 		}
 		checked = next.Posts
 		log.Info(event, "result", "matched")
+	}
+}
+func (e *Engine) excludeHeld(p *delivery.Publisher) {
+	if len(e.heldPosts) == 0 {
+		return
+	}
+	held := func(post mattermost.Post) bool { return e.heldPosts[post.ID] }
+	if slices.ContainsFunc(p.Posts, held) {
+		p.Posts = slices.DeleteFunc(slices.Clone(p.Posts), held)
 	}
 }

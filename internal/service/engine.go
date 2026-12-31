@@ -81,6 +81,8 @@ type VoiceTranscriber interface {
 }
 
 type Engine struct {
+	heldPosts             map[string]bool
+	verifiedCancellations sync.Map // original run -> native post, once per receiver
 	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
 
 	readerClaims     sync.Map
@@ -145,6 +147,7 @@ func (e *Engine) clear(key conversation.Key) {
 func (e *Engine) queues() (inputs, outputs int, uncertain time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	inputs += len(e.heldPosts)
 	for _, count := range e.inputQueue {
 		inputs += count
 	}
@@ -206,7 +209,7 @@ func hookOutput(s conversation.Session, r conversation.Run, env conversation.Env
 	return attachments.Output{}, errors.New("export result unknown")
 }
 func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversation.Session, r conversation.Run, w config.Workflow) (result error) {
-	env, err := contract(s, r)
+	env, initial, err := initialInput(s, r)
 	if err == nil && env.Report != nil {
 		return nil
 	}
@@ -578,10 +581,31 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		hasAnswer = true
 	}
 	if text := delivery.Failure(r, env.Render); text != "" {
-		if err = send("run_status", appendCost(text), nil); err != nil {
-			return err
+		// Historical participant notices could be posted without a Core attempt.
+		// A missing post after access recovers cannot authorize another write.
+		if refusal != nil && r.Status == "cancelled" && r.StopReason != "token_limit" &&
+			initial.Delivery == "rejected" && !env.CancellationJournal {
+			for _, part := range delivery.Parts(p.Key, s.ID, r.ID, "run_status", appendCost(text), env.Render, nil) {
+				part.Receipt.CostFooter = frozenCost
+				reply, err := p.ReconcileCancellation(ctx, part)
+				if err == nil && reply != "" && part.Receipt.Parts == 1 {
+					err = e.verifyCancellation(w, p.Key, env, initial, r.ID, reply)
+				}
+				if err != nil {
+					if errors.Is(err, delivery.ErrUnconfirmed) {
+						e.mu.Lock()
+						pending := e.outputQueue[r.ID]
+						e.mu.Unlock()
+						if !pending {
+							trace.observe(part.Receipt, "", false, err)
+						}
+					}
+					return err
+				}
+			}
+			return nil
 		}
-		return nil
+		return send("run_status", appendCost(text), nil)
 	}
 	if !hasAnswer && !stopped {
 		if err = send("empty_result", appendCost("Run finished without a text answer or files."), nil); err != nil {
@@ -756,6 +780,14 @@ func (e *Engine) Thread(ctx context.Context, w config.Workflow, key conversation
 }
 
 func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversation.Key, channel mattermost.Channel, inScope bool, snapshot conversation.Snapshot) (result error) {
+	if len(e.heldPosts) > 0 {
+		known, _ := snapshot.Known()
+		for id := range known {
+			if e.heldPosts[id] {
+				return errPairUnproved
+			}
+		}
+	}
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
@@ -837,6 +869,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 		}
 		return err
 	}
+	e.excludeHeld(p)
 	if run != nil && run.Status == "running" && !run.CancelRequested && !w.Draining && w.ParticipantRouting {
 		if _, ok := e.API.(decisionAPI); ok {
 			e.observeDecisions(ctx, w, p, *current, *run)
@@ -915,6 +948,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if run != nil && !w.OrdinaryUse() {
 		_ = e.MM.Typing(ctx, key.Channel, key.Root)
 	}
+	e.excludeHeld(p)
 	if w.Draining {
 		traceFrom(ctx).log("queue", "waiting", "draining")
 		return nil
@@ -1491,6 +1525,9 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 			return err
 		}
+		if w.ParticipantRouting && frozen.Envelope.Kind == "initial" && frozen.Envelope.Report == nil {
+			frozen.Envelope.CancellationJournal = true
+		}
 	}
 	if w.RetryThreadAccess {
 		triggers, _ := snapshot.Known()
@@ -1532,6 +1569,11 @@ func canContinue(w config.Workflow, s conversation.Session) bool {
 const maxAttachmentClarifications = 32
 
 func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, current *conversation.Session, run *conversation.Run) error {
+	for _, id := range p.Envelope.TriggerIDs {
+		if e.heldPosts[id] {
+			return errPairUnproved
+		}
+	}
 	trace := e.trace(key, p.Envelope.TriggerIDs...)
 	trace.run = p.Run
 	ctx = trace.bind(ctx)
