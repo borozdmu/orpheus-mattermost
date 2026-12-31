@@ -26,6 +26,7 @@ type retry struct {
 	Failures       int
 	Permanent      bool // Stop reconciliation, but keep observing run capacity.
 	SnapshotFailed bool
+	FileWait       bool // A text mention may proceed while an earlier file is unavailable.
 	AudienceWait   bool // A fresh mention need not wait for an older admission retry.
 }
 type scheduled struct {
@@ -170,11 +171,13 @@ func (r *Runtime) event(event mattermost.Event) {
 		if event.Deleted && !slices.Contains(j.deletedIDs, p.ID) {
 			j.deletedIDs = append(j.deletedIDs, p.ID)
 		}
-		if j.Retry.AudienceWait && !j.Retry.Permanent && !event.Deleted &&
+		freshText := j.Retry.FileWait && len(p.FileIDs) == 0
+		if (j.Retry.AudienceWait || freshText) && !j.Retry.Permanent && !event.Deleted &&
 			candidateSkip(p, ch, *w, r.Engine.Bot, r.cfg.AutoContinueFrom) == "" &&
 			conversation.AddressesBot(p.Message, *w, r.Engine.Bot.Username) {
 			j.Retry.At = time.Time{}
 			j.Retry.AudienceWait = false
+			j.Retry.FileWait = false
 		}
 		switch {
 		case w.Draining:
@@ -248,6 +251,12 @@ func reloadCompatible(a, b config.Config) bool {
 	return config.ValidateStateRefs(b.Workflows) == nil && config.SameStateRefs(a.Workflows, b.Workflows) && a.KeepUnroutedPrivateMemberships == b.KeepUnroutedPrivateMemberships && a.Transcription == b.Transcription && a.Orpheus == b.Orpheus && a.AgentBoxAPIURL == b.AgentBoxAPIURL && a.AutoContinueFrom.Equal(b.AutoContinueFrom) && a.Listen == b.Listen && a.HTTPTimeout == b.HTTPTimeout && a.MaxRequestBytes == b.MaxRequestBytes
 }
 func errorClass(err error) string {
+	if failure, ok := errors.AsType[unsubmittedInput](err); ok {
+		if step, ok := errors.AsType[inputStep](failure.error); ok {
+			return string(step)
+		}
+		return "input_preparation"
+	}
 	switch {
 	case errors.Is(err, delivery.ErrConflict):
 		return "delivery_conflict"
@@ -515,9 +524,11 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	j.Order = r.sequence
 	j.Next = time.Now().Add(w.PollInterval.Value())
 	_, waiting := errors.AsType[waitingAudience](err)
-	if waiting {
+	_, unsubmitted := errors.AsType[unsubmittedInput](err)
+	if waiting || unsubmitted {
 		// Reconcile failed before any submission. Never release an uncertain run.
 		delete(r.active, key)
+		r.updateActiveRuns()
 		r.wakeCapacityWaiters()
 	}
 	reviewPending := errors.Is(err, errReviewPending)
@@ -532,6 +543,7 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		j.Retry.Failures++
 		j.Retry.SnapshotFailed = snapshotFailed
 		j.Retry.AudienceWait = waiting || reviewPending
+		j.Retry.FileWait = unsubmitted && r.Engine.waitingFile(key) != ""
 		delay := min(5*time.Minute, time.Second*time.Duration(1<<min(j.Retry.Failures, 8)))
 		delay += time.Duration(rand.Int64N(int64(delay/2) + 1))
 		if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok {
@@ -557,7 +569,7 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 		j.Retry = retry{Permanent: j.Retry.Permanent}
 		r.lastSuccess.Store(time.Now().Unix())
 		r.Engine.mu.Lock()
-		pending := r.Engine.inputQueue[key] > 0
+		pending := r.Engine.inputQueue[key].count > 0
 		_, frozen := r.Engine.pending[key]
 		r.Engine.mu.Unlock()
 		if !j.Retry.Permanent && !j.Dirty && !pending && !frozen && r.active[key] == 0 {
@@ -624,6 +636,11 @@ func (r *Runtime) observe(ctx context.Context, wg *sync.WaitGroup, key conversat
 	if old > r.active[key] || wasUnknown && len(r.unknown) == 0 {
 		r.wakeCapacityWaiters()
 	}
+	r.updateActiveRuns()
+}
+
+// Called with r.mu held, including when another thread observed a reservation.
+func (r *Runtime) updateActiveRuns() {
 	total := 0
 	for _, n := range r.active {
 		total += n

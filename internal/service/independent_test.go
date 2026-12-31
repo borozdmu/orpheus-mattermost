@@ -134,7 +134,7 @@ func TestIndependentVersionBoundToPendingPost(t *testing.T) {
 			changed.DeleteAt = 9999
 		}
 		builder := conversation.Builder{Source: mm, Config: e.Config, Workflow: w, Bot: e.Bot, ContextStart: boundary, TriggerOnly: true}
-		posts, resumed, err := e.independentMentions(t.Context(), &builder, key, mm.channel, []mattermost.Post{changed, mm.posts[1]}, core.snapshot)
+		posts, resumed, err := e.independentMentions(t.Context(), &builder, key, mm.channel, []mattermost.Post{changed, mm.posts[1]}, core.snapshot, "")
 		if err != nil || resumed != (change == "original") {
 			t.Fatal("version mismatch", change, err)
 		}

@@ -46,10 +46,12 @@ func startup86Fixture() *sample {
 }
 
 type offline struct {
-	s        *sample
-	mm, core int
-	mode     string
-	sessions int
+	dir        string
+	inputReads int
+	s          *sample
+	mm, core   int
+	mode       string
+	sessions   int
 }
 
 func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -132,6 +134,15 @@ func (o *offline) RoundTrip(r *http.Request) (*http.Response, error) {
 		case "/channels/" + s.ch.ID:
 			value = s.ch
 		default:
+			if strings.HasPrefix(path, "/users/"+s.me.ID+"/preferences/in1_") {
+				q, err := readStartup(o.dir)
+				if err != nil || q.Phase != "released" || o.core != 20 {
+					panic("input preference read before release")
+				}
+				// A failed read must never trigger a write or block discovery.
+				o.inputReads++
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			}
 			if strings.HasPrefix(path, "/users/"+s.me.ID+"/preferences/deny_") {
 				value = []any{}
 				if o.mode == "preference" {
@@ -235,7 +246,8 @@ func startupFixture(t *testing.T, dir, mode string, out io.Writer) (*Manager, *o
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := &offline{s: startup86Fixture(), mode: mode}
+	t.Setenv("ORPHEUS_AUDIENCE_SECRET", strings.Repeat("a", 32))
+	fake := &offline{s: startup86Fixture(), mode: mode, dir: dir}
 	if mode == "deleted" {
 		fake.s.posts[2].DeleteAt = 1
 	}
@@ -470,8 +482,8 @@ func TestClosedStartup(t *testing.T) {
 			if (err == nil) != (mode == "ok" || mode == "prior" || mode == "files") {
 				t.Fatal("unexpected startup status")
 			}
-			if err == nil && fake.core != 20 {
-				t.Fatal("missing or duplicate history reads")
+			if err == nil && (fake.core != 20 || fake.inputReads != 2) {
+				t.Fatal("missing or duplicate history or input receipt reads")
 			}
 			if (mode == "scope" || mode == "third" || mode == "badboot" || mode == "history" || mode == "early") && (fake.mm != 2 || fake.core != 0) {
 				t.Fatal("source read without permission")
@@ -482,7 +494,7 @@ func TestClosedStartup(t *testing.T) {
 				}
 			}
 			if mode == "files" {
-				if fake.mm != 26 || fake.sessions != 0 {
+				if fake.mm != 26+fake.inputReads || fake.sessions != 0 {
 					t.Fatal("unexpected read for native files")
 				}
 				verifyReleasedReplay(t, ctx, m, fake)

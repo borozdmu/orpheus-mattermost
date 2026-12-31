@@ -23,9 +23,20 @@ var localInputTransport = func() *http.Transport {
 	}}
 }
 
+// These fixed codes contain neither message details nor transport errors.
+type inputStep string
+
+func (s inputStep) Error() string { return string(s) }
+
+// Only the admission caller can establish that no submission was attempted.
+type unsubmittedInput struct{ error }
+
+var errLocalInputRejected = errors.New("local input rejected")
+
 // The local processor owns extraction and masking. The sandbox receives only
 // approved text. Never give it original attachments or a Mattermost credential.
-func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
+func (e *Engine) projectLocalInput(ctx context.Context, p *pending) error {
+	mm := e.MM
 	source, ok := mm.(attachments.InputSource)
 	if !ok {
 		return errors.New("local file source unavailable")
@@ -37,7 +48,7 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 	for _, item := range p.Messages {
 		post, err := mm.Post(ctx, item.PostID)
 		if err != nil || post.DeleteAt != 0 || post.Root() != p.Envelope.Root || post.ChannelID != p.Envelope.Channel || post.UserID != item.Subject.ID || !slices.Contains(p.Envelope.Versions, conversation.PostVersion(post)) || !slices.Contains(p.Envelope.TriggerIDs, post.ID) {
-			return errors.New("current input changed or crosses channel boundary")
+			return inputStep("input_source_changed")
 		}
 		if p.Workflow.OrdinaryUse() && len(post.FileIDs) != 0 {
 			return errors.New("ordinary conversation accepts text only")
@@ -46,7 +57,10 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 		if post.Message != "" {
 			s, err := transform("text/plain", []byte(post.Message))
 			if err != nil {
-				return err
+				if errors.Is(err, errLocalInputRejected) {
+					return inputStep("input_text_rejected")
+				}
+				return inputStep("input_text_processor")
 			}
 			body.WriteString(s)
 		}
@@ -55,17 +69,32 @@ func projectLocalInput(ctx context.Context, p *pending, mm MM) error {
 				return f.FileID == id && f.PostID == post.ID && f.ChannelID == post.ChannelID
 			})
 			if i < 0 || p.Envelope.Request.Files[i].Status != "" {
-				return errors.New("unverified attachment")
+				return inputStep("input_file_manifest")
 			}
 			f, b := attachments.Fetch(ctx, source, p.Envelope.Request, p.Envelope.Request.Files[i])
 			total += int64(len(b))
-			if f.Status != "ready" || total > p.Envelope.Request.Limits.MaxBatchBytes {
-				return errors.New("local attachment unavailable")
+			switch f.Status {
+			case "ready":
+			case "download_failed":
+				return inputStep("input_file_download")
+			case "file_limit_exceeded":
+				return inputStep("input_file_limit")
+			default:
+				return inputStep("input_file_unavailable")
+			}
+			if total > p.Envelope.Request.Limits.MaxBatchBytes {
+				return inputStep("input_batch_limit")
+			}
+			if err := e.checkInputFile(ctx, p.Envelope.Key(), f); err != nil {
+				return err
 			}
 			mime, _, _ := strings.Cut(f.MIME, ";")
 			s, err := transform(mime, b)
 			if err != nil {
-				return err
+				if errors.Is(err, errLocalInputRejected) {
+					return inputStep("input_file_rejected")
+				}
+				return inputStep("input_file_processor")
 			}
 			body.WriteString(projectionBoundary)
 			body.WriteString(s)
@@ -93,7 +122,7 @@ func localProjection(ctx context.Context) (func(string, []byte) (string, error),
 		}
 		defer func() { _ = res.Body.Close() }()
 		if res.StatusCode != 200 {
-			return "", errors.New("local input rejected")
+			return "", errLocalInputRejected
 		}
 		out, err := io.ReadAll(io.LimitReader(res.Body, 512*1024+1))
 		if err != nil || len(out) > 512*1024 || !utf8.Valid(out) {

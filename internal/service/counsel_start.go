@@ -163,7 +163,13 @@ func claimStage(s conversation.Snapshot, k conversation.Key, id string) pairStag
 	return ""
 }
 
-func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]string, pairStage) {
+// These observations identify inputs, never a reusable access grant.
+type checkedInput struct {
+	key                        conversation.Key
+	id, version, waiting, seal string
+}
+
+func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history, req request) ([]checkedInput, pairStage) {
 	if len(req.Posts) != 2 || len(cfg.Workflows) != 1 {
 		return nil, "pair_shape"
 	}
@@ -207,7 +213,7 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 	if err != nil || w == nil || w.ID != "counsel-mattermost-participants" || w.AgentID != "counsel" || !w.ParticipantRouting || w.OrdinaryUse() || w.Access == nil || !w.Access.VerifyAccountCards || w.Access.BotID != me.ID || w.Draining || w.AdmissionCheckpoint != nil {
 		return nil, "channel_route"
 	}
-	var result []string
+	var result []checkedInput
 	files := make(map[string]bool)
 	for _, r := range req.Posts {
 		if me.ID != r.Bot || !config.ValidID(r.ID) || !config.ValidID(r.Channel) || !config.ValidID(r.Root) {
@@ -325,7 +331,7 @@ func inspectPair(ctx context.Context, cfg config.Config, mm reader, core history
 			return nil, "prior_access_refusal"
 		}
 		raw, _ := json.Marshal([]any{version, rootVersion, k, me.ID, w.AdmissionFrom().UnixMilli(), w.EffectiveRevision, k.Invocation(p.ID)})
-		result = append(result, fmt.Sprintf("%x", sha256.Sum256(raw)))
+		result = append(result, checkedInput{key: k, id: p.ID, version: version, waiting: waitingVersion(k, p), seal: sum(raw)})
 	}
 	return result, ""
 }
@@ -370,9 +376,11 @@ func originAlias(p reference) (row [3]string) {
 var reviewedOrigins = [2]string{"02f232ac17184ba48d1f2b15fcbbdd89159ec88fbbd4de9ff644d77373e59c31", "9ac0edde3b1e81c5418fd4181c0ba8ea594b0b22ff0e375bf611d2bb1587b32b"}
 
 func reviewedQuestion(key conversation.Key, message string) bool {
-	if key.Workflow != "counsel-mattermost-participants" {
-		return false
-	}
+	return key.Workflow == "counsel-mattermost-participants" && reviewedOrigin(key, message)
+}
+
+// Check the same origins even if history selected an older namespace.
+func reviewedOrigin(key conversation.Key, message string) bool {
 	raw, _ := json.Marshal(originAlias(reference{Channel: key.Channel, Root: key.Root, ID: message}))
 	return slices.Contains(reviewedOrigins[:], sum(raw))
 }
@@ -441,7 +449,7 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 	if failed != "" {
 		return failed
 	}
-	if len(first) != 2 || first[0] == first[1] {
+	if len(first) != 2 || first[0].seal == first[1].seal {
 		return "pair_identity"
 	}
 	second, failed := inspectPair(ctx, e.Config, e.MM, e.API, q)
@@ -454,7 +462,33 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 	if ctx.Err() != nil {
 		return "deadline"
 	}
+	e.checkedInputs = first
 	return ""
+}
+
+// Check only the pinned trigger. Subsequent posts in the same thread
+// are independent. Never turn a later observation into a new baseline.
+func (e *Engine) confirmCheckedInput(ctx context.Context, key conversation.Key, triggers []string, posts []mattermost.Post) error {
+	if e.released {
+		for _, id := range triggers {
+			if reviewedOrigin(key, id) && !slices.ContainsFunc(posts, func(p mattermost.Post) bool { return p.ID == id }) {
+				return inputStep("input_source_changed")
+			}
+		}
+	}
+	for _, c := range e.releasedInputs(ctx, key, posts) {
+		if !slices.Contains(triggers, c.id) {
+			continue
+		}
+		if key != c.key || threadMatch(posts, c.id, c.version) != "" {
+			return inputStep("input_source_changed")
+		}
+		current, err := e.MM.Post(ctx, c.id)
+		if err != nil || fingerprint(current) != c.version {
+			return inputStep("input_source_changed")
+		}
+	}
+	return nil
 }
 
 // Called synchronously before Init returns. No listeners, subscriptions, scans
@@ -487,6 +521,7 @@ func (m *Manager) startup(ctx context.Context) error {
 		if err != nil || len(v) != 32 {
 			return errPairUnproved
 		}
+		e.released = true
 		return nil
 	}
 	if initial.Phase != "armed" || initial.Nonce != "" {
@@ -520,6 +555,16 @@ func (m *Manager) startup(ctx context.Context) error {
 			return errPairUnproved
 		}
 		if next.Phase == "released" && checked != nil && next.Posts == nil && ctx.Err() == nil {
+			e.released = true
+			// A receipt is not a transition event. Do not expose source IDs
+			// here or block unrelated traffic on the preference service.
+			save, stop := context.WithTimeout(ctx, 10*time.Second)
+			for _, c := range e.checkedInputs {
+				// Reconciliation independently verifies persistence, and
+				// holds only this question if confirmation is unavailable.
+				e.original(save, c.key, c.id)
+			}
+			stop()
 			return nil
 		}
 		if next.Phase != "check" {

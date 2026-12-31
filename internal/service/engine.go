@@ -80,7 +80,16 @@ type VoiceTranscriber interface {
 	Transcribe(context.Context, []byte) (string, error)
 }
 
+type queuedInput struct {
+	count       int
+	fileVersion string // scheduling only, never evidence of admission
+}
+
 type Engine struct {
+	checkedInputs []checkedInput // immutable after closed startup
+	initialFiles  sync.Map       // original authorized bodies for the checked posts
+	released      bool           // only the approved transition uses original receipts
+
 	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
 
 	readerClaims     sync.Map
@@ -102,7 +111,7 @@ type Engine struct {
 	mu           sync.Mutex
 	pending      map[conversation.Key]pending
 	pendingSince map[conversation.Key]time.Time
-	inputQueue   map[conversation.Key]int
+	inputQueue   map[conversation.Key]queuedInput
 	outputQueue  map[string]bool
 	Notify       func(conversation.Key)
 	Bot          mattermost.User
@@ -145,8 +154,8 @@ func (e *Engine) clear(key conversation.Key) {
 func (e *Engine) queues() (inputs, outputs int, uncertain time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, count := range e.inputQueue {
-		inputs += count
+	for _, q := range e.inputQueue {
+		inputs += q.count
 	}
 	outputs = len(e.outputQueue)
 	for _, since := range e.pendingSince {
@@ -158,12 +167,14 @@ func (e *Engine) queued(key conversation.Key, count int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.inputQueue == nil {
-		e.inputQueue = map[conversation.Key]int{}
+		e.inputQueue = map[conversation.Key]queuedInput{}
 	}
 	if count == 0 {
 		delete(e.inputQueue, key)
 	} else {
-		e.inputQueue[key] = count
+		q := e.inputQueue[key]
+		q.count = count
+		e.inputQueue[key] = q
 	}
 }
 func contract(s conversation.Session, r conversation.Run) (conversation.Envelope, error) {
@@ -578,10 +589,10 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		hasAnswer = true
 	}
 	if text := delivery.Failure(r, env.Render); text != "" {
-		if err = send("run_status", appendCost(text), nil); err != nil {
+		if handled, err := p.ReconcileLegacyFailure(ctx, s.ID, r, env.Render, cost); handled {
 			return err
 		}
-		return nil
+		return send("run_status", appendCost(text), nil)
 	}
 	if !hasAnswer && !stopped {
 		if err = send("empty_result", appendCost("Run finished without a text answer or files."), nil); err != nil {
@@ -1122,22 +1133,50 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 		}
 	}
+	// A changed question must not become a command, a different
+	// request or passive context. Keep only the original version pending.
+	var changed []string
+	var verifiedWaiting string
+	unverified := 0
+	for _, c := range e.releasedInputs(ctx, key, p.Posts) {
+		if c.key != key && !slices.ContainsFunc(p.Posts, func(post mattermost.Post) bool { return post.ID == c.id }) {
+			continue
+		}
+		if c.key == key && threadMatch(p.Posts, c.id, c.version) == "" {
+			if e.released {
+				// The two approved inputs belong to different threads.
+				verifiedWaiting = c.waiting
+			}
+			continue
+		}
+		accepted, _ := snapshot.Known()
+		if !accepted[c.id] && !singleAccepted[c.id] && !rejected[c.id] {
+			rejected[c.id] = true
+			if c.version == "" {
+				unverified++
+				e.trace(key, c.id).log("queue", "waiting", "input_original_unconfirmed")
+			} else if c.key == key {
+				changed = append(changed, c.waiting)
+			}
+		}
+	}
 	posts := slices.DeleteFunc(slices.Clone(p.Posts), func(post mattermost.Post) bool {
 		return singleAccepted[post.ID] || rejected[post.ID] || reservedMethodCommand(post.Message, e.Bot.Username) ||
 			len(refused) != 0 && refused[conversation.PostVersion(post)]
 	})
 	posts, waitingModels, err := e.modelCommands(ctx, w, channel, p, posts)
-	if err == nil && privateRefusals(w, channel) && len(posts) > 0 {
+	if err == nil && len(posts) > 0 && (privateRefusals(w, channel) ||
+		channel.Type == "D" && w.ParticipantRouting && w.AgentID == "mark" && w.Access != nil) {
 		// No preference lookup for accepted runs, passive traffic or model commands.
 		consumed, _ := snapshot.Known()
 		if slices.ContainsFunc(posts, func(post mattermost.Post) bool {
 			return !consumed[post.ID] && candidateSkip(post, channel, w, e.Bot, e.Config.AutoContinueFrom) == ""
 		}) {
-			posts, err = e.filterRefusals(ctx, key, posts)
+			posts, err = e.filterRefusals(ctx, w, channel, p, posts)
 		}
 	}
 	if err == nil && len(posts) == 0 {
-		e.queued(key, waitingModels)
+		e.queued(key, waitingModels+len(changed)+unverified)
 	}
 	if err != nil || len(posts) == 0 {
 		return err
@@ -1188,12 +1227,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	}
 	if run == nil && w.Access != nil {
 		var resumed bool
-		posts, resumed, err = e.independentMentions(ctx, &builder, key, channel, posts, snapshot)
+		posts, resumed, err = e.independentMentions(ctx, &builder, key, channel, posts, snapshot, verifiedWaiting)
 		if err != nil {
 			return err
 		}
 		initial = initial || resumed
 	}
+	builder.WaitingMentions = append(builder.WaitingMentions, changed...)
 	env, messages, buildErr := builder.BuildMessages(ctx, key, channel, posts, snapshot, initial, time.Now())
 	predecessor := ""
 	if latest != nil {
@@ -1224,7 +1264,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if env.Anchor != "" {
 		ctx = trace.bind(ctx)
 	}
-	e.queued(key, len(env.TriggerIDs)+len(builder.WaitingMentions)+waitingModels)
+	e.queued(key, len(env.TriggerIDs)+len(builder.WaitingMentions)+waitingModels+unverified)
 	if env.Anchor == "" {
 		if buildErr != nil {
 			traceFrom(ctx).log("route", "failed", "input_build_failed")
@@ -1479,7 +1519,13 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				return errors.New("report stages require their dedicated input contract")
 			}
 			// Freeze the observed, projected input before signing the assignment.
-			if err := projectLocalInput(ctx, &frozen, e.MM); err != nil {
+			if err := e.projectLocalInput(ctx, &frozen); err != nil {
+				if participantGroup(w, channel) {
+					// Only this fresh admission precedes both e.set and Submit.
+					// Never release an attempted submission on the same error.
+					e.noteWaitingFile(key, frozen, err)
+					return unsubmittedInput{err}
+				}
 				return err
 			}
 		}
@@ -1543,7 +1589,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			trace.log("queue", "waiting", "access_retry")
 			return nil
 		}
-		return e.finalAccessRefusal(ctx, key, p)
+		return e.inputAccessNotice(ctx, key, p, "service_access_denied")
 	}
 	if a := p.Workflow.Access; a.LocalPolicy() {
 		if err := validateProtectedContext(p.Envelope, p.Workflow); err != nil {
@@ -1571,7 +1617,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 			}
 			return err
 		}
-		if err := projectLocalInput(ctx, &p, e.MM); err != nil {
+		if err := e.projectLocalInput(ctx, &p); err != nil {
 			return err
 		}
 		if p.Workflow.OrdinaryUse() {
@@ -1710,6 +1756,13 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 		e.set(key, p)
 		return errors.New("replacement admission no longer valid")
 	}
+	if !p.toolAttempted {
+		if err := e.confirmCheckedInput(ctx, key, p.Envelope.TriggerIDs, p.TriggerPosts); err != nil {
+			e.clear(key)
+			e.queued(key, len(p.Envelope.TriggerIDs)+len(p.Envelope.WaitingMentions))
+			return unsubmittedInput{err}
+		}
+	}
 	certain := !p.toolAttempted
 	p.toolAttempted = true
 	e.set(key, p)
@@ -1795,7 +1848,7 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 				restoreThreadFiles(&clean, resolved, snapshot, publisher.Posts, e.Config.MaxRequestBytes, &p.Envelope.Request)
 			}
 			if p.Workflow.Access.ConnectorInput {
-				if err = projectLocalInput(ctx, &clean, e.MM); err != nil {
+				if err = e.projectLocalInput(ctx, &clean); err != nil {
 					return err
 				}
 			}
@@ -1845,6 +1898,25 @@ func (e *Engine) submit(ctx context.Context, key conversation.Key, p pending, cu
 	}
 	if privateDenial {
 		return e.recordGroupRefusal(ctx, key, p)
+	}
+	if known && p.Channel.Type == "D" && p.Workflow.ParticipantRouting && p.Workflow.AgentID == "mark" &&
+		p.Run == "" && p.Envelope.Report == nil {
+		switch failure.Code {
+		case "service_access_denied", "input_subject_denied":
+			if failure.Status != 403 {
+				return err
+			}
+			// A lost acknowledgement must resume the explanation, not submit the question again.
+			p.accessRefused = true
+			e.set(key, p)
+			return e.inputAccessNotice(ctx, key, p, failure.Code)
+		case "service_credentials_unavailable":
+			// Do not consume the input or alter the retry decision if the status post fails.
+			if failure.Status == 503 && e.inputAccessNotice(ctx, key, p, failure.Code) != nil {
+				trace.log("delivery", "failed", "notice_unconfirmed")
+			}
+			return err
+		}
 	}
 	switch code := orpheus.Code(err); code {
 	case "session_unavailable", "file_script_attempt_conflict":

@@ -226,6 +226,9 @@ func (e *Engine) startReader(ctx context.Context, w config.Workflow, k conversat
 	messages := []conversation.InputMessage{{PostID: post.ID, Text: a.Text, Subject: actor}}
 	// A clean session retains the source external key for normal recovery.
 	// A lost acceptance response is not a license to send the request again.
+	if err := e.confirmCheckedInput(ctx, k, env.TriggerIDs, p.TriggerPosts); err != nil {
+		return unsubmittedInput{err}
+	}
 	got, err := e.API.Submit(ctx, w, env, messages, "", "", "")
 	trace := e.trace(k, post.ID)
 	if err != nil {

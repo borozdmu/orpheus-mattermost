@@ -8,6 +8,7 @@ import (
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/config"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/conversation"
+	"github.com/orpheus-agents/orpheus-mattermost/internal/delivery"
 	"github.com/orpheus-agents/orpheus-mattermost/internal/mattermost"
 )
 
@@ -17,7 +18,8 @@ func privateRefusals(w config.Workflow, ch mattermost.Channel) bool {
 
 // Filter exact refused versions before batching, including attachments and
 // passive context. A preference never grants access or settles acceptance.
-func (e *Engine) filterRefusals(ctx context.Context, key conversation.Key, posts []mattermost.Post) ([]mattermost.Post, error) {
+func (e *Engine) filterRefusals(ctx context.Context, w config.Workflow, ch mattermost.Channel, publisher *delivery.Publisher, posts []mattermost.Post) ([]mattermost.Post, error) {
+	key := publisher.Key
 	seen, err := e.MM.AccessRefusals(ctx, e.Bot.ID, key.External())
 	if err != nil {
 		return nil, err
@@ -25,7 +27,31 @@ func (e *Engine) filterRefusals(ctx context.Context, key conversation.Key, posts
 	if len(seen) == 0 {
 		return posts, nil
 	}
-	return slices.DeleteFunc(posts, func(p mattermost.Post) bool { return seen[waitingVersion(key, p)] }), nil
+	var noticeErr error
+	if ch.Type == "D" && w.AgentID == "mark" && w.ParticipantRouting {
+		for _, post := range posts {
+			version := waitingVersion(key, post)
+			if !seen[version] || !seen[noticeReady(version)] {
+				continue
+			}
+			// Only resume the explanation. A missing confirmation must not block a new question.
+			if err := e.directRefusal(ctx, w, publisher, post, seen); err != nil {
+				e.trace(key, post.ID).log("delivery", "waiting", "notice_unconfirmed")
+				if !errors.Is(err, delivery.ErrUnconfirmed) && !errors.Is(err, errNoticeChanged) {
+					noticeErr = err
+				}
+			}
+		}
+	}
+	posts = slices.DeleteFunc(posts, func(p mattermost.Post) bool { return seen[waitingVersion(key, p)] })
+	// Keep normal backoff for a transient failure before sending. A fresh
+	// question must remain eligible even while an earlier notice is pending.
+	if noticeErr != nil && !slices.ContainsFunc(posts, func(post mattermost.Post) bool {
+		return candidateSkip(post, ch, w, e.Bot, e.Config.AutoContinueFrom) == ""
+	}) {
+		return nil, noticeErr
+	}
+	return posts, nil
 }
 
 // Only the final, explicit denial of an input is persisted. Keep the
@@ -34,6 +60,15 @@ func (e *Engine) filterRefusals(ctx context.Context, key conversation.Key, posts
 func (e *Engine) recordGroupRefusal(ctx context.Context, key conversation.Key, p pending) error {
 	p.accessRefused = true
 	e.set(key, p)
+	if err := e.saveDeniedInput(ctx, key, p); err != nil {
+		return err
+	}
+	e.clear(key)
+	return nil
+}
+
+// Store the exact refused versions without settling any outgoing notice.
+func (e *Engine) saveDeniedInput(ctx context.Context, key conversation.Key, p pending, marks ...string) error {
 	env := p.Envelope
 	if env.Key() != key || len(env.TriggerIDs) == 0 || len(p.TriggerPosts) != len(env.TriggerIDs) {
 		return errors.New("missing refusal input")
@@ -45,13 +80,13 @@ func (e *Engine) recordGroupRefusal(ctx context.Context, key conversation.Key, p
 		}
 		versions = append(versions, waitingVersion(key, post))
 	}
+	versions = append(versions, marks...)
 	if err := e.saveRefusal(ctx, key, versions); err != nil {
 		return err
 	}
 	if e.logger != nil {
 		e.logger.Warn("access_refusal", "transport", "mattermost", "status", "403", "receipt", mattermost.RefusalID(versions))
 	}
-	e.clear(key)
 	return nil
 }
 

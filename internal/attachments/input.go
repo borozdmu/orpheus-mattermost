@@ -22,7 +22,7 @@ func inspectInput(ctx context.Context, source InputSource, r Request, f InputFil
 		return mattermost.FileInfo{}, 0, "unavailable"
 	}
 	info, e := source.File(ctx, f.FileID)
-	if e != nil || info.PostID != f.PostID || info.ID != f.FileID {
+	if e != nil || info.PostID != f.PostID || info.ID != f.FileID || info.DeleteAt != nil && *info.DeleteAt != 0 || info.ChannelID != "" && info.ChannelID != f.ChannelID {
 		return mattermost.FileInfo{}, 0, "unavailable"
 	}
 	limit := r.Limits.MaxFileBytes
