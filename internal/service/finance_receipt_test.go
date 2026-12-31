@@ -25,14 +25,16 @@ func (a noReceiptWrite) RecordDelivery(context.Context, string, string, uuid.UUI
 
 // Generate the original signed input and the real native receipt. Remove the
 // post-journaling admission marker and the simulated Core attempt before replay.
-func TestFinanceReceiptSignal(t *testing.T) {
+func TestFinanceReceiptSignal(t *testing.T)     { receiptSignal(t, "finance") }
+func TestParticipantReceiptSignal(t *testing.T) { receiptSignal(t, "mark") }
+func receiptSignal(t *testing.T, agent string) {
 	for _, fault := range []string{
 		"valid", "absent", "wrong_bot", "wrong_channel", "wrong_root", "wrong_run", "wrong_session", "wrong_post",
 		"deleted", "edited", "extra_file", "missing_part", "missing_attachments", "partial", "duplicate", "unsigned", "core_confirmed",
 		"wrong_input", "bad_signature", "duplicate_field", "wrong_case", "null_part", "wrong_kind", "colliding_id", "another_part",
 	} {
 		t.Run(fault, func(t *testing.T) {
-			e, core, mm, key, w := financeFixture(t)
+			e, core, mm, key, w := participantFixture(t, agent)
 			poll := func() error { return e.Thread(t.Context(), w, key, mm.channel, true) }
 			if err := poll(); err != nil || len(core.submitted) != 1 {
 				t.Fatal("missing admission", err)

@@ -29,12 +29,16 @@ func (v *financeView) Thread(ctx context.Context, id string) ([]mattermost.Post,
 }
 func financeFixture(t *testing.T) (*Engine, *accessAPI, *financeView, conversation.Key, config.Workflow) {
 	t.Helper()
+	return participantFixture(t, "finance")
+}
+func participantFixture(t *testing.T, agent string) (*Engine, *accessAPI, *financeView, conversation.Key, config.Workflow) {
+	t.Helper()
 	skillDirectory(t)
 	e, core, mm, _, key, w := protectedFixture(t)
-	w.AgentID, w.ParticipantRouting, w.PrivateChannels = "finance", true, true
+	w.AgentID, w.ParticipantRouting, w.PrivateChannels = agent, true, true
 	w.Services = []string{"kord"}
 	w.Access.VerifyAccountCards = true
-	w.Access.ScopeContext = map[string]any{"agent_id": "finance", "policy_space_id": "participants"}
+	w.Access.ScopeContext = map[string]any{"agent_id": agent, "policy_space_id": "participants"}
 	w.Access.IdentityProjection.ActorField = "actor_user_id"
 	w.Access.IdentityProjection.AudienceField = "reader_user_ids"
 	w.Mattermost.BaseURL = "https://synthetic.invalid"
@@ -45,10 +49,16 @@ func financeFixture(t *testing.T) (*Engine, *accessAPI, *financeView, conversati
 	return e, core, view, key, w
 }
 
-func TestFinanceCancelEvidence(t *testing.T) {
+func TestFinanceCancelEvidence(t *testing.T) { cancelEvidence(t, "finance") }
+func TestParticipantCancellation(t *testing.T) {
+	for _, agent := range []string{"devkord", "mark"} {
+		t.Run(agent, func(t *testing.T) { cancelEvidence(t, agent) })
+	}
+}
+func cancelEvidence(t *testing.T, agent string) {
 	for _, mode := range []string{"new", "revoked", "confirmed", "uncertain", "missing", "invalid_reply", "invalid_attempt", "wrong_count", "wrong_reason", "conflict", "different_part", "delivered_input", "lost_admission"} {
 		t.Run(mode, func(t *testing.T) {
-			e, core, mm, key, w := financeFixture(t)
+			e, core, mm, key, w := participantFixture(t, agent)
 			poll := func() error { e = restartReader(e); return e.Thread(t.Context(), w, key, mm.channel, true) }
 			check := func() {
 				t.Helper()
