@@ -81,6 +81,8 @@ type VoiceTranscriber interface {
 }
 
 type Engine struct {
+	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
+
 	readerClaims     sync.Map
 	logger           *slog.Logger
 	submittingReport *pending
@@ -230,7 +232,7 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	if err != nil {
 		return err
 	}
-	var protectedAnswer bool
+	var refusal *outputRefusal
 	// The old receiver drains before cutover. It did not persist attempts in
 	// Core, so historical output (including a deleted receipt) must never be
 	// reinterpreted as permission to claim, upload a file or send a notice.
@@ -242,9 +244,18 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				return delivery.ErrBinding
 			}
 		}
-		protectedAnswer = task.ContinuousRun && (task.Agent == "counsel" || task.Agent == "finance") && task.MattermostReply == nil
-		if protectedAnswer && delivery.AudienceRevoked(r.Deliveries) {
-			return nil // no upload, repair, alternate route or later fragment
+		if participantAnswer(task) {
+			if w.Access == nil || task.Agent != w.AgentID || s.ID == "" || r.ID == "" || r.SessionID != s.ID {
+				return delivery.ErrBinding
+			}
+			refusal = &outputRefusal{key: attachments.ObjectHash([]string{"participant-output-v1", e.Bot.ID, p.Key.Namespace(), p.Key.External(), s.ID, r.ID})}
+			if delivery.AudienceRevoked(r.Deliveries) {
+				e.pendingOutputRefusals.Delete(refusal.key)
+				return nil // no upload, repair, alternate route or later fragment
+			}
+			if _, held := e.pendingOutputRefusals.Load(refusal.key); held {
+				return errors.Join(delivery.ErrUnconfirmed, e.saveOutputRefusal(ctx, p.Key, refusal.key))
+			}
 		}
 		if !task.UsesDeliveryJournal() {
 			if r.Terminal() {
@@ -282,8 +293,15 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 	}
 	if w.Access != nil {
 		defer func() {
-			if protectedAnswer && errors.Is(result, delivery.ErrRejected) && delivery.AudienceRevoked(p.Attempts) {
-				result = nil // durable refusal, no pending work for this run
+			if refusal != nil && refusal.observed {
+				if delivery.AudienceRevoked(p.Attempts) {
+					e.pendingOutputRefusals.Delete(refusal.key)
+					if errors.Is(result, delivery.ErrRejected) {
+						result = nil
+					}
+				} else if !refusal.saved {
+					result = errors.Join(delivery.ErrUnconfirmed, e.saveOutputRefusal(ctx, p.Key, refusal.key))
+				}
 				return
 			}
 			if errors.Is(result, errReviewPending) {
@@ -308,11 +326,25 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 				result = e.accessNotice(ctx, w, p, env, actor, authors, result, r.ID)
 			}
 		}()
+		if refusal != nil {
+			p.BeforeClaim = func(ctx context.Context) error {
+				a, err := e.participantAssignment(w, p.Key, env)
+				if err != nil || !participantAnswer(a) {
+					return errors.Join(errReviewPending, delivery.ErrCheckUnavailable, delivery.ErrBinding)
+				}
+				if err := e.checkReplyChannel(ctx, p.Key, a); err != nil {
+					return errors.Join(errReviewPending, delivery.ErrCheckUnavailable, err)
+				}
+				return nil
+			}
+			defer func() { p.BeforeClaim = nil; p.UploadPending = nil }()
+		}
 		p.BeforeCreate = func(ctx context.Context) error {
 			if w.ParticipantRouting {
-				err := e.participantOutput(ctx, w, p.Key, env)
-				if err != nil && protectedAnswer && (w.AgentID == "finance" || recheckParticipantOutput(w, p.Key, env.Anchor)) {
+				err := e.checkParticipantOutput(ctx, w, p.Key, env, refusal)
+				if err != nil && refusal != nil {
 					if errors.Is(err, delivery.ErrAudienceRevoked) {
+						refusal.observed = true
 						return err
 					}
 					if mm, ok := errors.AsType[*mattermost.HTTPError](err); ok && (mm.Status == 429 || mm.RetryAfter > 0) {

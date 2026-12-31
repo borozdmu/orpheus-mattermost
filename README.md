@@ -530,21 +530,35 @@ permissions for the full audience at admission. A new task needs its own
 assignment. The accepted task retains its original permissions through renewal
 and answer delivery. Before uploading files or posting, the receiver verifies
 the sealed assignment, bot, original channel, thread and local channel type.
-For Finance and Counsel routes with registered service recipients, the
-receiver also compares the current audience with the signed roster and
+For every ordinary signed continuous participant answer, the receiver
+also compares the complete current audience with the signed roster and
 checks the readers before publication. This includes the two reviewed
 Counsel requests. A registered receive-only bot can read a reply but
 cannot submit a question, approve an action or grant access.
 
-Use the shared Core delivery journal (Orpheus #75) before enabling this
-receiver. A confirmed change of readers or a revoked permission closes
-the remaining parts of that answer (`audience_revoked`), even after a
-restart. An incomplete observation with no send in progress defers the
-answer until the receiver can verify access. Only the current sender can
-record `send_not_started` after a claim and before attempting a post.
-Neither outcome resubmits the question. Other eligible questions in the
-thread can proceed. Reports keep their own publication journal and
-source permits.
+Enable this receiver only after Core accepts audience_revoked and
+send_not_started for each of these assignments. A confirmed change of
+readers or a revoked permission closes the remaining parts of the answer.
+A temporary failure to observe membership or verify permission defers
+publication. Only the current sender can record send_not_started after a
+claim and before attempting a post. Neither outcome resubmits the question.
+Independent questions in the same thread can proceed. Scheduled delivery,
+decision cards, isolated replies and reports retain their existing checks.
+
+For these answers verify the signed route first and claim the actual post
+or repair part before observing readers for delivery. Verify readers under
+that claim before any upload and again immediately before Create. If Core
+cannot acknowledge a denial, the bot also tries its private refusal receipt
+and checks it by reading it back. This opaque receipt can only veto the
+corresponding run. It cannot grant access or settle a send.
+
+Even if both denial writes fail and the process dies, the original claim
+survives. Hold that part and other pending parts of the run. A restart
+must never turn sending or uncertain into send_not_started. Only a verified
+native receipt may settle an ambiguous attempt. A failed membership check
+before any outgoing write can be marked send_not_started by the claimant.
+A failed attachment lookup after a confirmed post is retried by verifying
+the same receipt, without creating another post or uploading again.
 
 Core records an attempt in the existing session operations journal before
 Mattermost receives a post. Only the winning claim can send. A missing response

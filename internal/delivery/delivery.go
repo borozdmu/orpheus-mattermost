@@ -65,8 +65,20 @@ type Publisher struct {
 	BotID           string
 	Posts           []mattermost.Post
 	SkipAttachments bool
-	BeforeCreate    func(context.Context) error
-	Observe         func(Receipt, string, bool, error)
+	// Only signed participant answers reserve the real part before
+	// observing the audience. A lost denial then leaves a durable hold.
+	BeforeClaim   func(context.Context) error
+	UploadPending func(context.Context, *attachments.Artifact) error
+	BeforeCreate  func(context.Context) error
+	Observe       func(Receipt, string, bool, error)
+}
+
+// unresolved holds other parts of this run too. A matching native receipt
+// may still settle the original attempt, never authorize a second Create.
+func (p *Publisher) unresolved() bool {
+	return slices.ContainsFunc(p.Attempts, func(a api.DeliveryAttempt) bool {
+		return a.Status == "sending" || a.Status == "uncertain"
+	})
 }
 
 func (p *Publisher) Refresh(ctx context.Context) error {
@@ -230,6 +242,43 @@ func (p *Publisher) Publish(ctx context.Context, part Part) error {
 	return err
 }
 
+func (p *Publisher) fileIDs(ctx context.Context, part Part) ([]string, error) {
+	var ids []string
+	for _, a := range part.Receipt.Attachments {
+		info, e := p.MM.File(ctx, a.FileID)
+		if e != nil && mattermost.Status(e) != 404 {
+			return nil, e
+		}
+		if e == nil && info.PostID != "" {
+			// A live foreign post is a manifest conflict; a deleted delivery needs fresh bytes.
+			linked := false
+			for _, post := range p.Posts {
+				if post.ID == info.PostID {
+					r, ok := p.receipt(post)
+					if !ok || r.RunID != part.Receipt.RunID {
+						return nil, ErrConflict
+					}
+					linked = true
+				}
+			}
+			if !linked {
+				existing, readErr := p.MM.Post(ctx, info.PostID)
+				if readErr != nil && mattermost.Status(readErr) != 404 {
+					return nil, readErr
+				}
+				if readErr == nil && existing.DeleteAt == 0 {
+					return nil, ErrConflict
+				}
+			}
+		}
+		if e != nil || info.PostID != "" {
+			return nil, ErrUpload
+		}
+		ids = append(ids, a.FileID)
+	}
+	return ids, nil
+}
+
 // PublishOnce reconciles one attachment and never creates a separate repair post.
 func (p *Publisher) PublishOnce(ctx context.Context, part Part) error { return p.publishOne(ctx, part) }
 
@@ -289,41 +338,32 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	if p.SkipAttachments {
 		part.Receipt.Attachments = nil
 	}
+	// Already uploaded files retain their preflight. Sealed local files
+	// are uploaded only by the owner of the actual post or repair claim.
 	var ids []string
-	for _, a := range part.Receipt.Attachments {
-		info, e := p.MM.File(ctx, a.FileID)
-		if e != nil && mattermost.Status(e) != 404 {
-			return e
+	pending := p.BeforeClaim != nil && slices.ContainsFunc(part.Receipt.Attachments, func(a attachments.Artifact) bool { return a.FileID == "" })
+	if pending && p.UploadPending == nil {
+		return ErrBinding
+	}
+	if !pending {
+		var err error
+		ids, err = p.fileIDs(ctx, part)
+		if err != nil {
+			return err
 		}
-		if e == nil && info.PostID != "" {
-			// A live foreign post is a manifest conflict; a deleted delivery needs fresh bytes.
-			linked := false
-			for _, post := range p.Posts {
-				if post.ID == info.PostID {
-					r, ok := p.receipt(post)
-					if !ok || r.RunID != part.Receipt.RunID {
-						return ErrConflict
-					}
-					linked = true
-				}
-			}
-			if !linked {
-				existing, readErr := p.MM.Post(ctx, info.PostID)
-				if readErr != nil && mattermost.Status(readErr) != 404 {
-					return readErr
-				}
-				if readErr == nil && existing.DeleteAt == 0 {
-					return ErrConflict
-				}
-			}
-		}
-		if e != nil || info.PostID != "" {
-			return ErrUpload
-		}
-		ids = append(ids, a.FileID)
 	}
 	key := partID(part.Receipt)
-	if p.BeforeCreate != nil {
+	if p.BeforeClaim != nil {
+		if p.Journal == nil || p.BeforeCreate == nil {
+			return ErrBinding
+		}
+		if p.unresolved() {
+			return ErrUnconfirmed
+		}
+		if err := p.BeforeClaim(ctx); err != nil {
+			return err
+		}
+	} else if p.BeforeCreate != nil {
 		if err := p.BeforeCreate(ctx); err != nil {
 			if errors.Is(err, ErrAudienceRevoked) {
 				return p.revoke(ctx, part.Receipt)
@@ -338,9 +378,8 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 	if !claim.Send {
 		return nil
 	}
-	// Recording the attempt crosses a service boundary. The original
-	// recipients must still be authorized when we actually send the post.
-	if p.Journal != nil && p.BeforeCreate != nil {
+	uploaded := false
+	check := func() error {
 		if err := p.BeforeCreate(ctx); err != nil {
 			id := claim.Attempt.AttemptID
 			action := api.DeliveryUpdateActionSendRejected
@@ -348,6 +387,10 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 			case errors.Is(err, ErrAudienceRevoked):
 				action = api.DeliveryUpdateActionAudienceRevoked
 			case errors.Is(err, ErrCheckUnavailable):
+				if uploaded {
+					// Never release an attempt after an outgoing write.
+					return ErrUnconfirmed
+				}
 				// Only this code path knows Create has never been called.
 				action = api.DeliveryUpdateActionSendNotStarted
 			}
@@ -358,6 +401,40 @@ func (p *Publisher) publishOne(ctx context.Context, part Part) (result error) {
 			if action == api.DeliveryUpdateActionAudienceRevoked {
 				return ErrRejected
 			}
+			return err
+		}
+		return nil
+	}
+	if p.BeforeClaim != nil {
+		// Both audience checks run under the same winning claim.
+		if err := check(); err != nil {
+			return err
+		}
+		if pending {
+			for i := range part.Receipt.Attachments {
+				file := &part.Receipt.Attachments[i]
+				if file.FileID != "" {
+					continue
+				}
+				if uploaded {
+					if err := check(); err != nil {
+						return err
+					}
+				}
+				if err := p.UploadPending(ctx, file); err != nil {
+					return ErrUnconfirmed
+				}
+				uploaded = true
+			}
+			ids, err = p.fileIDs(ctx, part)
+			if err != nil {
+				return ErrUnconfirmed
+			}
+		}
+	}
+	// Recheck immediately before the post, including after any uploads.
+	if p.Journal != nil && p.BeforeCreate != nil {
+		if err := check(); err != nil {
 			return err
 		}
 	}

@@ -263,6 +263,16 @@ func recheckParticipantOutput(w config.Workflow, key conversation.Key, anchor st
 // Only the signed opt-in authorizes the new journal. A receipt never
 // replaces a current audience check or extends the assignment lifetime.
 func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope) error {
+	return e.checkParticipantOutput(ctx, w, key, env, nil)
+}
+
+// Decision cards retain their own policy. Ordinary participant answers must
+// match the signed audience before each upload and each part of the reply.
+func participantAnswer(a agentcontract.Assignment) bool {
+	return a.ContinuousRun && a.MattermostReply == nil && a.ScheduledText == nil && a.ReportJob == nil
+}
+
+func (e *Engine) checkParticipantOutput(ctx context.Context, w config.Workflow, key conversation.Key, env conversation.Envelope, refusal *outputRefusal) error {
 	a, err := e.signedThreadInput(w, key, env)
 	if err != nil || !a.UsesDeliveryJournal() {
 		return delivery.ErrBinding
@@ -271,10 +281,25 @@ func (e *Engine) participantOutput(ctx context.Context, w config.Workflow, key c
 		if err := e.checkReplyChannel(ctx, key, a); err != nil {
 			return err
 		}
-		if a.Agent == "finance" || recheckParticipantOutput(w, key, env.Anchor) {
-			// Only the verified original assignment can turn a negative
-			// observation into a permanent decision for this run.
-			protected := a.Agent == "counsel" || a.Agent == "finance"
+		if refusal != nil {
+			if !w.ParticipantRouting || !participantAnswer(a) {
+				return delivery.ErrBinding
+			}
+			if _, held := e.pendingOutputRefusals.Load(refusal.key); held {
+				return delivery.ErrAudienceRevoked
+			}
+			seen, err := e.MM.AccessRefusals(ctx, e.Bot.ID, key.External())
+			if err != nil {
+				return err
+			}
+			if seen[refusal.key] {
+				refusal.saved = true
+				return delivery.ErrAudienceRevoked
+			}
+		}
+		// Decision cards (no answer receipt) retain their previous policy.
+		if refusal != nil || a.Agent == "finance" || recheckParticipantOutput(w, key, env.Anchor) {
+			protected := refusal != nil || a.Agent == "counsel" || a.Agent == "finance"
 			if protected {
 				ctx = context.WithValue(ctx, acceptedRosterKey{}, env.AccessProof.AudienceSubjects)
 			}
