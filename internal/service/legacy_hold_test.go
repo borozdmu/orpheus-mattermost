@@ -282,11 +282,12 @@ func TestLegacyHoldHistory91(t *testing.T) {
 			finishOrdinary(b.c, b.k)
 			s := &b.c.snapshot.Sessions[0]
 			s.Runs[0].Hooks = append(s.Runs[0].Hooks, conversation.Hook{Name: "after_run", Status: "completed", Completeness: "complete"})
-			if mode == "first_confirmed" {
+			switch mode {
+			case "first_confirmed":
 				if err := b.poll(t); err != nil || m.calls != 1 || len(s.Runs[0].Deliveries) != 1 || s.Runs[0].Deliveries[0].Status != "confirmed" {
 					t.Fatalf("fixture delivery: %v", err)
 				}
-			} else if mode == "held_batched" {
+			case "held_batched":
 				env := b.c.submitted[0].Envelope
 				env.Anchor = strings.Repeat("x", 26)
 				env.TriggerIDs = []string{env.Anchor, b.orig.ID}

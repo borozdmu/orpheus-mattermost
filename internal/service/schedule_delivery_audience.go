@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -141,7 +142,7 @@ func (e *Engine) deliveryClaims(ctx context.Context, p registeredOccurrence, v a
 		return nil, false
 	}
 	_, task, err := e.observeSchedule(ctx, p)
-	if err == errObservedDenial && p.participants() {
+	if errors.Is(err, errObservedDenial) && p.participants() {
 		// Sign only a negative observation for this completed occurrence.
 		// No audience or authority to send is asserted.
 		return map[string]any{
