@@ -26,13 +26,17 @@ func (textReply91) Upload(context.Context, string, string, io.Reader) (mattermos
 // from the retained Mattermost posts and Core history after acceptance.
 func TestSameThread91(t *testing.T) {
 	fixtureOrigins(t)
-	for _, mode := range []string{"normal", "revoked", "lost", "same_batch", "same_author", "root", "runtime", "cold", "passive", "edit", "file_rejected", "missing_metadata", "denied", "revoke_first", "shift", "cold_batch", "attachment_edit", "denied_bot", "delete", "healthy", "restore_denied", "temporary_reader"} {
+	for _, mode := range []string{"text_runtime", "text_reject", "text_offline", "text_with_file", "normal", "revoked", "lost", "same_batch", "same_author", "root", "runtime", "cold", "passive", "edit", "file_rejected", "missing_metadata", "denied", "revoke_first", "shift", "cold_batch", "attachment_edit", "denied_bot", "delete", "healthy", "restore_denied", "temporary_reader"} {
 		t.Run(mode, func(t *testing.T) {
 			i := 0
 			if mode == "root" {
 				i = 1
 			}
+			textFault := strings.HasPrefix(mode, "text_")
 			fault := "download"
+			if textFault {
+				fault = mode
+			}
 			if mode == "healthy" {
 				fault = ""
 			}
@@ -83,6 +87,9 @@ func TestSameThread91(t *testing.T) {
 			reader.audience = append(reader.audience, peer86, registeredBotOne)
 			m := &waitMM89{readerMM: reader, fault: fault, meta: mattermost.FileInfo{ID: strings.Repeat("f", 26), PostID: src.ID, ChannelID: k.Channel, Name: "test.txt", MIME: "text/plain", Size: 3}}
 			m.posts[len(m.posts)-1].FileIDs = []string{m.meta.ID}
+			if textFault && mode != "text_with_file" {
+				m.posts[len(m.posts)-1].FileIDs = nil
+			}
 			src = m.posts[len(m.posts)-1]
 
 			localInputTransport = func() *http.Transport {
@@ -92,6 +99,13 @@ func TestSameThread91(t *testing.T) {
 						t.Fatal("unexpected projection")
 					}
 					b, _ := io.ReadAll(req.Body)
+					if textFault && m.fault != "" && string(b) == src.Message {
+						code := 422
+						if mode == "text_offline" {
+							code = 503
+						}
+						return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+					}
 					if m.fault == "reject" && string(b) == "abc" {
 						return &http.Response{StatusCode: 422, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 					}
@@ -131,7 +145,7 @@ func TestSameThread91(t *testing.T) {
 				rt.jobs[k].Dirty = false
 				rt.work(t.Context(), t.Context(), &wg, k, w, m.channel, true)
 			}
-			if mode == "runtime" {
+			if mode == "runtime" || mode == "text_runtime" {
 				e.Reserve = rt.reserve
 				work()
 				if rt.jobs[k].Retry.At.IsZero() || len(core.attempts) > 0 || rt.active[k] != 0 {
@@ -139,7 +153,14 @@ func TestSameThread91(t *testing.T) {
 				}
 			} else if mode != "healthy" {
 				err = poll()
-				if !strings.HasPrefix(errorClass(err), "input_file_") || len(core.attempts) != 0 || m.calls != 0 {
+				prefix := "input_file_"
+				if textFault {
+					prefix = "input_text_rejected"
+					if mode == "text_offline" {
+						prefix = "input_text_processor"
+					}
+				}
+				if !strings.HasPrefix(errorClass(err), prefix) || len(core.attempts) != 0 || m.calls != 0 {
 					t.Fatal("first was not held", err)
 				}
 			}
@@ -194,7 +215,7 @@ func TestSameThread91(t *testing.T) {
 					t.Fatal("unexpected admission on cold scan", err)
 				}
 			}
-			if mode == "runtime" {
+			if mode == "runtime" || mode == "text_runtime" {
 				rt.event(mattermost.Event{Post: src})
 				if rt.jobs[k].Retry.At.IsZero() {
 					t.Fatal("replay bypassed retry")
@@ -288,7 +309,7 @@ func TestSameThread91(t *testing.T) {
 			if mode == "shift" && (q.Envelope.AccessProof == nil || !slices.Contains(q.Envelope.AccessProof.AudienceSubjects, reader86) || slices.Contains(q.Envelope.AccessProof.AudienceSubjects, extra86)) {
 				t.Fatal("restored file used the wrong readers")
 			}
-			if q.Envelope.Anchor != src.ID || q.Session != "" || !slices.Equal(q.Envelope.TriggerIDs, []string{src.ID}) || len(q.Messages) != 1 || !strings.Contains(q.Messages[0].Text, projectionBoundary+"abc") || strings.Contains(q.Messages[0].Text, "independent") {
+			if q.Envelope.Anchor != src.ID || q.Session != "" || !slices.Equal(q.Envelope.TriggerIDs, []string{src.ID}) || len(q.Messages) != 1 || (len(src.FileIDs) > 0 && !strings.Contains(q.Messages[0].Text, projectionBoundary+"abc")) || (len(src.FileIDs) == 0 && q.Messages[0].Text != src.Message) || strings.Contains(q.Messages[0].Text, "independent") {
 				t.Fatal("wrong recovered input")
 			}
 			if _, err := e.signedThreadInput(w, k, q.Envelope); err != nil {
