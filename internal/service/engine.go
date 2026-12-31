@@ -578,10 +578,10 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		hasAnswer = true
 	}
 	if text := delivery.Failure(r, env.Render); text != "" {
-		if err = send("run_status", appendCost(text), nil); err != nil {
+		if handled, err := p.ReconcileLegacyFailure(ctx, s.ID, r, env.Render, cost); handled {
 			return err
 		}
-		return nil
+		return send("run_status", appendCost(text), nil)
 	}
 	if !hasAnswer && !stopped {
 		if err = send("empty_result", appendCost("Run finished without a text answer or files."), nil); err != nil {
@@ -1480,6 +1480,11 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 			// Freeze the observed, projected input before signing the assignment.
 			if err := projectLocalInput(ctx, &frozen, e.MM); err != nil {
+				if participantGroup(w, channel) {
+					// Only this fresh admission precedes both e.set and Submit.
+					// Never release an attempted submission on the same error.
+					return unsubmittedInput{err}
+				}
 				return err
 			}
 		}

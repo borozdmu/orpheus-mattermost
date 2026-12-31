@@ -123,11 +123,16 @@ New inputs use renderer version 4. After accepting them, do not roll back to a
 connector that only recognizes versions 1–3: it can treat those triggers as new
 and submit duplicate runs. Roll forward with a fix that recognizes version 4.
 
-For new runs, failure notices include the error message returned by Orpheus as a
-Markdown quote after `Run failed (<code>).` Multiline messages keep every line
-inside the quote. Empty messages add no quote. Cancelled runs and token-limit
-notices retain their own wording. Runs accepted with an earlier renderer retain
-their original notice text so replay does not conflict with existing receipts.
+For `harness_failed`, the connector sends a short notice without the model's
+diagnostic. It can verify older notices against their original receipts. It
+never republishes missing fragments of an old diagnostic. Cancelled runs and
+token-limit notices keep their own wording. For other failures, renderer 4
+quotes each line of a nonempty error message after `Run failed (<code>).`
+
+On participant routes, a local input preparation error before the first
+submission keeps the question pending and releases its capacity reservation.
+The receiver reports the failed step without logging the input. If submission
+may already have started, the existing reconciliation rules still apply.
 
 ## Workflow front matter
 

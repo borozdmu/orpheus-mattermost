@@ -243,7 +243,11 @@ func verifyRun(ctx context.Context, a *delivery.Audit, mm CheckpointSource, key 
 		hasAnswer = true
 	}
 	if text := delivery.Failure(r, env.Render); text != "" {
-		return send("run_status", text, nil)
+		err := send("run_status", text, nil)
+		if errors.Is(err, delivery.ErrConflict) {
+			return a.VerifyLegacyFailure(ctx, key, s.ID, r, env.Render)
+		}
+		return err
 	}
 	if !hasAnswer && !stopped {
 		return send("empty_result", "Run finished without a text answer or files.", nil)

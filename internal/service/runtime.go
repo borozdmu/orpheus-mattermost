@@ -248,6 +248,12 @@ func reloadCompatible(a, b config.Config) bool {
 	return config.ValidateStateRefs(b.Workflows) == nil && config.SameStateRefs(a.Workflows, b.Workflows) && a.KeepUnroutedPrivateMemberships == b.KeepUnroutedPrivateMemberships && a.Transcription == b.Transcription && a.Orpheus == b.Orpheus && a.AgentBoxAPIURL == b.AgentBoxAPIURL && a.AutoContinueFrom.Equal(b.AutoContinueFrom) && a.Listen == b.Listen && a.HTTPTimeout == b.HTTPTimeout && a.MaxRequestBytes == b.MaxRequestBytes
 }
 func errorClass(err error) string {
+	if failure, ok := errors.AsType[unsubmittedInput](err); ok {
+		if step, ok := failure.error.(inputStep); ok {
+			return string(step)
+		}
+		return "input_preparation"
+	}
 	switch {
 	case errors.Is(err, delivery.ErrConflict):
 		return "delivery_conflict"
@@ -515,9 +521,11 @@ func (r *Runtime) work(ctx, watchCtx context.Context, wg *sync.WaitGroup, key co
 	j.Order = r.sequence
 	j.Next = time.Now().Add(w.PollInterval.Value())
 	_, waiting := errors.AsType[waitingAudience](err)
-	if waiting {
+	_, unsubmitted := errors.AsType[unsubmittedInput](err)
+	if waiting || unsubmitted {
 		// Reconcile failed before any submission. Never release an uncertain run.
 		delete(r.active, key)
+		r.updateActiveRuns()
 		r.wakeCapacityWaiters()
 	}
 	reviewPending := errors.Is(err, errReviewPending)
@@ -624,6 +632,11 @@ func (r *Runtime) observe(ctx context.Context, wg *sync.WaitGroup, key conversat
 	if old > r.active[key] || wasUnknown && len(r.unknown) == 0 {
 		r.wakeCapacityWaiters()
 	}
+	r.updateActiveRuns()
+}
+
+// Called with r.mu held, including when another thread observed a reservation.
+func (r *Runtime) updateActiveRuns() {
 	total := 0
 	for _, n := range r.active {
 		total += n

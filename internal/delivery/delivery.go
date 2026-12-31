@@ -544,6 +544,17 @@ func Parts(key conversation.Key, sid, rid, mid, text string, render conversation
 	return result
 }
 func Failure(r conversation.Run, render conversation.Render) string {
+	if harnessFailure(r) {
+		return "При подготовке ответа произошёл сбой."
+	}
+	return failureText(r, render)
+}
+
+func harnessFailure(r conversation.Run) bool {
+	return r.Status == "failed" && r.Error == "harness_failed" && r.StopReason != "token_limit"
+}
+
+func failureText(r conversation.Run, render conversation.Render) string {
 	if r.StopReason == "token_limit" {
 		return "Token limit reached. Start a new thread to continue."
 	}
@@ -561,6 +572,48 @@ func Failure(r conversation.Run, render conversation.Render) string {
 		return text
 	}
 	return ""
+}
+
+// ReconcileLegacyFailure only reads old posts. Never send a missing fragment
+// of a notice that could contain a model provider's diagnostic.
+func (p *Publisher) ReconcileLegacyFailure(ctx context.Context, sid string, r conversation.Run, render conversation.Render, cost string) (bool, error) {
+	if !harnessFailure(r) || !p.NoticeExists("run_status", r.ID) {
+		return false, nil
+	}
+	text := failureText(r, render)
+	if cost != "" {
+		text += "\n\n" + cost
+	}
+	for i, part := range Parts(p.Key, sid, r.ID, "run_status", text, render, nil) {
+		post, rec, found, err := p.find(part)
+		if i == 0 && err != nil {
+			// A new notice has a different hash. Let Publish verify it as usual.
+			return false, nil
+		}
+		if err != nil {
+			return true, err
+		}
+		if !found {
+			return true, ErrUnconfirmed
+		}
+		if err := p.reconcileReceipt(ctx, rec, post.ID); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// VerifyLegacyFailure is the read-only checkpoint fallback for pre-fix notices.
+func (a *Audit) VerifyLegacyFailure(ctx context.Context, key conversation.Key, sid string, r conversation.Run, render conversation.Render) error {
+	if !harnessFailure(r) {
+		return ErrConflict
+	}
+	for _, part := range Parts(key, sid, r.ID, "run_status", failureText(r, render), render, nil) {
+		if err := a.Verify(ctx, nil, part); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ExistingArtifact recovers a verified upload from this bot's own delivery
