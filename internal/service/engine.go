@@ -80,6 +80,11 @@ type VoiceTranscriber interface {
 	Transcribe(context.Context, []byte) (string, error)
 }
 
+type queuedInput struct {
+	count       int
+	fileVersion string // scheduling only, never evidence of admission
+}
+
 type Engine struct {
 	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
 
@@ -102,7 +107,7 @@ type Engine struct {
 	mu           sync.Mutex
 	pending      map[conversation.Key]pending
 	pendingSince map[conversation.Key]time.Time
-	inputQueue   map[conversation.Key]int
+	inputQueue   map[conversation.Key]queuedInput
 	outputQueue  map[string]bool
 	Notify       func(conversation.Key)
 	Bot          mattermost.User
@@ -145,8 +150,8 @@ func (e *Engine) clear(key conversation.Key) {
 func (e *Engine) queues() (inputs, outputs int, uncertain time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, count := range e.inputQueue {
-		inputs += count
+	for _, q := range e.inputQueue {
+		inputs += q.count
 	}
 	outputs = len(e.outputQueue)
 	for _, since := range e.pendingSince {
@@ -158,12 +163,14 @@ func (e *Engine) queued(key conversation.Key, count int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.inputQueue == nil {
-		e.inputQueue = map[conversation.Key]int{}
+		e.inputQueue = map[conversation.Key]queuedInput{}
 	}
 	if count == 0 {
 		delete(e.inputQueue, key)
 	} else {
-		e.inputQueue[key] = count
+		q := e.inputQueue[key]
+		q.count = count
+		e.inputQueue[key] = q
 	}
 }
 func contract(s conversation.Session, r conversation.Run) (conversation.Envelope, error) {
@@ -1483,6 +1490,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 				if participantGroup(w, channel) {
 					// Only this fresh admission precedes both e.set and Submit.
 					// Never release an attempted submission on the same error.
+					e.noteWaitingFile(key, frozen, err)
 					return unsubmittedInput{err}
 				}
 				return err

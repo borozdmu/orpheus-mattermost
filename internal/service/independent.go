@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/orpheus-agents/orpheus-mattermost/internal/attachments"
@@ -23,6 +24,38 @@ func participantGroup(w config.Workflow, ch mattermost.Channel) bool {
 // It can only be scheduled again through the normal builder and admission.
 func waitingVersion(key conversation.Key, p mattermost.Post) string {
 	return attachments.ObjectHash([]any{key, p.UserID, p.CreateAt, conversation.PostVersion(p)})
+}
+
+// Keep only a version digest alongside the existing queue gauge. Do not
+// attribute a multi-file-post batch failure to an arbitrary author.
+func (e *Engine) noteWaitingFile(key conversation.Key, p pending, err error) {
+	step, ok := errors.AsType[inputStep](err)
+	if !ok {
+		return
+	}
+	switch step {
+	case "input_file_manifest", "input_file_download", "input_file_limit", "input_file_unavailable", "input_batch_limit", "input_file_rejected", "input_file_processor":
+	default:
+		return
+	}
+	rows := p.TriggerPosts
+	if len(rows) == 0 || rows[0].ID != p.Envelope.Anchor || len(rows[0].FileIDs) == 0 ||
+		slices.ContainsFunc(rows[1:], func(post mattermost.Post) bool { return len(post.FileIDs) > 0 }) {
+		return
+	}
+	hash := waitingVersion(key, rows[0])
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if q, ok := e.inputQueue[key]; ok {
+		q.fileVersion = hash
+		e.inputQueue[key] = q
+	}
+}
+
+func (e *Engine) waitingFile(key conversation.Key) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.inputQueue[key].fileVersion
 }
 
 // Select independent mentions before the batch window is applied. Never use
@@ -67,7 +100,12 @@ func (e *Engine) independentMentions(ctx context.Context, b *conversation.Builde
 		candidates = append(candidates, p)
 		authors[p.UserID] = true
 	}
-	if len(authors) < 2 && !resume {
+	// Do not change healthy batching. A failed attachment may yield to a
+	// later explicit text request, never to passive context or to an edit.
+	held := e.waitingFile(key)
+	separate := held != "" && w.Access.ConnectorInput && len(candidates) > 1 &&
+		held == waitingVersion(key, candidates[0]) && len(candidates[1].FileIDs) == 0
+	if len(authors) < 2 && !resume && !separate {
 		return posts, false, nil
 	}
 	// Only partition work here. No recipient is removed from the roster used
@@ -83,6 +121,10 @@ func (e *Engine) independentMentions(ctx context.Context, b *conversation.Builde
 			continue
 		}
 		b.WaitingMentions = append(b.WaitingMentions, waitingVersion(key, p))
+	}
+	if separate && len(ready) > 1 && ready[0].ID == candidates[0].ID && ready[1].ID == candidates[1].ID {
+		b.WaitingMentions = append(b.WaitingMentions, held)
+		return ready[1:2], true, nil
 	}
 	if len(ready) > 0 && resume && waiting[waitingVersion(key, ready[0])] {
 		// A later accepted mention may already have advanced the history boundary.

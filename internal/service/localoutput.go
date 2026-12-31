@@ -68,7 +68,7 @@ type localManifest struct {
 	Files     []attachments.Artifact `json:"files"`
 }
 
-func localOutputClient() *http.Client {
+var localOutputClient = func() *http.Client {
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", "/run/orpheus-output/output.sock")
 	}}
