@@ -125,12 +125,13 @@ func checkParticipantDelivery(t *testing.T, agent, fault string) {
 	e.MM = store
 	mm.fail = false
 	mm.audience = append(mm.audience[:2], reader)
-	if fault == "journal_after_claim" {
+	switch {
+	case fault == "journal_after_claim":
 		journal.offline = false
 		if store.writes != 1 || len(mm.refusals[key.External()]) != 1 {
 			t.Fatal("missing durable denial after claim")
 		}
-	} else if offline {
+	case offline:
 		if len(core.snapshot.Sessions[0].Runs[0].Deliveries) != 1 || store.writes != 1 {
 			t.Fatal("missing fallback")
 		}
@@ -154,7 +155,7 @@ func checkParticipantDelivery(t *testing.T, agent, fault string) {
 		}
 		journal.offline = false
 		poll()
-	} else if store.writes != 0 {
+	case store.writes != 0:
 		t.Fatal("unnecessary fallback")
 	}
 	attempts := core.snapshot.Sessions[0].Runs[0].Deliveries

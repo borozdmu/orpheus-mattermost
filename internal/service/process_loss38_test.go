@@ -120,8 +120,8 @@ func processLoss38(t *testing.T, agent, fault string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
-		if _, err = f.Write(raw); err != nil {
+		_, writeErr := f.Write(raw)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
 			t.Fatal(err)
 		}
 		return
