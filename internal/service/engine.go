@@ -86,10 +86,10 @@ type queuedInput struct {
 }
 
 type Engine struct {
-	heldPost      string         // immutable, never a post version or a grant
-	checkedInputs []checkedInput // immutable after closed startup
-	initialFiles  sync.Map       // original authorized bodies for the checked posts
-	released      bool           // only the approved transition uses original receipts
+	heldPosts     map[string]bool // immutable, never a post version or a grant
+	checkedInputs []checkedInput  // immutable after closed startup
+	initialFiles  sync.Map        // original authorized bodies for the checked posts
+	released      bool            // only the approved transition uses original receipts
 
 	pendingOutputRefusals sync.Map // unacknowledged by both Core and the bot until read back
 
@@ -158,9 +158,7 @@ func (e *Engine) queues() (inputs, outputs int, uncertain time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// This hold outlives scans, visibility and admission of other messages.
-	if e.heldPost != "" {
-		inputs++
-	}
+	inputs += len(e.heldPosts)
 	for _, q := range e.inputQueue {
 		inputs += q.count
 	}
@@ -599,9 +597,9 @@ func (e *Engine) publish(ctx context.Context, p *delivery.Publisher, s conversat
 		if handled, err := p.ReconcileLegacyFailure(ctx, s.ID, r, env.Render, cost); handled {
 			return err
 		}
-		// Historical Finance notices could be posted without a Core attempt.
+		// Historical participant notices could be posted without a Core attempt.
 		// A missing post after access recovers cannot authorize another write.
-		if w.AgentID == "finance" && refusal != nil && r.Status == "cancelled" && r.StopReason != "token_limit" &&
+		if refusal != nil && r.Status == "cancelled" && r.StopReason != "token_limit" &&
 			initial.Delivery == "rejected" && !env.CancellationJournal {
 			for _, part := range delivery.Parts(p.Key, s.ID, r.ID, "run_status", appendCost(text), env.Render, nil) {
 				part.Receipt.CostFooter = frozenCost
@@ -801,10 +799,12 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 	if checkpoint := w.AdmissionCheckpoint; checkpoint != nil && (checkpoint.ChannelID != key.Channel || checkpoint.BotID != e.Bot.ID) {
 		return errors.New("admission checkpoint binding mismatch")
 	}
-	if e.heldPost != "" {
+	if len(e.heldPosts) != 0 {
 		known, _ := snapshot.Known()
-		if known[e.heldPost] {
-			return errPairUnproved
+		for id := range known {
+			if e.heldPosts[id] {
+				return errPairUnproved
+			}
 		}
 	}
 	// Separate single-answer sessions before the ordinary continuation,
@@ -1576,7 +1576,7 @@ func (e *Engine) reconcile(ctx context.Context, w config.Workflow, key conversat
 			}
 			return err
 		}
-		if w.AgentID == "finance" && w.ParticipantRouting && frozen.Envelope.Kind == "initial" && frozen.Envelope.Report == nil {
+		if w.ParticipantRouting && frozen.Envelope.Kind == "initial" && frozen.Envelope.Report == nil {
 			frozen.Envelope.CancellationJournal = true
 		}
 	}

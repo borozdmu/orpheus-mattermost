@@ -390,23 +390,31 @@ var startupPin = "ce210bdec8c87a5ba0b6d7ea3202f37f09073dbc450f6d1e9db95e9c54bed5
 
 const startupFile = ".counsel-transition-v1"
 
-func readStartup(dir string) (request, error) {
-	var q request
+func startupBytes(dir string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(filepath.Join(dir, startupFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return q, errPairUnproved
+		return nil, errPairUnproved
 	}
 	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 4096 || st.Mode().Perm() != 0440 {
-		return q, errPairUnproved
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > limit || st.Mode().Perm() != 0440 {
+		return nil, errPairUnproved
 	}
 	file := st.Sys().(*syscall.Stat_t)
 	if file.Nlink != 1 || file.Uid != 0 && int(file.Uid) != os.Geteuid() {
-		return q, errPairUnproved
+		return nil, errPairUnproved
 	}
 	b := make([]byte, st.Size())
-	if n, err := f.ReadAt(b, 0); err != nil || n != len(b) || json.Unmarshal(b, &q) != nil {
+	if n, err := f.ReadAt(b, 0); err != nil || n != len(b) {
+		return nil, errPairUnproved
+	}
+	return b, nil
+}
+
+func readStartup(dir string) (request, error) {
+	var q request
+	b, err := startupBytes(dir, 4096)
+	if err != nil || json.Unmarshal(b, &q) != nil {
 		return q, errPairUnproved
 	}
 	canonical, err := json.Marshal(q)
@@ -480,10 +488,10 @@ func (m *Manager) checkPair(ctx context.Context, e *Engine, q request) pairStage
 // Match the native ID within this bot's source even if the current
 // post claims a different root. Do not remove any other thread history.
 func (e *Engine) excludeHeld(p *delivery.Publisher) {
-	if e.heldPost == "" {
+	if len(e.heldPosts) == 0 {
 		return
 	}
-	held := func(post mattermost.Post) bool { return post.ID == e.heldPost }
+	held := func(post mattermost.Post) bool { return e.heldPosts[post.ID] }
 	if slices.ContainsFunc(p.Posts, held) {
 		p.Posts = slices.DeleteFunc(slices.Clone(p.Posts), held)
 	}
@@ -492,9 +500,9 @@ func (e *Engine) excludeHeld(p *delivery.Publisher) {
 // Check only the pinned trigger. Subsequent posts in the same thread
 // are independent. Never turn a later observation into a new baseline.
 func (e *Engine) confirmCheckedInput(ctx context.Context, key conversation.Key, triggers []string, posts []mattermost.Post) error {
-	if e.released {
+	if e.released || len(e.heldPosts) > 0 {
 		for _, id := range triggers {
-			if (e.heldPost != "" && id == e.heldPost) ||
+			if e.heldPosts[id] || e.released &&
 				reviewedOrigin(key, id) && !slices.ContainsFunc(posts, func(p mattermost.Post) bool { return p.ID == id }) {
 				return inputStep("input_source_changed")
 			}
@@ -523,10 +531,17 @@ func (m *Manager) startup(ctx context.Context) error {
 		required = required || w.AgentID == "counsel" || w.ID == "counsel-mattermost-participants"
 	}
 	dir := m.Config.WorkflowsDir
+	pin, spelled := os.LookupEnv(holdPin)
 	if !required {
-		if _, err := os.Lstat(filepath.Join(dir, startupFile)); errors.Is(err, os.ErrNotExist) {
-			return nil
+		if !spelled {
+			if _, err := os.Lstat(filepath.Join(dir, startupFile)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return errPairUnproved
 		}
+		return m.restoreHolds(ctx, dir, pin)
+	}
+	if spelled {
 		return errPairUnproved
 	}
 	if len(m.connections) != 1 || len(m.Config.Workflows) != 1 {
@@ -547,7 +562,7 @@ func (m *Manager) startup(ctx context.Context) error {
 		if pairBinding(e, initial) != "" || e.SourceID != e.Config.Workflows[0].Mattermost.Source(e.Bot.ID) {
 			return errPairUnproved
 		}
-		e.heldPost = initial.Posts[1].ID
+		e.heldPosts = map[string]bool{initial.Posts[1].ID: true}
 		e.released = true
 		raw, _ := json.Marshal(initial)
 		m.Logger.Info("counsel_transition_v1", "operation", initial.Operation, "result", "held", "binding", sum(raw))
